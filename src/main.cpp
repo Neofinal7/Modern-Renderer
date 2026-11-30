@@ -1,11 +1,21 @@
+#include "Camera.hpp"
 #include "Dx12Context.hpp"
 
 #include <Windows.h>
+#include <windowsx.h>
+#ifdef IsMinimized
+#undef IsMinimized
+#endif
+#include <shellapi.h>
+
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <filesystem>
 #include <limits>
+#include <string>
 #include <string_view>
 
 // DirectX 12 Agility SDK exports (version 1.620.1 -> D3D12SDKVersion = 620).
@@ -18,9 +28,36 @@ namespace {
 
 struct AppState {
     Dx12Context dx12;
+    Camera camera;
+    Camera::InputState input{};
+    bool rightMouseDragging = false;
+    int lastMouseX = 0;
+    int lastMouseY = 0;
+    uint32_t shadingMode = 0;
     bool running = true;
     int exitCode = 0;
 };
+
+struct CliOptions {
+    uint32_t maxFrames = 0;
+    bool debugLayer = false;
+    bool enableVSync = true;
+    uint32_t shadingMode = 0;
+    std::filesystem::path scenePath;
+};
+
+void UpdateKeyInput(AppState& app, WPARAM key, bool isDown) noexcept {
+    switch (key) {
+    case 'W': app.input.moveForward = isDown; break;
+    case 'S': app.input.moveBackward = isDown; break;
+    case 'A': app.input.moveLeft = isDown; break;
+    case 'D': app.input.moveRight = isDown; break;
+    case 'E': app.input.moveUp = isDown; break;
+    case 'Q': app.input.moveDown = isDown; break;
+    case VK_SHIFT: app.input.boost = isDown; break;
+    default: break;
+    }
+}
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* app = reinterpret_cast<AppState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -39,6 +76,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->dx12.SetMinimized(true);
             } else {
                 app->dx12.SetMinimized(false);
+                app->camera.SetAspectRatio(static_cast<float>(width) / static_cast<float>(height));
                 if (!app->dx12.Resize(width, height)) {
                     app->exitCode = 1;
                     app->running = false;
@@ -48,12 +86,62 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     }
+    case WM_RBUTTONDOWN: {
+        if (app) {
+            app->rightMouseDragging = true;
+            app->lastMouseX = GET_X_LPARAM(lParam);
+            app->lastMouseY = GET_Y_LPARAM(lParam);
+            SetCapture(hwnd);
+        }
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        if (app && app->rightMouseDragging) {
+            app->rightMouseDragging = false;
+            if (GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (app && app->rightMouseDragging) {
+            const int x = GET_X_LPARAM(lParam);
+            const int y = GET_Y_LPARAM(lParam);
+            const int dx = x - app->lastMouseX;
+            const int dy = y - app->lastMouseY;
+            app->lastMouseX = x;
+            app->lastMouseY = y;
+            app->camera.AddLookDelta(static_cast<float>(dx), static_cast<float>(dy));
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+    case WM_KILLFOCUS: {
+        if (app) {
+            app->rightMouseDragging = false;
+            app->input = {};
+        }
+        return 0;
+    }
     case WM_KEYDOWN: {
         if (wParam == VK_ESCAPE) {
             DestroyWindow(hwnd);
             return 0;
         }
-        break;
+        if (app) {
+            UpdateKeyInput(*app, wParam, true);
+            if (wParam == 'M' && (lParam & (1LL << 30)) == 0) {
+                app->shadingMode = (app->shadingMode + 1u) % 2u;
+            }
+        }
+        return 0;
+    }
+    case WM_KEYUP: {
+        if (app) {
+            UpdateKeyInput(*app, wParam, false);
+        }
+        return 0;
     }
     case WM_DESTROY: {
         if (app) {
@@ -91,77 +179,83 @@ void AttachParentConsoleIfAvailable() {
     }
 }
 
-bool HasCliFlag(PWSTR pCmdLine, std::wstring_view flag) {
-    if (!pCmdLine || flag.empty()) {
+bool ParseUnsignedInt(const wchar_t* valueStart, uint32_t& outValue) noexcept {
+    if (!valueStart || valueStart[0] < L'0' || valueStart[0] > L'9') {
         return false;
     }
-    const std::wstring_view cmdLine(pCmdLine);
-    size_t pos = 0;
-    while ((pos = cmdLine.find(flag, pos)) != std::wstring_view::npos) {
-        const bool startOk = (pos == 0 || cmdLine[pos - 1] == L' ' || cmdLine[pos - 1] == L'\t');
-        const size_t end = pos + flag.size();
-        const bool endOk = (end == cmdLine.size() || cmdLine[end] == L' ' || cmdLine[end] == L'\t');
-        if (startOk && endOk) {
-            return true;
-        }
-        pos = end;
+    wchar_t* endPtr = nullptr;
+    errno = 0;
+    const unsigned long parsed = std::wcstoul(valueStart, &endPtr, 10);
+    if (endPtr == valueStart || *endPtr != L'\0' || errno == ERANGE ||
+        parsed == 0 || parsed > std::numeric_limits<uint32_t>::max()) {
+        return false;
     }
-    return false;
+    outValue = static_cast<uint32_t>(parsed);
+    return true;
 }
 
-bool ParseMaxFramesArg(PWSTR pCmdLine, uint32_t& outMaxFrames) {
-    outMaxFrames = 0;
-    if (!pCmdLine) {
+bool ParseCliArgs(CliOptions& outOptions) {
+    outOptions.debugLayer = Dx12Context::kDefaultDebugLayer;
+
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) {
         return true;
     }
 
-    const std::wstring_view cmdLine(pCmdLine);
-    constexpr std::wstring_view flag = L"--frames";
-    size_t pos = 0;
-    while ((pos = cmdLine.find(flag, pos)) != std::wstring_view::npos) {
-        const bool startOk = (pos == 0 || cmdLine[pos - 1] == L' ' || cmdLine[pos - 1] == L'\t');
-        const size_t end = pos + flag.size();
-        const bool isSpaceDelim = (end < cmdLine.size() && (cmdLine[end] == L' ' || cmdLine[end] == L'\t'));
-        const bool isEqDelim = (end < cmdLine.size() && cmdLine[end] == L'=');
-        const bool isEnd = (end == cmdLine.size());
-        if (!startOk || (!isSpaceDelim && !isEqDelim && !isEnd)) {
-            pos = end;
-            continue;
-        }
-
-        size_t valuePos = end;
-        if (isEqDelim) {
-            ++valuePos;
-        } else {
-            while (valuePos < cmdLine.size() && (cmdLine[valuePos] == L' ' || cmdLine[valuePos] == L'\t')) {
-                ++valuePos;
+    bool ok = true;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring_view arg(argv[i]);
+        if (arg == L"--debug-layer") {
+            outOptions.debugLayer = true;
+        } else if (arg == L"--no-vsync") {
+            outOptions.enableVSync = false;
+        } else if (arg == L"--meshlet-colors") {
+            outOptions.shadingMode = 1;
+        } else if (arg == L"--frames") {
+            if (i + 1 >= argc || !ParseUnsignedInt(argv[i + 1], outOptions.maxFrames)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --frames.\n");
+                ok = false;
+                break;
             }
+            ++i;
+        } else if (arg.starts_with(L"--frames=")) {
+            if (!ParseUnsignedInt(arg.data() + 9, outOptions.maxFrames)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid value for --frames.\n");
+                ok = false;
+                break;
+            }
+        } else if (arg == L"--scene") {
+            if (i + 1 >= argc || argv[i + 1][0] == L'\0') {
+                std::fprintf(stderr, "[CLI ERROR] Missing path after --scene.\n");
+                ok = false;
+                break;
+            }
+            outOptions.scenePath = argv[++i];
+        } else if (arg.starts_with(L"--scene=")) {
+            const std::wstring_view pathView = arg.substr(8);
+            if (pathView.empty()) {
+                std::fprintf(stderr, "[CLI ERROR] Missing path after --scene=.\n");
+                ok = false;
+                break;
+            }
+            outOptions.scenePath = pathView;
+        } else {
+            const int utf8Len = WideCharToMultiByte(
+                CP_UTF8, 0, arg.data(), static_cast<int>(arg.size()), nullptr, 0, nullptr, nullptr);
+            std::string utf8Arg(static_cast<size_t>(std::max(0, utf8Len)), '\0');
+            if (utf8Len > 0) {
+                WideCharToMultiByte(
+                    CP_UTF8, 0, arg.data(), static_cast<int>(arg.size()), utf8Arg.data(), utf8Len, nullptr, nullptr);
+            }
+            std::fprintf(stderr, "[CLI ERROR] Unrecognized CLI argument: %s\n", utf8Arg.c_str());
+            ok = false;
+            break;
         }
-
-        if (valuePos >= cmdLine.size() || cmdLine[valuePos] < L'0' || cmdLine[valuePos] > L'9') {
-            std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --frames (expected a positive integer).\n");
-            return false;
-        }
-
-        const wchar_t* valueStart = pCmdLine + valuePos;
-        wchar_t* endPtr = nullptr;
-        errno = 0;
-        const unsigned long parsed = std::wcstoul(valueStart, &endPtr, 10);
-        const bool validDelimiter = (*endPtr == L'\0' || *endPtr == L' ' || *endPtr == L'\t');
-        if (endPtr == valueStart || errno == ERANGE || !validDelimiter ||
-            parsed == 0 || parsed > std::numeric_limits<uint32_t>::max()) {
-            std::fprintf(
-                stderr,
-                "[CLI ERROR] Invalid value for --frames (expected an integer between 1 and %u).\n",
-                std::numeric_limits<uint32_t>::max());
-            return false;
-        }
-
-        outMaxFrames = static_cast<uint32_t>(parsed);
-        pos = static_cast<size_t>(endPtr - pCmdLine);
     }
 
-    return true;
+    LocalFree(argv);
+    return ok;
 }
 
 void ReportStartupError(const wchar_t* dialogMessage, const char* stderrMessage, bool skipMessageBox) {
@@ -173,18 +267,18 @@ void ReportStartupError(const wchar_t* dialogMessage, const char* stderrMessage,
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR pCmdLine, int nCmdShow) {
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pCmdLine*/, int nCmdShow) {
     AttachParentConsoleIfAvailable();
 
-    uint32_t maxFrames = 0;
-    if (!ParseMaxFramesArg(pCmdLine, maxFrames)) {
+    CliOptions cli{};
+    if (!ParseCliArgs(cli)) {
         return 1;
     }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     constexpr wchar_t kWindowClassName[] = L"ModernRendererWindowClass";
-    constexpr wchar_t kWindowTitle[] = L"Modern Renderer (DX12 Agility 1.620.1 | SM 6.9 | Enhanced Barriers)";
+    constexpr wchar_t kWindowTitle[] = L"Modern Renderer (DX12 Agility 1.620.1 | SM 6.9 | Meshlet Pipeline)";
     constexpr int kInitialWidth = 1280;
     constexpr int kInitialHeight = 720;
 
@@ -203,7 +297,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR pCmd
         .hIconSm = nullptr,
     };
 
-    const bool skipStartupDialog = (maxFrames > 0);
+    const bool skipStartupDialog = (cli.maxFrames > 0);
 
     if (!RegisterClassExW(&wc)) {
         ReportStartupError(
@@ -217,6 +311,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR pCmd
     AdjustWindowRectEx(&windowRect, WS_OVERLAPPEDWINDOW, FALSE, 0);
 
     AppState app{};
+    app.shadingMode = cli.shadingMode;
+
     HWND hwnd = CreateWindowExW(
         0,
         kWindowClassName,
@@ -244,22 +340,36 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR pCmd
     const uint32_t clientWidth = static_cast<uint32_t>(clientRect.right - clientRect.left);
     const uint32_t clientHeight = static_cast<uint32_t>(clientRect.bottom - clientRect.top);
 
-    const bool enableDebugLayer =
-        Dx12Context::kDefaultDebugLayer || HasCliFlag(pCmdLine, L"--debug-layer");
-    const bool enableVSync = !HasCliFlag(pCmdLine, L"--no-vsync");
-
-    if (!app.dx12.Initialize(hwnd, clientWidth, clientHeight, enableDebugLayer)) {
+    if (!app.dx12.Initialize(hwnd, clientWidth, clientHeight, cli.debugLayer, cli.scenePath)) {
         ReportStartupError(
-            L"Failed to initialize DirectX 12.",
-            "Failed to initialize DirectX 12.",
+            L"Failed to initialize DirectX 12 or load scene.",
+            "Failed to initialize DirectX 12 or load scene.",
             skipStartupDialog);
         DestroyWindow(hwnd);
         return 1;
     }
-    app.dx12.SetVSync(enableVSync);
+    app.dx12.SetVSync(cli.enableVSync);
+
+    // Frame camera on the loaded scene's bounding sphere using Infinite Reverse-Z projection.
+    const DirectX::XMFLOAT3 sceneCenter = app.dx12.GetMeshletScene().GetBoundsCenter();
+    const float sceneRadius = app.dx12.GetMeshletScene().GetBoundsRadius();
+    const float aspectRatio = static_cast<float>(clientWidth) / static_cast<float>(std::max(1u, clientHeight));
+    app.camera.SetPerspective(
+        DirectX::XMConvertToRadians(60.0f),
+        aspectRatio,
+        std::max(0.01f, sceneRadius * 0.02f));
+    app.camera.SetMoveSpeed(std::max(1.0f, sceneRadius * 2.0f));
+    app.camera.LookAt(
+        DirectX::XMFLOAT3{ sceneCenter.x, sceneCenter.y, sceneCenter.z - sceneRadius * 2.5f },
+        sceneCenter);
 
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
+
+    LARGE_INTEGER freq{};
+    LARGE_INTEGER prevCounter{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&prevCounter);
 
     uint32_t renderedFrames = 0;
 
@@ -280,11 +390,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR pCmd
 
         if (app.dx12.IsMinimized()) {
             WaitMessage();
+            QueryPerformanceCounter(&prevCounter);
             continue;
         }
 
+        LARGE_INTEGER nowCounter{};
+        QueryPerformanceCounter(&nowCounter);
+        const float deltaSeconds = std::min(
+            0.1f,
+            static_cast<float>(nowCounter.QuadPart - prevCounter.QuadPart) / static_cast<float>(freq.QuadPart));
+        prevCounter = nowCounter;
+
+        app.camera.Update(deltaSeconds, app.input);
+
         bool frameRendered = false;
-        if (!app.dx12.RenderFrame(&frameRendered)) {
+        if (!app.dx12.RenderFrame(app.camera, &frameRendered, app.shadingMode)) {
             app.exitCode = 1;
             app.running = false;
             DestroyWindow(hwnd);
@@ -293,7 +413,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR pCmd
 
         if (frameRendered) {
             ++renderedFrames;
-            if (maxFrames > 0 && renderedFrames >= maxFrames) {
+            if (cli.maxFrames > 0 && renderedFrames >= cli.maxFrames) {
                 DestroyWindow(hwnd);
             }
         }

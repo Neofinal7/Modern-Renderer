@@ -93,13 +93,51 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(d3d12ma)
 
 # ------------------------------------------------------------------------------
+# Fetch meshoptimizer (v1.3) and fastgltf (v1.0.1)
+# ------------------------------------------------------------------------------
+set(MESHOPT_BUILD_DEMO OFF CACHE BOOL "" FORCE)
+set(MESHOPT_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(MESHOPT_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    meshoptimizer
+    GIT_REPOSITORY "https://github.com/zeux/meshoptimizer.git"
+    GIT_TAG "v1.3"
+    GIT_SHALLOW TRUE
+    SYSTEM
+)
+FetchContent_MakeAvailable(meshoptimizer)
+
+set(FASTGLTF_COMPILE_AS_CPP20 ON CACHE BOOL "" FORCE)
+set(FASTGLTF_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(FASTGLTF_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(FASTGLTF_ENABLE_DOCS OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    fastgltf
+    GIT_REPOSITORY "https://github.com/spnda/fastgltf.git"
+    GIT_TAG "v1.0.1"
+    GIT_SHALLOW TRUE
+    SYSTEM
+)
+FetchContent_MakeAvailable(fastgltf)
+
+# ------------------------------------------------------------------------------
 # Executable target
 # ------------------------------------------------------------------------------
 add_executable(ModernRenderer WIN32
     src/main.cpp
+    src/Camera.hpp
+    src/Camera.cpp
+    src/DepthBuffer.hpp
+    src/DepthBuffer.cpp
     src/Dx12Context.hpp
     src/Dx12Context.cpp
-    shaders/triangle.hlsl
+    src/MeshletScene.hpp
+    src/MeshletScene.cpp
+    src/SceneConstants.hpp
+    src/SceneConstants.cpp
+    shaders/meshlet.hlsl
 )
 
 target_compile_features(ModernRenderer PRIVATE cxx_std_20)
@@ -133,21 +171,25 @@ endif()
 
 target_link_libraries(ModernRenderer PRIVATE
     D3D12MemoryAllocator
+    meshoptimizer
+    fastgltf::fastgltf
     d3d12
     dxgi
     dxguid
     user32
+    shell32
 )
 
 # ------------------------------------------------------------------------------
 # Compile HLSL shaders (Shader Model 6.9) at build time via DXC
 # ------------------------------------------------------------------------------
-set_source_files_properties(shaders/triangle.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/meshlet.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 
-set(SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/triangle.hlsl")
+set(MESHLET_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/meshlet.hlsl")
 set(SHADER_STAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>")
-set(TRIANGLE_MS_DXIL "${SHADER_STAGE_DIR}/triangle.ms.dxil")
-set(TRIANGLE_PS_DXIL "${SHADER_STAGE_DIR}/triangle.ps.dxil")
+set(MESHLET_AS_DXIL "${SHADER_STAGE_DIR}/meshlet.as.dxil")
+set(MESHLET_MS_DXIL "${SHADER_STAGE_DIR}/meshlet.ms.dxil")
+set(MESHLET_PS_DXIL "${SHADER_STAGE_DIR}/meshlet.ps.dxil")
 
 set(DXC_COMMON_FLAGS
     -WX
@@ -159,30 +201,40 @@ set(DXC_COMMON_FLAGS
 )
 
 add_custom_command(
-    OUTPUT "${TRIANGLE_MS_DXIL}"
+    OUTPUT "${MESHLET_AS_DXIL}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
-    COMMAND "${DXC_EXECUTABLE}" -T ms_6_9 -E MSMain ${DXC_COMMON_FLAGS} -Fo "${TRIANGLE_MS_DXIL}" "${SHADER_SOURCE}"
-    DEPENDS "${SHADER_SOURCE}"
-    COMMENT "Compiling triangle.hlsl (MSMain -> ms_6_9) with DXC"
+    COMMAND "${DXC_EXECUTABLE}" -T as_6_9 -E ASMain ${DXC_COMMON_FLAGS} -Fo "${MESHLET_AS_DXIL}" "${MESHLET_SHADER_SOURCE}"
+    DEPENDS "${MESHLET_SHADER_SOURCE}"
+    COMMENT "Compiling meshlet.hlsl (ASMain -> as_6_9) with DXC"
     VERBATIM
 )
 
 add_custom_command(
-    OUTPUT "${TRIANGLE_PS_DXIL}"
+    OUTPUT "${MESHLET_MS_DXIL}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
-    COMMAND "${DXC_EXECUTABLE}" -T ps_6_9 -E PSMain ${DXC_COMMON_FLAGS} -Fo "${TRIANGLE_PS_DXIL}" "${SHADER_SOURCE}"
-    DEPENDS "${SHADER_SOURCE}"
-    COMMENT "Compiling triangle.hlsl (PSMain -> ps_6_9) with DXC"
+    COMMAND "${DXC_EXECUTABLE}" -T ms_6_9 -E MSMain ${DXC_COMMON_FLAGS} -Fo "${MESHLET_MS_DXIL}" "${MESHLET_SHADER_SOURCE}"
+    DEPENDS "${MESHLET_SHADER_SOURCE}"
+    COMMENT "Compiling meshlet.hlsl (MSMain -> ms_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${MESHLET_PS_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T ps_6_9 -E PSMain ${DXC_COMMON_FLAGS} -Fo "${MESHLET_PS_DXIL}" "${MESHLET_SHADER_SOURCE}"
+    DEPENDS "${MESHLET_SHADER_SOURCE}"
+    COMMENT "Compiling meshlet.hlsl (PSMain -> ps_6_9) with DXC"
     VERBATIM
 )
 
 add_custom_target(CompileShaders ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ModernRenderer>/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${TRIANGLE_MS_DXIL}"
-        "${TRIANGLE_PS_DXIL}"
+        "${MESHLET_AS_DXIL}"
+        "${MESHLET_MS_DXIL}"
+        "${MESHLET_PS_DXIL}"
         "$<TARGET_FILE_DIR:ModernRenderer>/shaders/"
-    DEPENDS "${TRIANGLE_MS_DXIL}" "${TRIANGLE_PS_DXIL}"
+    DEPENDS "${MESHLET_AS_DXIL}" "${MESHLET_MS_DXIL}" "${MESHLET_PS_DXIL}"
     COMMENT "Staging compiled SM 6.9 shaders to $<TARGET_FILE_DIR:ModernRenderer>/shaders/"
 )
 

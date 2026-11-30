@@ -1,5 +1,9 @@
 #pragma once
 
+#include "DepthBuffer.hpp"
+#include "MeshletScene.hpp"
+#include "SceneConstants.hpp"
+
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <D3D12MemAlloc.h>
@@ -9,7 +13,11 @@
 #include <atomic>
 #include <bitset>
 #include <cstdint>
+#include <filesystem>
+#include <functional>
 #include <vector>
+
+class Camera;
 
 static_assert(D3D12_SDK_VERSION == 620,
     "Must build against DirectX 12 Agility SDK 1.620.1 (D3D12_SDK_VERSION == 620).");
@@ -41,7 +49,8 @@ public:
         HWND hwnd,
         uint32_t width,
         uint32_t height,
-        bool enableDebugLayer = kDefaultDebugLayer);
+        bool enableDebugLayer = kDefaultDebugLayer,
+        const std::filesystem::path& scenePath = {});
     void Shutdown();
 
     [[nodiscard]] bool Resize(uint32_t width, uint32_t height);
@@ -50,12 +59,27 @@ public:
     void SetVSync(bool enabled) noexcept { m_vsyncEnabled = enabled; }
     [[nodiscard]] bool IsVSyncEnabled() const noexcept { return m_vsyncEnabled; }
 
-    [[nodiscard]] bool RenderFrame(bool* outRendered = nullptr);
+    [[nodiscard]] bool RenderFrame(
+        const Camera& camera,
+        bool* outRendered = nullptr,
+        uint32_t shadingMode = 0);
 
     [[nodiscard]] uint32_t GetErrorCount() const noexcept { return m_debugMessageErrorCount.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t GetWarningCount() const noexcept { return m_debugMessageWarningCount.load(std::memory_order_relaxed); }
     [[nodiscard]] D3D_SHADER_MODEL GetHighestShaderModel() const noexcept { return m_highestShaderModel; }
     [[nodiscard]] D3D12_MESH_SHADER_TIER GetMeshShaderTier() const noexcept { return m_meshShaderTier; }
+
+    // Minimal subsystem accessors
+    [[nodiscard]] ID3D12Device16* GetDevice() const noexcept { return m_device.Get(); }
+    [[nodiscard]] D3D12MA::Allocator* GetAllocator() const noexcept { return m_allocator.Get(); }
+    [[nodiscard]] ID3D12RootSignature* GetUniversalRootSignature() const noexcept { return m_universalRootSignature.Get(); }
+    [[nodiscard]] DXGI_FORMAT GetRtvFormat() const noexcept { return m_rtvFormat; }
+    [[nodiscard]] const MeshletScene& GetMeshletScene() const noexcept { return m_meshletScene; }
+
+    [[nodiscard]] uint32_t AllocateBindlessSlot();
+    void FreeBindlessSlot(uint32_t index);
+    [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE GetBindlessCpuHandle(uint32_t index) const noexcept;
+    [[nodiscard]] bool ExecuteImmediateCommands(const std::function<bool(ID3D12GraphicsCommandList10*)>& recordFn);
 
 private:
     struct FrameContext {
@@ -70,14 +94,10 @@ private:
     bool CreateSwapChain(HWND hwnd, uint32_t width, uint32_t height);
     bool CreateRtvHeapAndBackBuffers();
     bool CreateFrameResources();
-    bool CreateTriangleVertexBuffer();
-    bool CreateTrianglePipeline();
+    bool CreateUniversalRootSignature();
     [[nodiscard]] bool WaitForGpu();
     [[nodiscard]] bool WaitForFenceValue(uint64_t fenceValue);
 
-    [[nodiscard]] uint32_t AllocateBindlessSlot();
-    void FreeBindlessSlot(uint32_t index);
-    [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE GetBindlessCpuHandle(uint32_t index) const noexcept;
     [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE GetRtvHandle(uint32_t backBufferIndex) const noexcept;
 
     static void __stdcall OnD3d12DebugMessage(
@@ -111,10 +131,11 @@ private:
 
     std::array<FrameContext, kMaxFramesInFlight> m_frames{};
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList10> m_commandList;
-    Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_triangleVertexBuffer;
-    uint32_t m_triangleVertexSrvIndex = kInvalidDescriptorIndex;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> m_triangleRootSignature;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_trianglePipelineState;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> m_universalRootSignature;
+
+    DepthBuffer m_depthBuffer;
+    SceneConstants m_sceneConstants;
+    MeshletScene m_meshletScene;
 
     Microsoft::WRL::ComPtr<ID3D12Fence> m_fence;
     HANDLE m_fenceEvent = nullptr;
