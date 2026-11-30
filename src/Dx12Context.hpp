@@ -1,0 +1,140 @@
+#pragma once
+
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <D3D12MemAlloc.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <atomic>
+#include <bitset>
+#include <cstdint>
+#include <vector>
+
+static_assert(D3D12_SDK_VERSION == 620,
+    "Must build against DirectX 12 Agility SDK 1.620.1 (D3D12_SDK_VERSION == 620).");
+static_assert(D3D_SHADER_MODEL_6_9 == 0x69,
+    "Must build against headers defining Shader Model 6.9.");
+
+class Dx12Context final {
+public:
+    static constexpr uint32_t kBackBufferCount = 3;
+    static constexpr uint32_t kMaxFramesInFlight = 2;
+    static constexpr uint32_t kBindlessDescriptorCapacity = 4096;
+    static constexpr uint32_t kInvalidDescriptorIndex = UINT32_MAX;
+
+#ifdef _DEBUG
+    static constexpr bool kDefaultDebugLayer = true;
+#else
+    static constexpr bool kDefaultDebugLayer = false;
+#endif
+
+    Dx12Context() = default;
+    ~Dx12Context();
+
+    Dx12Context(const Dx12Context&) = delete;
+    Dx12Context& operator=(const Dx12Context&) = delete;
+    Dx12Context(Dx12Context&&) = delete;
+    Dx12Context& operator=(Dx12Context&&) = delete;
+
+    [[nodiscard]] bool Initialize(
+        HWND hwnd,
+        uint32_t width,
+        uint32_t height,
+        bool enableDebugLayer = kDefaultDebugLayer);
+    void Shutdown();
+
+    [[nodiscard]] bool Resize(uint32_t width, uint32_t height);
+    void SetMinimized(bool minimized) noexcept { m_minimized = minimized; }
+    [[nodiscard]] bool IsMinimized() const noexcept { return m_minimized; }
+    void SetVSync(bool enabled) noexcept { m_vsyncEnabled = enabled; }
+    [[nodiscard]] bool IsVSyncEnabled() const noexcept { return m_vsyncEnabled; }
+
+    [[nodiscard]] bool RenderFrame(bool* outRendered = nullptr);
+
+    [[nodiscard]] uint32_t GetErrorCount() const noexcept { return m_debugMessageErrorCount.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t GetWarningCount() const noexcept { return m_debugMessageWarningCount.load(std::memory_order_relaxed); }
+    [[nodiscard]] D3D_SHADER_MODEL GetHighestShaderModel() const noexcept { return m_highestShaderModel; }
+    [[nodiscard]] D3D12_MESH_SHADER_TIER GetMeshShaderTier() const noexcept { return m_meshShaderTier; }
+
+private:
+    struct FrameContext {
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> commandAllocator;
+        uint64_t fenceValue = 0;
+    };
+
+    bool CreateDeviceAndQueue();
+    bool VerifyModernFeatures();
+    bool CreateAllocator();
+    bool CreateBindlessDescriptorHeap();
+    bool CreateSwapChain(HWND hwnd, uint32_t width, uint32_t height);
+    bool CreateRtvHeapAndBackBuffers();
+    bool CreateFrameResources();
+    bool CreateTriangleVertexBuffer();
+    bool CreateTrianglePipeline();
+    [[nodiscard]] bool WaitForGpu();
+    [[nodiscard]] bool WaitForFenceValue(uint64_t fenceValue);
+
+    [[nodiscard]] uint32_t AllocateBindlessSlot();
+    void FreeBindlessSlot(uint32_t index);
+    [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE GetBindlessCpuHandle(uint32_t index) const noexcept;
+    [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE GetRtvHandle(uint32_t backBufferIndex) const noexcept;
+
+    static void __stdcall OnD3d12DebugMessage(
+        D3D12_MESSAGE_CATEGORY category,
+        D3D12_MESSAGE_SEVERITY severity,
+        D3D12_MESSAGE_ID id,
+        LPCSTR description,
+        void* context);
+
+    Microsoft::WRL::ComPtr<IDXGIFactory7> m_factory;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> m_adapter;
+    Microsoft::WRL::ComPtr<ID3D12Device16> m_device;
+    Microsoft::WRL::ComPtr<D3D12MA::Allocator> m_allocator;
+    Microsoft::WRL::ComPtr<ID3D12InfoQueue1> m_infoQueue;
+    DWORD m_infoQueueCookie = 0;
+
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> m_commandQueue;
+    Microsoft::WRL::ComPtr<IDXGISwapChain4> m_swapChain;
+    HANDLE m_swapChainWaitableObject = nullptr;
+
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_rtvHeap;
+    uint32_t m_rtvDescriptorSize = 0;
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kBackBufferCount> m_backBuffers{};
+    std::array<uint64_t, kBackBufferCount> m_backBufferFenceValues{};
+
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_bindlessHeap;
+    uint32_t m_bindlessDescriptorSize = 0;
+    uint32_t m_bindlessNextSlot = 0;
+    std::vector<uint32_t> m_bindlessFreeSlots;
+    std::bitset<kBindlessDescriptorCapacity> m_bindlessSlotInUse{};
+
+    std::array<FrameContext, kMaxFramesInFlight> m_frames{};
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList10> m_commandList;
+    Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_triangleVertexBuffer;
+    uint32_t m_triangleVertexSrvIndex = kInvalidDescriptorIndex;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> m_triangleRootSignature;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_trianglePipelineState;
+
+    Microsoft::WRL::ComPtr<ID3D12Fence> m_fence;
+    HANDLE m_fenceEvent = nullptr;
+    uint64_t m_nextFenceValue = 0;
+
+    uint32_t m_currentFrameIndex = 0;
+    uint32_t m_width = 0;
+    uint32_t m_height = 0;
+    uint32_t m_swapChainFlags = 0;
+    DXGI_FORMAT m_swapChainFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    DXGI_FORMAT m_rtvFormat = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    D3D_SHADER_MODEL m_highestShaderModel = D3D_SHADER_MODEL_NONE;
+    D3D12_MESH_SHADER_TIER m_meshShaderTier = D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+
+    bool m_initialized = false;
+    bool m_minimized = false;
+    bool m_tearingSupported = false;
+    bool m_vsyncEnabled = true;
+    bool m_debugLayerRequested = false;
+    bool m_debugLayerActive = false;
+    std::atomic<uint32_t> m_debugMessageErrorCount{ 0 };
+    std::atomic<uint32_t> m_debugMessageWarningCount{ 0 };
+};
