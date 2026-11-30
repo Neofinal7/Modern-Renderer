@@ -1,5 +1,7 @@
 #include "Dx12Context.hpp"
 
+#include "Camera.hpp"
+
 #include <d3d12sdklayers.h>
 #include <d3dx12.h>
 #include <dxgidebug.h>
@@ -8,8 +10,6 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <string>
 #include <vector>
 
@@ -127,53 +127,6 @@ const char* MeshShaderTierToString(D3D12_MESH_SHADER_TIER tier) noexcept {
     }
 }
 
-std::filesystem::path GetExecutableDirectory() {
-    std::wstring pathBuffer(MAX_PATH, L'\0');
-    for (;;) {
-        const DWORD length = GetModuleFileNameW(nullptr, pathBuffer.data(), static_cast<DWORD>(pathBuffer.size()));
-        if (length == 0) {
-            return {};
-        }
-        if (length < pathBuffer.size() - 1) {
-            pathBuffer.resize(length);
-            return std::filesystem::path(pathBuffer).parent_path();
-        }
-        pathBuffer.resize(pathBuffer.size() * 2);
-    }
-}
-
-bool ReadBinaryFile(const std::filesystem::path& filePath, std::vector<uint8_t>& outBytes) {
-    std::ifstream file(filePath, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) {
-        const std::string utf8Path = filePath.string();
-        char buffer[1024];
-        std::snprintf(buffer, sizeof(buffer), "Failed to open shader binary: %s", utf8Path.c_str());
-        LogMessage("DX12 ERROR", buffer);
-        return false;
-    }
-
-    const std::streamoff size = file.tellg();
-    if (size <= 0) {
-        const std::string utf8Path = filePath.string();
-        char buffer[1024];
-        std::snprintf(buffer, sizeof(buffer), "Shader binary is empty or unreadable: %s", utf8Path.c_str());
-        LogMessage("DX12 ERROR", buffer);
-        return false;
-    }
-
-    outBytes.resize(static_cast<size_t>(size));
-    file.seekg(0, std::ios::beg);
-    if (!file.read(reinterpret_cast<char*>(outBytes.data()), size)) {
-        const std::string utf8Path = filePath.string();
-        char buffer[1024];
-        std::snprintf(buffer, sizeof(buffer), "Failed to read shader binary: %s", utf8Path.c_str());
-        LogMessage("DX12 ERROR", buffer);
-        return false;
-    }
-
-    return true;
-}
-
 ComPtr<ID3D12Device16> TryCreateDevice(IDXGIAdapter1* adapter) {
     static constexpr D3D_FEATURE_LEVEL kFeatureLevels[] = {
         D3D_FEATURE_LEVEL_12_2,
@@ -195,7 +148,12 @@ Dx12Context::~Dx12Context() {
     Shutdown();
 }
 
-bool Dx12Context::Initialize(HWND hwnd, uint32_t width, uint32_t height, bool enableDebugLayer) {
+bool Dx12Context::Initialize(
+    HWND hwnd,
+    uint32_t width,
+    uint32_t height,
+    bool enableDebugLayer,
+    const std::filesystem::path& scenePath) {
     if (m_initialized) {
         return true;
     }
@@ -239,11 +197,19 @@ bool Dx12Context::Initialize(HWND hwnd, uint32_t width, uint32_t height, bool en
         Shutdown();
         return false;
     }
-    if (!CreateTriangleVertexBuffer()) {
+    if (!CreateUniversalRootSignature()) {
         Shutdown();
         return false;
     }
-    if (!CreateTrianglePipeline()) {
+    if (!m_depthBuffer.Initialize(m_device.Get(), m_allocator.Get(), width, height)) {
+        Shutdown();
+        return false;
+    }
+    if (!m_sceneConstants.Initialize(*this)) {
+        Shutdown();
+        return false;
+    }
+    if (!m_meshletScene.Initialize(*this, scenePath)) {
         Shutdown();
         return false;
     }
@@ -264,13 +230,10 @@ void Dx12Context::Shutdown() {
     }
     m_fence.Reset();
 
-    m_trianglePipelineState.Reset();
-    m_triangleRootSignature.Reset();
-    if (m_triangleVertexSrvIndex != kInvalidDescriptorIndex) {
-        FreeBindlessSlot(m_triangleVertexSrvIndex);
-        m_triangleVertexSrvIndex = kInvalidDescriptorIndex;
-    }
-    m_triangleVertexBuffer.Reset();
+    m_meshletScene.Shutdown(*this);
+    m_sceneConstants.Shutdown(*this);
+    m_depthBuffer.Shutdown();
+    m_universalRootSignature.Reset();
     m_commandList.Reset();
     for (auto& frame : m_frames) {
         frame.commandAllocator.Reset();
@@ -738,188 +701,14 @@ bool Dx12Context::CreateFrameResources() {
     return true;
 }
 
-bool Dx12Context::CreateTriangleVertexBuffer() {
-    struct TriangleVertex {
-        float position[3];
-        float color[3];
-    };
-    static_assert(sizeof(TriangleVertex) == 24, "TriangleVertex must stay tightly packed (6 floats).");
-
-    constexpr std::array<TriangleVertex, 3> kTriangleVertices{ {
-        { {  0.0f,  0.5f, 0.0f }, { 1.0f, 0.0f, 0.0f } },
-        { {  0.5f, -0.5f, 0.0f }, { 0.0f, 1.0f, 0.0f } },
-        { { -0.5f, -0.5f, 0.0f }, { 0.0f, 0.0f, 1.0f } },
-    } };
-    constexpr UINT64 kVertexBufferSize = sizeof(kTriangleVertices);
-
-    const D3D12_RESOURCE_DESC1 bufferDesc{
-        .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
-        .Alignment = 0,
-        .Width = kVertexBufferSize,
-        .Height = 1,
-        .DepthOrArraySize = 1,
-        .MipLevels = 1,
-        .Format = DXGI_FORMAT_UNKNOWN,
-        .SampleDesc = { 1, 0 },
-        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        .Flags = D3D12_RESOURCE_FLAG_NONE,
-        .SamplerFeedbackMipRegion = { 0, 0, 0 },
-    };
-
-    const D3D12MA::ALLOCATION_DESC defaultAllocDesc{
-        .Flags = D3D12MA::ALLOCATION_FLAG_NONE,
-        .HeapType = D3D12_HEAP_TYPE_DEFAULT,
-        .ExtraHeapFlags = D3D12_HEAP_FLAG_NONE,
-        .CustomPool = nullptr,
-        .pPrivateData = nullptr,
-    };
-
-    HRESULT hr = m_allocator->CreateResource3(
-        &defaultAllocDesc,
-        &bufferDesc,
-        D3D12_BARRIER_LAYOUT_UNDEFINED,
-        nullptr,
-        0,
-        nullptr,
-        &m_triangleVertexBuffer,
-        IID_NULL,
-        nullptr);
-    if (FAILED(hr)) {
-        LogHrError("D3D12MA::Allocator::CreateResource3(TriangleVertexBuffer)", hr);
-        return false;
-    }
-    m_triangleVertexBuffer->SetName(L"TriangleVertexBuffer");
-    m_triangleVertexBuffer->GetResource()->SetName(L"TriangleVertexBuffer");
-
-    const D3D12MA::ALLOCATION_DESC uploadAllocDesc{
-        .Flags = D3D12MA::ALLOCATION_FLAG_NONE,
-        .HeapType = D3D12_HEAP_TYPE_UPLOAD,
-        .ExtraHeapFlags = D3D12_HEAP_FLAG_NONE,
-        .CustomPool = nullptr,
-        .pPrivateData = nullptr,
-    };
-
-    ComPtr<D3D12MA::Allocation> uploadBuffer;
-    hr = m_allocator->CreateResource3(
-        &uploadAllocDesc,
-        &bufferDesc,
-        D3D12_BARRIER_LAYOUT_UNDEFINED,
-        nullptr,
-        0,
-        nullptr,
-        &uploadBuffer,
-        IID_NULL,
-        nullptr);
-    if (FAILED(hr)) {
-        LogHrError("D3D12MA::Allocator::CreateResource3(TriangleUploadBuffer)", hr);
-        return false;
-    }
-    uploadBuffer->SetName(L"TriangleVertexUploadBuffer");
-    uploadBuffer->GetResource()->SetName(L"TriangleVertexUploadBuffer");
-
-    void* mappedData = nullptr;
-    const D3D12_RANGE readRange{ 0, 0 };
-    hr = uploadBuffer->GetResource()->Map(0, &readRange, &mappedData);
-    if (FAILED(hr)) {
-        LogHrError("UploadBuffer::Map", hr);
-        return false;
-    }
-    std::memcpy(mappedData, kTriangleVertices.data(), static_cast<size_t>(kVertexBufferSize));
-    uploadBuffer->GetResource()->Unmap(0, nullptr);
-
-    hr = m_frames[0].commandAllocator->Reset();
-    if (FAILED(hr)) {
-        LogHrError("CommandAllocator::Reset (vertex upload)", hr);
-        return false;
-    }
-    hr = m_commandList->Reset(m_frames[0].commandAllocator.Get(), nullptr);
-    if (FAILED(hr)) {
-        LogHrError("CommandList::Reset (vertex upload)", hr);
-        return false;
-    }
-
-    ID3D12Resource* const vbResource = m_triangleVertexBuffer->GetResource();
-    ID3D12Resource* const uploadResource = uploadBuffer->GetResource();
-
-    m_commandList->CopyBufferRegion(vbResource, 0, uploadResource, 0, kVertexBufferSize);
-
-    // Enhanced Barrier: COPY_DEST -> SHADER_RESOURCE (NON_PIXEL_SHADING for Mesh Shader read)
-    const D3D12_BUFFER_BARRIER vbToSrvBarrier{
-        .SyncBefore = D3D12_BARRIER_SYNC_COPY,
-        .SyncAfter = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
-        .AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST,
-        .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-        .pResource = vbResource,
-        .Offset = 0,
-        .Size = UINT64_MAX,
-    };
-    const D3D12_BARRIER_GROUP vbBarrierGroup{
-        .Type = D3D12_BARRIER_TYPE_BUFFER,
-        .NumBarriers = 1,
-        .pBufferBarriers = &vbToSrvBarrier,
-    };
-    m_commandList->Barrier(1, &vbBarrierGroup);
-
-    hr = m_commandList->Close();
-    if (FAILED(hr)) {
-        LogHrError("CommandList::Close (vertex upload)", hr);
-        return false;
-    }
-
-    ID3D12CommandList* const commandLists[] = { m_commandList.Get() };
-    m_commandQueue->ExecuteCommandLists(1, commandLists);
-
-    if (!WaitForGpu()) {
-        return false;
-    }
-
-    m_triangleVertexSrvIndex = AllocateBindlessSlot();
-    if (m_triangleVertexSrvIndex == kInvalidDescriptorIndex) {
-        LogMessage("DX12 ERROR", "Bindless descriptor heap exhausted while allocating triangle vertex SRV slot.");
-        return false;
-    }
-
-    const D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{
-        .Format = DXGI_FORMAT_UNKNOWN,
-        .ViewDimension = D3D12_SRV_DIMENSION_BUFFER,
-        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        .Buffer = {
-            .FirstElement = 0,
-            .NumElements = static_cast<UINT>(kTriangleVertices.size()),
-            .StructureByteStride = sizeof(TriangleVertex),
-            .Flags = D3D12_BUFFER_SRV_FLAG_NONE,
-        },
-    };
-    m_device->CreateShaderResourceView(
-        vbResource,
-        &srvDesc,
-        GetBindlessCpuHandle(m_triangleVertexSrvIndex));
-
-    return true;
-}
-
-bool Dx12Context::CreateTrianglePipeline() {
-    const std::filesystem::path exeDir = GetExecutableDirectory();
-    if (exeDir.empty()) {
-        LogMessage("DX12 ERROR", "Failed to determine executable directory for loading shaders.");
-        return false;
-    }
-
-    const std::filesystem::path shaderDir = exeDir / L"shaders";
-    std::vector<uint8_t> msBytecode;
-    std::vector<uint8_t> psBytecode;
-    if (!ReadBinaryFile(shaderDir / L"triangle.ms.dxil", msBytecode) ||
-        !ReadBinaryFile(shaderDir / L"triangle.ps.dxil", psBytecode)) {
-        return false;
-    }
-
-    // Bindless root signature: 1 root constant (vertexBufferIndex at b0) + directly indexed CBV_SRV_UAV heap.
+bool Dx12Context::CreateUniversalRootSignature() {
+    // Universal bindless root signature: 16x 32-bit constants at b0 + directly indexed CBV_SRV_UAV heap.
     const D3D12_ROOT_PARAMETER1 rootParameter{
         .ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
         .Constants = {
             .ShaderRegister = 0,
             .RegisterSpace = 0,
-            .Num32BitValues = 1,
+            .Num32BitValues = 16,
         },
         .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL,
     };
@@ -950,58 +739,48 @@ bool Dx12Context::CreateTrianglePipeline() {
         0,
         serializedRootSig->GetBufferPointer(),
         serializedRootSig->GetBufferSize(),
-        IID_PPV_ARGS(&m_triangleRootSignature));
+        IID_PPV_ARGS(&m_universalRootSignature));
     if (FAILED(hr)) {
         LogHrError("CreateRootSignature", hr);
         return false;
     }
-    m_triangleRootSignature->SetName(L"TriangleBindlessRootSignature");
+    m_universalRootSignature->SetName(L"UniversalBindlessRootSignature");
+    return true;
+}
 
-    // Disable depth/stencil testing explicitly because no depth buffer is bound.
-    CD3DX12_DEPTH_STENCIL_DESC depthStencilDesc(CD3DX12_DEFAULT{});
-    depthStencilDesc.DepthEnable = FALSE;
-    depthStencilDesc.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-    depthStencilDesc.StencilEnable = FALSE;
-
-    D3D12_RT_FORMAT_ARRAY rtFormats{};
-    rtFormats.NumRenderTargets = 1;
-    rtFormats.RTFormats[0] = m_rtvFormat;
-
-    struct alignas(void*) MeshPipelineStateStream {
-        CD3DX12_PIPELINE_STATE_STREAM_ROOT_SIGNATURE pRootSignature;
-        CD3DX12_PIPELINE_STATE_STREAM_MS MS;
-        CD3DX12_PIPELINE_STATE_STREAM_PS PS;
-        CD3DX12_PIPELINE_STATE_STREAM_BLEND_DESC BlendState;
-        CD3DX12_PIPELINE_STATE_STREAM_DEPTH_STENCIL DepthStencilState;
-        CD3DX12_PIPELINE_STATE_STREAM_RASTERIZER RasterizerState;
-        CD3DX12_PIPELINE_STATE_STREAM_RENDER_TARGET_FORMATS RTVFormats;
-        CD3DX12_PIPELINE_STATE_STREAM_SAMPLE_DESC SampleDesc;
-        CD3DX12_PIPELINE_STATE_STREAM_SAMPLE_MASK SampleMask;
-    } psoStream{
-        .pRootSignature = m_triangleRootSignature.Get(),
-        .MS = D3D12_SHADER_BYTECODE{ msBytecode.data(), msBytecode.size() },
-        .PS = D3D12_SHADER_BYTECODE{ psBytecode.data(), psBytecode.size() },
-        .BlendState = CD3DX12_BLEND_DESC(CD3DX12_DEFAULT{}),
-        .DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(depthStencilDesc),
-        .RasterizerState = CD3DX12_RASTERIZER_DESC(CD3DX12_DEFAULT{}),
-        .RTVFormats = rtFormats,
-        .SampleDesc = DXGI_SAMPLE_DESC{ 1, 0 },
-        .SampleMask = UINT_MAX,
-    };
-
-    const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc{
-        .SizeInBytes = sizeof(psoStream),
-        .pPipelineStateSubobjectStream = &psoStream,
-    };
-
-    hr = m_device->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&m_trianglePipelineState));
-    if (FAILED(hr)) {
-        LogHrError("CreatePipelineState(MeshShaderPSO)", hr);
+bool Dx12Context::ExecuteImmediateCommands(const std::function<bool(ID3D12GraphicsCommandList10*)>& recordFn) {
+    if (!recordFn || !m_frames[0].commandAllocator || !m_commandList) {
         return false;
     }
-    m_trianglePipelineState->SetName(L"TriangleMeshPipelineState");
+    if (!WaitForGpu()) {
+        return false;
+    }
 
-    return true;
+    HRESULT hr = m_frames[0].commandAllocator->Reset();
+    if (FAILED(hr)) {
+        LogHrError("CommandAllocator::Reset (immediate)", hr);
+        return false;
+    }
+    hr = m_commandList->Reset(m_frames[0].commandAllocator.Get(), nullptr);
+    if (FAILED(hr)) {
+        LogHrError("CommandList::Reset (immediate)", hr);
+        return false;
+    }
+
+    if (!recordFn(m_commandList.Get())) {
+        m_commandList->Close();
+        return false;
+    }
+
+    hr = m_commandList->Close();
+    if (FAILED(hr)) {
+        LogHrError("CommandList::Close (immediate)", hr);
+        return false;
+    }
+
+    ID3D12CommandList* const commandLists[] = { m_commandList.Get() };
+    m_commandQueue->ExecuteCommandLists(1, commandLists);
+    return WaitForGpu();
 }
 
 bool Dx12Context::Resize(uint32_t width, uint32_t height) {
@@ -1049,10 +828,19 @@ bool Dx12Context::Resize(uint32_t width, uint32_t height) {
         return false;
     }
 
+    if (!m_depthBuffer.Resize(m_device.Get(), m_allocator.Get(), width, height)) {
+        m_initialized = false;
+        return false;
+    }
+
     return true;
 }
 
-bool Dx12Context::RenderFrame(bool* outRendered) {
+static_assert(
+    SceneConstants::kBufferCount == Dx12Context::kBackBufferCount,
+    "SceneConstants::kBufferCount must match Dx12Context::kBackBufferCount.");
+
+bool Dx12Context::RenderFrame(const Camera& camera, bool* outRendered, uint32_t shadingMode) {
     if (outRendered) {
         *outRendered = false;
     }
@@ -1076,6 +864,8 @@ bool Dx12Context::RenderFrame(bool* outRendered) {
     if (!WaitForFenceValue(m_backBufferFenceValues[backBufferIndex])) {
         return false;
     }
+
+    m_sceneConstants.Update(backBufferIndex, camera);
 
     HRESULT hr = frame.commandAllocator->Reset();
     if (FAILED(hr)) {
@@ -1115,12 +905,14 @@ bool Dx12Context::RenderFrame(bool* outRendered) {
     };
     m_commandList->Barrier(1, &toRenderTargetGroup);
 
-    // Clear the swapchain backbuffer to a solid color.
+    // Clear the swapchain backbuffer and Infinite Reverse-Z depth buffer.
     constexpr float kClearColor[4] = { 0.04f, 0.09f, 0.16f, 1.0f };
     const D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = GetRtvHandle(backBufferIndex);
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle = m_depthBuffer.GetDsvHandle();
     m_commandList->ClearRenderTargetView(rtvHandle, kClearColor, 0, nullptr);
+    m_depthBuffer.TransitionToWriteAndClear(m_commandList.Get());
 
-    // Draw the colored triangle using the Mesh Shader + Pixel Shader PSO.
+    // Draw GPU-culled meshlets using AS + MS + PS PSO and bindless ResourceDescriptorHeap.
     const D3D12_VIEWPORT viewport{
         .TopLeftX = 0.0f,
         .TopLeftY = 0.0f,
@@ -1138,13 +930,11 @@ bool Dx12Context::RenderFrame(bool* outRendered) {
 
     ID3D12DescriptorHeap* const descriptorHeaps[] = { m_bindlessHeap.Get() };
     m_commandList->SetDescriptorHeaps(1, descriptorHeaps);
-    m_commandList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+    m_commandList->OMSetRenderTargets(1, &rtvHandle, FALSE, &dsvHandle);
     m_commandList->RSSetViewports(1, &viewport);
     m_commandList->RSSetScissorRects(1, &scissorRect);
-    m_commandList->SetGraphicsRootSignature(m_triangleRootSignature.Get());
-    m_commandList->SetGraphicsRoot32BitConstant(0, m_triangleVertexSrvIndex, 0);
-    m_commandList->SetPipelineState(m_trianglePipelineState.Get());
-    m_commandList->DispatchMesh(1, 1, 1);
+    m_commandList->SetGraphicsRootSignature(m_universalRootSignature.Get());
+    m_meshletScene.Render(m_commandList.Get(), m_sceneConstants.GetBindlessCbvIndex(backBufferIndex), shadingMode);
 
     // Enhanced Barrier: RENDER_TARGET -> PRESENT
     const D3D12_TEXTURE_BARRIER toPresentBarrier{
