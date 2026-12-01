@@ -30,6 +30,10 @@ struct AppState {
     Dx12Context dx12;
     Camera camera;
     Camera::InputState input{};
+    SunLightSettings sunSettings{};
+    PhysicalCameraExposure cameraExposure{};
+    uint8_t sunLowerHeldMask = 0;
+    uint8_t sunRaiseHeldMask = 0;
     bool rightMouseDragging = false;
     int lastMouseX = 0;
     int lastMouseY = 0;
@@ -93,6 +97,18 @@ void UpdateKeyInput(AppState& app, WPARAM key, bool isDown) noexcept {
     case 'E': app.input.moveUp = isDown; break;
     case 'Q': app.input.moveDown = isDown; break;
     case VK_SHIFT: app.input.boost = isDown; break;
+    case VK_OEM_4: // '['
+        if (isDown) { app.sunLowerHeldMask |= 0x01u; } else { app.sunLowerHeldMask &= ~0x01u; }
+        break;
+    case VK_DOWN:
+        if (isDown) { app.sunLowerHeldMask |= 0x02u; } else { app.sunLowerHeldMask &= ~0x02u; }
+        break;
+    case VK_OEM_6: // ']'
+        if (isDown) { app.sunRaiseHeldMask |= 0x01u; } else { app.sunRaiseHeldMask &= ~0x01u; }
+        break;
+    case VK_UP:
+        if (isDown) { app.sunRaiseHeldMask |= 0x02u; } else { app.sunRaiseHeldMask &= ~0x02u; }
+        break;
     default: break;
     }
 }
@@ -159,6 +175,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (app) {
             app->rightMouseDragging = false;
             app->input = {};
+            app->sunLowerHeldMask = 0;
+            app->sunRaiseHeldMask = 0;
         }
         return 0;
     }
@@ -451,8 +469,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
 
         app.camera.Update(deltaSeconds, app.input);
 
+        const bool sunLowerHeld = (app.sunLowerHeldMask != 0);
+        const bool sunRaiseHeld = (app.sunRaiseHeldMask != 0);
+        if (sunLowerHeld != sunRaiseHeld) {
+            constexpr float kSunElevationSpeedRadPerSec = 0.45f;
+            const float deltaEl = (sunRaiseHeld ? 1.0f : -1.0f) * kSunElevationSpeedRadPerSec * deltaSeconds;
+            app.sunSettings.elevationRadians = std::clamp(
+                app.sunSettings.elevationRadians + deltaEl,
+                SunLightSettings::kMinElevationRadians,
+                SunLightSettings::kMaxElevationRadians);
+        }
+
         bool frameRendered = false;
-        if (!app.dx12.RenderFrame(app.camera, &frameRendered, app.shadingMode, app.cullingEnabled)) {
+        if (!app.dx12.RenderFrame(
+                app.camera,
+                &frameRendered,
+                app.shadingMode,
+                app.cullingEnabled,
+                app.sunSettings,
+                app.cameraExposure)) {
             app.exitCode = 1;
             app.running = false;
             DestroyWindow(hwnd);

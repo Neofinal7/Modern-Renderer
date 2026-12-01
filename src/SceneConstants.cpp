@@ -127,18 +127,53 @@ void SceneConstants::Shutdown(Dx12Context& dx12) {
     m_initialized = false;
 }
 
-void SceneConstants::Update(uint32_t bufferIndex, const Camera& camera) noexcept {
+void SceneConstants::Update(
+    uint32_t bufferIndex,
+    const Camera& camera,
+    const SunLightSettings& sunSettings,
+    const PhysicalCameraExposure& cameraExposure,
+    uint32_t transmittanceLutSrvIndex,
+    uint32_t linearClampSamplerIndex,
+    const DirectX::XMFLOAT3& atmosphereScales) noexcept {
     const uint32_t idx = bufferIndex % kBufferCount;
     if (!m_buffers[idx].mapped) {
         return;
     }
 
     SceneConstantsData data{};
-    DirectX::XMStoreFloat4x4(&data.viewProj, camera.GetViewProjectionMatrix());
+    const DirectX::XMMATRIX viewProjMat = camera.GetViewProjectionMatrix();
+    DirectX::XMStoreFloat4x4(&data.viewProj, viewProjMat);
+
+    DirectX::XMVECTOR det{};
+    const DirectX::XMMATRIX invViewProjMat = DirectX::XMMatrixInverse(&det, viewProjMat);
+    DirectX::XMStoreFloat4x4(&data.invViewProj, invViewProjMat);
 
     const DirectX::XMFLOAT3 pos = camera.GetPosition();
     data.cameraPos = DirectX::XMFLOAT4{ pos.x, pos.y, pos.z, 1.0f };
     camera.ExtractFrustumPlanes(data.frustumPlanes);
+
+    data.sun = DirectionalLightData{
+        .sunDirection = sunSettings.ComputeDirection(),
+        .sunIlluminanceLux = std::max(0.0f, sunSettings.illuminanceLux),
+        .sunColor = DirectX::XMFLOAT3{
+            std::max(0.0f, sunSettings.color.x),
+            std::max(0.0f, sunSettings.color.y),
+            std::max(0.0f, sunSettings.color.z),
+        },
+        .sunAngularRadius = std::clamp(sunSettings.angularRadius, 1e-4f, 0.25f),
+    };
+
+    const float ev100 = cameraExposure.GetEv100();
+    data.ev100 = ev100;
+    data.preExposure = PhysicalCameraExposure::ComputePreExposure(ev100);
+    data.transmittanceLutSrvIndex = transmittanceLutSrvIndex;
+    data.linearClampSamplerIndex = linearClampSamplerIndex;
+    data.atmosphereScales = DirectX::XMFLOAT4{
+        std::max(0.0f, atmosphereScales.x),
+        std::max(0.0f, atmosphereScales.y),
+        std::max(0.0f, atmosphereScales.z),
+        0.0f,
+    };
 
     std::memcpy(m_buffers[idx].mapped, &data, sizeof(data));
 }
