@@ -2,10 +2,13 @@
 #include "HdrPipeline.hpp"
 #include "MeshletScene.hpp"
 #include "SamplerManager.hpp"
+#include "SceneConstants.hpp"
+#include "SunAtmosphere.hpp"
 
 #include <DirectXMath.h>
 #include <DirectXPackedVector.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -231,6 +234,188 @@ void TestProductionHdrPipeline() {
     CHECK(HdrPipeline::ComputeThreadGroups(720) == 90);
 }
 
+// -----------------------------------------------------------------------------
+// 5. SceneConstants Layout, EV100 Pre-Exposure & Sun Direction Tests
+// -----------------------------------------------------------------------------
+void TestSceneConstantsAndEv100() {
+    static_assert(sizeof(DirectionalLightData) == 32);
+    static_assert(alignof(DirectionalLightData) == 16);
+    static_assert(sizeof(SceneConstantsData) == 304);
+    static_assert(offsetof(SceneConstantsData, atmosphereScales) == 288);
+    static_assert((sizeof(SceneConstantsData) % 16) == 0);
+    static_assert(sizeof(TransmittanceLutRootConstants) == 16 * sizeof(uint32_t));
+    static_assert(sizeof(SkySunRootConstants) == 16 * sizeof(uint32_t));
+    static_assert(SunAtmosphere::kTransmittanceLutWidth == 256);
+    static_assert(SunAtmosphere::kTransmittanceLutHeight == 64);
+    static_assert(SunAtmosphere::kTransmittanceLutFormat == DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+    const PhysicalCameraExposure sunny16{};
+    const float ev100 = sunny16.GetEv100();
+    CHECK(ev100 >= 14.5f && ev100 <= 15.0f);
+
+    const float preExposure = sunny16.GetPreExposure();
+    const float expectedPreExposure = 1.0f / (1.2f * std::exp2(ev100));
+    CHECK(std::abs(preExposure - expectedPreExposure) < 1e-10f);
+
+    // 130,000 lux direct illuminance * preExposure must remain well below FP16 max (65,504)
+    constexpr float kFp16Max = 65504.0f;
+    const float preExposedSunLux = 130000.0f * preExposure;
+    CHECK(preExposedSunLux > 1.0f && preExposedSunLux < 10.0f && preExposedSunLux < kFp16Max);
+
+    // Verify default sun direction matches normalize(0.45, 0.80, -0.40)
+    const SunLightSettings defaultSun{};
+    const DirectX::XMFLOAT3 dir = defaultSun.ComputeDirection();
+    const float expectedInvLen = 1.0f / std::sqrt(0.45f * 0.45f + 0.80f * 0.80f + 0.40f * 0.40f);
+    CHECK(std::abs(dir.x - 0.45f * expectedInvLen) < 1e-5f);
+    CHECK(std::abs(dir.y - 0.80f * expectedInvLen) < 1e-5f);
+    CHECK(std::abs(dir.z - (-0.40f) * expectedInvLen) < 1e-5f);
+
+    // Verify unit length across elevation sweep
+    for (float el = SunLightSettings::kMinElevationRadians; el <= SunLightSettings::kMaxElevationRadians; el += 0.1f) {
+        SunLightSettings sun = defaultSun;
+        sun.elevationRadians = el;
+        const DirectX::XMFLOAT3 d = sun.ComputeDirection();
+        const float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+        CHECK(std::abs(len - 1.0f) < 1e-5f);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 6. Sun-Disc Area Specular Representative Point Clamping Tests
+// -----------------------------------------------------------------------------
+DirectX::XMFLOAT3 ClosestPointOnSunDiscHlsl(
+    const DirectX::XMFLOAT3& reflDir,
+    const DirectX::XMFLOAT3& sunDir,
+    float sunAngularRadius) noexcept {
+    const float cosRadius = std::cos(sunAngularRadius);
+    const float sinRadius = std::sin(sunAngularRadius);
+    const float cosAngle = reflDir.x * sunDir.x + reflDir.y * sunDir.y + reflDir.z * sunDir.z;
+    if (cosAngle >= cosRadius) {
+        return reflDir;
+    }
+
+    const DirectX::XMFLOAT3 perp{
+        reflDir.x - sunDir.x * cosAngle,
+        reflDir.y - sunDir.y * cosAngle,
+        reflDir.z - sunDir.z * cosAngle,
+    };
+    const float perpLenSq = perp.x * perp.x + perp.y * perp.y + perp.z * perp.z;
+    if (perpLenSq > 1e-12f) {
+        const float invPerp = 1.0f / std::sqrt(perpLenSq);
+        const DirectX::XMFLOAT3 candidate{
+            sunDir.x * cosRadius + (perp.x * invPerp) * sinRadius,
+            sunDir.y * cosRadius + (perp.y * invPerp) * sinRadius,
+            sunDir.z * cosRadius + (perp.z * invPerp) * sinRadius,
+        };
+        const float invLen = 1.0f / std::sqrt(
+            candidate.x * candidate.x + candidate.y * candidate.y + candidate.z * candidate.z);
+        return DirectX::XMFLOAT3{ candidate.x * invLen, candidate.y * invLen, candidate.z * invLen };
+    }
+    return sunDir;
+}
+
+void TestSunDiscRepresentativePoint() {
+    constexpr float kRadius = SunLightSettings::kDefaultAngularRadiusRad;
+    const DirectX::XMFLOAT3 sunDir{ 0.0f, 1.0f, 0.0f };
+
+    const auto dot3 = [](const DirectX::XMFLOAT3& a, const DirectX::XMFLOAT3& b) noexcept {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    };
+
+    // 1. Inside disc (half-radius): returns reflDir unchanged
+    {
+        const float a = 0.5f * kRadius;
+        const DirectX::XMFLOAT3 r{ std::sin(a), std::cos(a), 0.0f };
+        const DirectX::XMFLOAT3 rep = ClosestPointOnSunDiscHlsl(r, sunDir, kRadius);
+        CHECK(std::abs(rep.x - r.x) < 1e-6f && std::abs(rep.y - r.y) < 1e-6f && std::abs(rep.z - r.z) < 1e-6f);
+    }
+
+    // 2. Boundary & outside edge angles (including 90 deg, near-180 deg, exact 180 deg opposite)
+    const std::array<float, 6> testAngles = {
+        kRadius,
+        2.0f * kRadius,
+        0.5f,
+        DirectX::XM_PIDIV2,
+        DirectX::XM_PI - 1e-4f,
+        DirectX::XM_PI,
+    };
+    const float cosRadius = std::cos(kRadius);
+    for (float angle : testAngles) {
+        const DirectX::XMFLOAT3 r{ std::sin(angle), std::cos(angle), 0.0f };
+        const DirectX::XMFLOAT3 rep = ClosestPointOnSunDiscHlsl(r, sunDir, kRadius);
+        const float len = std::sqrt(dot3(rep, rep));
+        CHECK(std::isfinite(len) && std::abs(len - 1.0f) < 1e-5f);
+        CHECK(dot3(rep, sunDir) >= cosRadius - 1e-6f);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 7. EON Rough Diffuse Energy Conservation & Non-Negativity Tests
+// -----------------------------------------------------------------------------
+float EvaluateEonDiffuseHlsl(float albedo, float roughness, float ndotv, float ndotl, float ldotv) noexcept {
+    constexpr float kPi = 3.14159265359f;
+    constexpr float c1 = 0.5f - 2.0f / (3.0f * kPi);
+    constexpr float c2 = 2.0f / 3.0f - 28.0f / (15.0f * kPi);
+
+    const float r = std::clamp(roughness, 0.0f, 1.0f);
+    const float AF = 1.0f / (1.0f + c1 * r);
+
+    const float s = ldotv - ndotl * ndotv;
+    const float t = (s > 0.0f) ? std::max({ ndotl, ndotv, 1e-6f }) : 1.0f;
+    const float fSs = (albedo / kPi) * AF * std::max(1.0f + r * (s / t), 0.0f);
+
+    const auto evalEFonApprox = [r, AF](float mu) noexcept {
+        const float x = std::clamp(1.0f - mu, 0.0f, 1.0f);
+        const float g = x * (0.0571085289f + x * (0.491881867f + x * (-0.332181442f + x * 0.0714429953f)));
+        return AF * (1.0f + r * g);
+    };
+
+    const float eO = evalEFonApprox(ndotv);
+    const float eI = evalEFonApprox(ndotl);
+    const float eAvg = AF * (1.0f + r * c2);
+    const float rhoMs = (albedo * albedo * eAvg) / std::max(1.0f - albedo * (1.0f - eAvg), 1e-6f);
+    const float fMs = (rhoMs / kPi) *
+        std::clamp(1.0f - eO, 0.0f, 1.0f) *
+        std::clamp(1.0f - eI, 0.0f, 1.0f) /
+        std::max(1.0f - eAvg, 1e-6f);
+
+    return fSs + fMs;
+}
+
+void TestEonDiffuseEnergyConservation() {
+    constexpr float kPi = 3.14159265359f;
+
+    // Roughness 0 must reduce identically to Lambert (albedo / PI)
+    for (float albedo : { 0.1f, 0.5f, 1.0f }) {
+        const float val = EvaluateEonDiffuseHlsl(albedo, 0.0f, 0.7f, 0.6f, 0.2f);
+        CHECK(std::abs(val - albedo / kPi) < 1e-6f);
+    }
+
+    // White-furnace test (albedo = 1.0): directional albedo over hemisphere must be ~1.0 and BRDF >= 0
+    constexpr int kMuSteps = 64;
+    constexpr int kPhiSteps = 64;
+    for (float roughness : { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f }) {
+        for (float ndotv : { 0.08f, 0.35f, 0.7f, 1.0f }) {
+            const float sinV = std::sqrt(std::max(0.0f, 1.0f - ndotv * ndotv));
+            double integral = 0.0;
+            for (int im = 0; im < kMuSteps; ++im) {
+                const float ndotl = (static_cast<float>(im) + 0.5f) / static_cast<float>(kMuSteps);
+                const float sinL = std::sqrt(std::max(0.0f, 1.0f - ndotl * ndotl));
+                for (int ip = 0; ip < kPhiSteps; ++ip) {
+                    const float phi = (static_cast<float>(ip) + 0.5f) * (2.0f * kPi / static_cast<float>(kPhiSteps));
+                    const float ldotv = ndotl * ndotv + sinL * sinV * std::cos(phi);
+                    const float brdf = EvaluateEonDiffuseHlsl(1.0f, roughness, ndotv, ndotl, ldotv);
+                    CHECK(std::isfinite(brdf) && brdf >= 0.0f);
+                    integral += static_cast<double>(brdf) * static_cast<double>(ndotl) *
+                        (1.0 / static_cast<double>(kMuSteps)) *
+                        (2.0 * static_cast<double>(kPi) / static_cast<double>(kPhiSteps));
+                }
+            }
+            CHECK(std::abs(integral - 1.0) < 2e-3);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -238,6 +423,9 @@ int main() {
     TestProductionSamplerBorderColor();
     TestProductionStagingRing();
     TestProductionHdrPipeline();
+    TestSceneConstantsAndEv100();
+    TestSunDiscRepresentativePoint();
+    TestEonDiffuseEnergyConservation();
     std::printf("All ModernRenderer unit tests PASSED.\n");
     return 0;
 }

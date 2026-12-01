@@ -153,6 +153,18 @@ public:
         uint32_t shadingMode = 0,
         bool cullingEnabled = true) const;
 
+    void RenderOpaqueAndAlphaMask(
+        ID3D12GraphicsCommandList10* commandList,
+        uint32_t sceneCbvIndex,
+        uint32_t shadingMode = 0,
+        bool cullingEnabled = true) const;
+
+    void RenderAlphaBlend(
+        ID3D12GraphicsCommandList10* commandList,
+        uint32_t sceneCbvIndex,
+        uint32_t shadingMode = 0,
+        bool cullingEnabled = true) const;
+
     [[nodiscard]] DirectX::XMFLOAT3 GetBoundsCenter() const noexcept { return m_boundsCenter; }
     [[nodiscard]] float GetBoundsRadius() const noexcept { return m_boundsRadius; }
     [[nodiscard]] uint32_t GetMeshletCount() const noexcept {
@@ -328,6 +340,14 @@ private:
 
     [[nodiscard]] bool UploadBuffers(Dx12Context& dx12, const BuiltMeshletData& data);
     [[nodiscard]] bool CreatePipelines(Dx12Context& dx12);
+    void DispatchPass(
+        ID3D12GraphicsCommandList10* commandList,
+        ID3D12PipelineState* pso,
+        uint32_t offset,
+        uint32_t count,
+        uint32_t sceneCbvIndex,
+        uint32_t shadingMode,
+        bool cullingEnabled) const;
 
     struct GpuBuffer {
         Microsoft::WRL::ComPtr<D3D12MA::Allocation> allocation;

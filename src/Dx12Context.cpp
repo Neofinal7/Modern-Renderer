@@ -225,6 +225,10 @@ bool Dx12Context::Initialize(
         Shutdown();
         return false;
     }
+    if (!m_sunAtmosphere.Initialize(*this)) {
+        Shutdown();
+        return false;
+    }
     if (!m_meshletScene.Initialize(*this, scenePath)) {
         Shutdown();
         return false;
@@ -248,6 +252,7 @@ void Dx12Context::Shutdown() {
     m_fence.Reset();
 
     m_meshletScene.Shutdown(*this);
+    m_sunAtmosphere.Shutdown(*this);
     m_sceneConstants.Shutdown(*this);
     m_textureManager.Shutdown(*this);
     m_hdrPipeline.Shutdown(*this);
@@ -831,7 +836,13 @@ static_assert(
     SceneConstants::kBufferCount == Dx12Context::kBackBufferCount,
     "SceneConstants::kBufferCount must match Dx12Context::kBackBufferCount.");
 
-bool Dx12Context::RenderFrame(const Camera& camera, bool* outRendered, uint32_t shadingMode, bool cullingEnabled) {
+bool Dx12Context::RenderFrame(
+    const Camera& camera,
+    bool* outRendered,
+    uint32_t shadingMode,
+    bool cullingEnabled,
+    const SunLightSettings& sunSettings,
+    const PhysicalCameraExposure& cameraExposure) {
     if (outRendered) {
         *outRendered = false;
     }
@@ -856,7 +867,14 @@ bool Dx12Context::RenderFrame(const Camera& camera, bool* outRendered, uint32_t 
         return false;
     }
 
-    m_sceneConstants.Update(backBufferIndex, camera);
+    m_sceneConstants.Update(
+        backBufferIndex,
+        camera,
+        sunSettings,
+        cameraExposure,
+        m_sunAtmosphere.GetTransmittanceLutSrvIndex(),
+        m_samplerManager.GetDefaultLinearClampIndex(),
+        m_sunAtmosphere.GetAtmosphereScales());
 
     HRESULT hr = frame.commandAllocator->Reset();
     if (FAILED(hr)) {
@@ -873,6 +891,15 @@ bool Dx12Context::RenderFrame(const Camera& camera, bool* outRendered, uint32_t 
     if (!m_gpuUploader.SyncToQueue(m_commandQueue.Get(), m_commandList.Get())) {
         return false;
     }
+
+    ID3D12DescriptorHeap* const descriptorHeaps[] = {
+        m_bindlessHeap.Get(),
+        m_samplerManager.GetHeap(),
+    };
+    m_commandList->SetDescriptorHeaps(2, descriptorHeaps);
+
+    // Ensure atmospheric transmittance LUT is generated before scene and sky rendering.
+    m_sunAtmosphere.EnsureTransmittanceLut(m_commandList.Get(), m_universalRootSignature.Get());
 
     // Clear the Infinite Reverse-Z depth buffer and offscreen HDR color target.
     const D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle = m_depthBuffer.GetDsvHandle();
@@ -895,15 +922,15 @@ bool Dx12Context::RenderFrame(const Camera& camera, bool* outRendered, uint32_t 
         .bottom = static_cast<LONG>(m_height),
     };
 
-    ID3D12DescriptorHeap* const descriptorHeaps[] = {
-        m_bindlessHeap.Get(),
-        m_samplerManager.GetHeap(),
-    };
-    m_commandList->SetDescriptorHeaps(2, descriptorHeaps);
+    const uint32_t sceneCbvIndex = m_sceneConstants.GetBindlessCbvIndex(backBufferIndex);
     m_commandList->RSSetViewports(1, &viewport);
     m_commandList->RSSetScissorRects(1, &scissorRect);
     m_commandList->SetGraphicsRootSignature(m_universalRootSignature.Get());
-    m_meshletScene.Render(m_commandList.Get(), m_sceneConstants.GetBindlessCbvIndex(backBufferIndex), shadingMode, cullingEnabled);
+    m_meshletScene.RenderOpaqueAndAlphaMask(m_commandList.Get(), sceneCbvIndex, shadingMode, cullingEnabled);
+    if (shadingMode == 0u) {
+        m_sunAtmosphere.RenderSkySun(m_commandList.Get(), m_universalRootSignature.Get(), sceneCbvIndex);
+    }
+    m_meshletScene.RenderAlphaBlend(m_commandList.Get(), sceneCbvIndex, shadingMode, cullingEnabled);
 
     // Tonemap HDR target via cs_6_9 compute pass and copy to swapchain backbuffer (backbuffer ends in PRESENT layout).
     m_hdrPipeline.ExecuteTonemapAndCopyToBackBuffer(

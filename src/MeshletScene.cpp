@@ -1231,59 +1231,86 @@ void MeshletScene::Shutdown(Dx12Context& dx12) {
     m_alphaBlendMeshletCount = 0;
 }
 
+void MeshletScene::DispatchPass(
+    ID3D12GraphicsCommandList10* commandList,
+    ID3D12PipelineState* pso,
+    uint32_t offset,
+    uint32_t count,
+    uint32_t sceneCbvIndex,
+    uint32_t shadingMode,
+    bool cullingEnabled) const {
+    if (!pso || count == 0) {
+        return;
+    }
+
+    commandList->SetPipelineState(pso);
+
+    constexpr uint32_t kMaxMeshletsPerDispatch = 65535u * 64u;
+    uint32_t remaining = count;
+    uint32_t currentOffset = offset;
+    while (remaining > 0) {
+        const uint32_t chunk = std::min(remaining, kMaxMeshletsPerDispatch);
+        const MeshletRootConstants rootConstants{
+            .sceneCbvIndex = sceneCbvIndex,
+            .verticesSrvIndex = m_verticesBuffer.srvIndex,
+            .meshletsSrvIndex = m_meshletsBuffer.srvIndex,
+            .meshletBoundsSrvIndex = m_meshletBoundsBuffer.srvIndex,
+            .meshletVerticesSrvIndex = m_meshletVerticesBuffer.srvIndex,
+            .meshletTrianglesSrvIndex = m_meshletTrianglesBuffer.srvIndex,
+            .meshletCount = chunk,
+            .shadingMode = shadingMode,
+            .materialsSrvIndex = m_materialsBuffer.srvIndex,
+            .meshletOffset = currentOffset,
+            .cullingEnabled = cullingEnabled ? 1u : 0u,
+            .instancesSrvIndex = m_instancesBuffer.srvIndex,
+            .meshletInstancesSrvIndex = m_meshletInstancesBuffer.srvIndex,
+            .reserved = {},
+        };
+
+        commandList->SetGraphicsRoot32BitConstants(0, 16, &rootConstants, 0);
+        const uint32_t dispatchGroups = (chunk + 63u) / 64u;
+        commandList->DispatchMesh(dispatchGroups, 1, 1);
+
+        currentOffset += chunk;
+        remaining -= chunk;
+    }
+}
+
+void MeshletScene::RenderOpaqueAndAlphaMask(
+    ID3D12GraphicsCommandList10* commandList,
+    uint32_t sceneCbvIndex,
+    uint32_t shadingMode,
+    bool cullingEnabled) const {
+    if (!m_opaquePipelineState && !m_alphaMaskPipelineState) {
+        return;
+    }
+
+    uint32_t offset = 0u;
+    DispatchPass(commandList, m_opaquePipelineState.Get(), offset, m_opaqueMeshletCount, sceneCbvIndex, shadingMode, cullingEnabled);
+    offset += m_opaqueMeshletCount;
+    DispatchPass(commandList, m_alphaMaskPipelineState.Get(), offset, m_alphaMaskMeshletCount, sceneCbvIndex, shadingMode, cullingEnabled);
+}
+
+void MeshletScene::RenderAlphaBlend(
+    ID3D12GraphicsCommandList10* commandList,
+    uint32_t sceneCbvIndex,
+    uint32_t shadingMode,
+    bool cullingEnabled) const {
+    if (!m_alphaBlendPipelineState) {
+        return;
+    }
+
+    const uint32_t offset = m_opaqueMeshletCount + m_alphaMaskMeshletCount;
+    DispatchPass(commandList, m_alphaBlendPipelineState.Get(), offset, m_alphaBlendMeshletCount, sceneCbvIndex, shadingMode, cullingEnabled);
+}
+
 void MeshletScene::Render(
     ID3D12GraphicsCommandList10* commandList,
     uint32_t sceneCbvIndex,
     uint32_t shadingMode,
     bool cullingEnabled) const {
-    if (!m_opaquePipelineState && !m_alphaMaskPipelineState && !m_alphaBlendPipelineState) {
-        return;
-    }
-
-    auto dispatchPass = [&](ID3D12PipelineState* pso, uint32_t offset, uint32_t count) {
-        if (!pso || count == 0) {
-            return;
-        }
-
-        commandList->SetPipelineState(pso);
-
-        constexpr uint32_t kMaxMeshletsPerDispatch = 65535u * 64u;
-        uint32_t remaining = count;
-        uint32_t currentOffset = offset;
-        while (remaining > 0) {
-            const uint32_t chunk = std::min(remaining, kMaxMeshletsPerDispatch);
-            const MeshletRootConstants rootConstants{
-                .sceneCbvIndex = sceneCbvIndex,
-                .verticesSrvIndex = m_verticesBuffer.srvIndex,
-                .meshletsSrvIndex = m_meshletsBuffer.srvIndex,
-                .meshletBoundsSrvIndex = m_meshletBoundsBuffer.srvIndex,
-                .meshletVerticesSrvIndex = m_meshletVerticesBuffer.srvIndex,
-                .meshletTrianglesSrvIndex = m_meshletTrianglesBuffer.srvIndex,
-                .meshletCount = chunk,
-                .shadingMode = shadingMode,
-                .materialsSrvIndex = m_materialsBuffer.srvIndex,
-                .meshletOffset = currentOffset,
-                .cullingEnabled = cullingEnabled ? 1u : 0u,
-                .instancesSrvIndex = m_instancesBuffer.srvIndex,
-                .meshletInstancesSrvIndex = m_meshletInstancesBuffer.srvIndex,
-                .reserved = {},
-            };
-
-            commandList->SetGraphicsRoot32BitConstants(0, 16, &rootConstants, 0);
-            const uint32_t dispatchGroups = (chunk + 63u) / 64u;
-            commandList->DispatchMesh(dispatchGroups, 1, 1);
-
-            currentOffset += chunk;
-            remaining -= chunk;
-        }
-    };
-
-    uint32_t offset = 0u;
-    dispatchPass(m_opaquePipelineState.Get(), offset, m_opaqueMeshletCount);
-    offset += m_opaqueMeshletCount;
-    dispatchPass(m_alphaMaskPipelineState.Get(), offset, m_alphaMaskMeshletCount);
-    offset += m_alphaMaskMeshletCount;
-    dispatchPass(m_alphaBlendPipelineState.Get(), offset, m_alphaBlendMeshletCount);
+    RenderOpaqueAndAlphaMask(commandList, sceneCbvIndex, shadingMode, cullingEnabled);
+    RenderAlphaBlend(commandList, sceneCbvIndex, shadingMode, cullingEnabled);
 }
 
 bool MeshletScene::LoadGltfScene(

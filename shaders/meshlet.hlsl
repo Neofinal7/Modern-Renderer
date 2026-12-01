@@ -1,3 +1,5 @@
+#include "atmosphere_common.hlsli"
+
 struct Vertex {
     uint posXY;         // UNORM16 x, y in local AABB
     uint posZAndFlags;  // low 16 bits: UNORM16 z in local AABB
@@ -82,12 +84,6 @@ struct InstanceData {
 struct MeshletInstance {
     uint meshletIndex;
     uint instanceIndex;
-};
-
-struct SceneConstants {
-    row_major float4x4 viewProj;
-    float4             cameraPos;
-    float4             frustumPlanes[6];
 };
 
 cbuffer RootConstants : register(b0) {
@@ -411,11 +407,10 @@ float4 SampleMaterialTextureUniform(
     return tex.SampleGrad(samp, uv, gradX, gradY);
 }
 
-float DistributionGGX(float ndoth, float roughness) {
-    const float a = roughness * roughness;
-    const float a2 = a * a;
+float DistributionGGX(float ndoth, float alpha) {
+    const float a2 = alpha * alpha;
     const float denom = (ndoth * ndoth) * (a2 - 1.0f) + 1.0f;
-    return a2 / max(3.14159265f * denom * denom, 1e-6f);
+    return a2 / max(PI * denom * denom, 1e-6f);
 }
 
 float V_SmithGGXCorrelated(float ndotv, float ndotl, float a) {
@@ -603,12 +598,15 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
     const float outAlpha = 1.0f;
 #endif
 
+    ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
+
     if (shadingMode == 0u && (mat.flags & MATERIAL_FLAG_UNLIT) != 0u) {
         float3 unlitEmissive = mat.emissiveFactor;
         if ((mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
             unlitEmissive *= emissiveSample;
         }
-        return float4(max(albedo.rgb + unlitEmissive, 0.0f), outAlpha);
+        const float3 unlitRadiance = albedo.rgb * 25000.0f + unlitEmissive * kGltfEmissiveLuminanceNits;
+        return float4(min(max(unlitRadiance, 0.0f) * scene.preExposure, kFp16SafeMax), outAlpha);
     }
 
     float3 n = (dot(input.normal, input.normal) > 1e-12f)
@@ -638,14 +636,14 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
         n = -n;
     }
 
-    const float3 lightDir = normalize(float3(0.45f, 0.80f, -0.40f));
+    const float3 lightDir = normalize(scene.sun.sunDirection);
     const float ndotl = saturate(dot(n, lightDir));
 
     if (shadingMode == 1u) {
         return float4(HashMeshletColor(input.meshletIndex) * (0.35f + 0.65f * ndotl), outAlpha);
     }
 
-    float3 emissive = mat.emissiveFactor;
+    float3 emissive = mat.emissiveFactor * kGltfEmissiveLuminanceNits;
     if ((mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
         emissive *= emissiveSample;
     }
@@ -672,32 +670,53 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
     const float f90 = lerp(specWeight, 1.0f, metallic);
     const float3 diffuseBase = albedo.rgb * (1.0f - metallic);
 
-    ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
     const float3 toCam = scene.cameraPos.xyz - input.worldPos;
     const float toCamLenSq = dot(toCam, toCam);
     const float3 viewDir = (toCamLenSq > 1e-12f) ? (toCam * rsqrt(toCamLenSq)) : float3(0.0f, 0.0f, -1.0f);
-    const float3 halfVec = normalize(viewDir + lightDir);
-
     const float ndotv = max(dot(n, viewDir), 1e-4f);
+
+    // Closest representative point on the physical sun disc to reflection vector R
+    const float3 reflDir = reflect(-viewDir, n);
+    const float3 specLightDir = ClosestPointOnSunDisc(reflDir, lightDir, scene.sun.sunAngularRadius);
+    const float3 halfVecSum = viewDir + specLightDir;
+    const float halfVecLenSq = dot(halfVecSum, halfVecSum);
+    const float3 halfVec = (halfVecLenSq > 1e-12f) ? (halfVecSum * rsqrt(halfVecLenSq)) : float3(0.0f, 0.0f, 0.0f);
+
     const float ndoth = saturate(dot(n, halfVec));
     const float hdotv = saturate(dot(halfVec, viewDir));
 
     const float alpha = roughness * roughness;
+    const float alphaSun = 0.5f * sin(scene.sun.sunAngularRadius);
+    const float alphaPrime = sqrt(alpha * alpha + alphaSun * alphaSun);
+    const float specEnergyNorm = (alpha * alpha + alphaSun * alphaSun) / max(alpha * alpha + 2.0f * alphaSun * alphaSun, 1e-10f);
+
     const float3 F = FresnelSchlick(hdotv, f0, f90);
-    const float NDF = DistributionGGX(ndoth, roughness);
+    const float NDF = DistributionGGX(ndoth, alphaPrime) * specEnergyNorm;
     const float V = V_SmithGGXCorrelated(ndotv, ndotl, alpha);
     const float2 dfg = EnvBRDFApprox(roughness, ndotv);
     const float singleScatterEnergy = max(dfg.x + dfg.y, 1e-4f);
     const float3 energyCompensation = 1.0f + f0 * (1.0f / singleScatterEnergy - 1.0f);
     const float3 specular = (NDF * V * F) * energyCompensation;
 
+    // Energy-Preserving Oren-Nayar (EON) rough diffuse using center sunDirection
     const float3 kD = saturate(1.0f - F);
-    const float3 diffuse = kD * diffuseBase / 3.14159265f;
+    const float3 diffuse = kD * EvaluateEonDiffuse(diffuseBase, roughness, ndotv, ndotl, dot(lightDir, viewDir));
 
-    const float3 sunRadiance = float3(1.0f, 0.96f, 0.90f) * 2.2f;
-    const float3 directLight = (diffuse + specular) * sunRadiance * ndotl;
+    const float observerRadiusKm = GetAtmosphereObserverRadiusKm(scene.cameraPos.y);
+    const float3 sunTransmittance = EvaluateSunTransmittance(
+        scene.transmittanceLutSrvIndex,
+        scene.linearClampSamplerIndex,
+        observerRadiusKm,
+        lightDir.y,
+        scene.sun.sunAngularRadius);
+    const float3 sunIlluminance = scene.sun.sunIlluminanceLux * scene.sun.sunColor * sunTransmittance;
+    const float3 directLight = (diffuse + specular) * sunIlluminance * ndotl;
 
-    const float3 ambientEnv = lerp(float3(0.16f, 0.18f, 0.22f), float3(0.30f, 0.34f, 0.40f), n.y * 0.5f + 0.5f);
+    // Physical sky/ground hemisphere ambient scaled with sun elevation (nits)
+    const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f);
+    const float3 groundAmbientNits = float3(1600.0f, 1800.0f, 2000.0f) * sunHeightFactor;
+    const float3 skyAmbientNits = float3(3600.0f, 4500.0f, 6000.0f) * sunHeightFactor;
+    const float3 ambientEnv = lerp(groundAmbientNits, skyAmbientNits, n.y * 0.5f + 0.5f);
     const float3 FssEss = f0 * dfg.x + f90 * dfg.y;
     const float Ems = saturate(1.0f - (dfg.x + dfg.y));
     const float3 Favg = f0 + (f90 - f0) / 21.0f;
@@ -706,6 +725,6 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
     const float3 kD_env = saturate(1.0f - kS_env);
     const float3 ambient = (kD_env * diffuseBase + kS_env) * ambientEnv;
 
-    const float3 litColor = directLight + ambient + emissive;
-    return float4(max(litColor, 0.0f), outAlpha);
+    const float3 litColor = (directLight + ambient + emissive) * scene.preExposure;
+    return float4(min(max(litColor, 0.0f), kFp16SafeMax), outAlpha);
 }

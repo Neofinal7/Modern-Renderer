@@ -6,6 +6,7 @@
 #include "MeshletScene.hpp"
 #include "SamplerManager.hpp"
 #include "SceneConstants.hpp"
+#include "SunAtmosphere.hpp"
 #include "TextureManager.hpp"
 
 #include <d3d12.h>
@@ -66,7 +67,9 @@ public:
         const Camera& camera,
         bool* outRendered = nullptr,
         uint32_t shadingMode = 0,
-        bool cullingEnabled = true);
+        bool cullingEnabled = true,
+        const SunLightSettings& sunSettings = {},
+        const PhysicalCameraExposure& cameraExposure = {});
 
     [[nodiscard]] uint32_t GetErrorCount() const noexcept { return m_debugMessageErrorCount.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t GetWarningCount() const noexcept { return m_debugMessageWarningCount.load(std::memory_order_relaxed); }
@@ -147,6 +150,7 @@ private:
     SamplerManager m_samplerManager;
     TextureManager m_textureManager;
     SceneConstants m_sceneConstants;
+    SunAtmosphere m_sunAtmosphere;
     MeshletScene m_meshletScene;
 
     Microsoft::WRL::ComPtr<ID3D12Fence> m_fence;
