@@ -104,6 +104,9 @@ size_t SamplerManager::SamplerKeyHash::operator()(const SamplerKey& key) const n
     HashCombine(seed, static_cast<size_t>(key.minLodBits));
     HashCombine(seed, static_cast<size_t>(key.maxLodBits));
     HashCombine(seed, static_cast<size_t>(key.comparisonFunc));
+    for (uint32_t bits : key.borderColorBits) {
+        HashCombine(seed, static_cast<size_t>(bits));
+    }
     return seed;
 }
 
@@ -181,12 +184,8 @@ void SamplerManager::Shutdown() {
     m_initialized = false;
 }
 
-uint32_t SamplerManager::GetOrCreateSampler(const D3D12_SAMPLER_DESC& desc) {
-    if (!m_initialized || !m_device || !m_samplerHeap) {
-        return m_defaultAnisoWrapIndex;
-    }
-
-    const SamplerKey key{
+SamplerManager::SamplerKey SamplerManager::MakeSamplerKey(const D3D12_SAMPLER_DESC& desc) noexcept {
+    return SamplerKey{
         .filter = desc.Filter,
         .addressU = desc.AddressU,
         .addressV = desc.AddressV,
@@ -196,7 +195,21 @@ uint32_t SamplerManager::GetOrCreateSampler(const D3D12_SAMPLER_DESC& desc) {
         .minLodBits = std::bit_cast<uint32_t>(desc.MinLOD),
         .maxLodBits = std::bit_cast<uint32_t>(desc.MaxLOD),
         .comparisonFunc = desc.ComparisonFunc,
+        .borderColorBits = {
+            std::bit_cast<uint32_t>(desc.BorderColor[0]),
+            std::bit_cast<uint32_t>(desc.BorderColor[1]),
+            std::bit_cast<uint32_t>(desc.BorderColor[2]),
+            std::bit_cast<uint32_t>(desc.BorderColor[3]),
+        },
     };
+}
+
+uint32_t SamplerManager::GetOrCreateSampler(const D3D12_SAMPLER_DESC& desc) {
+    if (!m_initialized || !m_device || !m_samplerHeap) {
+        return m_defaultAnisoWrapIndex;
+    }
+
+    const SamplerKey key = MakeSamplerKey(desc);
 
     if (const auto it = m_cache.find(key); it != m_cache.end()) {
         return it->second;

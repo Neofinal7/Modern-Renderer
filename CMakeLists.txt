@@ -152,6 +152,8 @@ add_executable(ModernRenderer WIN32
     src/Dx12Context.cpp
     src/GpuUploader.hpp
     src/GpuUploader.cpp
+    src/HdrPipeline.hpp
+    src/HdrPipeline.cpp
     src/MeshletScene.hpp
     src/MeshletScene.cpp
     src/SamplerManager.hpp
@@ -161,6 +163,7 @@ add_executable(ModernRenderer WIN32
     src/TextureManager.hpp
     src/TextureManager.cpp
     shaders/meshlet.hlsl
+    shaders/tonemap.hlsl
 )
 
 target_compile_features(ModernRenderer PRIVATE cxx_std_20)
@@ -209,14 +212,17 @@ target_link_libraries(ModernRenderer PRIVATE
 # Compile HLSL shaders (Shader Model 6.9) at build time via DXC
 # ------------------------------------------------------------------------------
 set_source_files_properties(shaders/meshlet.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/tonemap.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 
 set(MESHLET_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/meshlet.hlsl")
+set(TONEMAP_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/tonemap.hlsl")
 set(SHADER_STAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>")
 set(MESHLET_AS_DXIL "${SHADER_STAGE_DIR}/meshlet.as.dxil")
 set(MESHLET_MS_DXIL "${SHADER_STAGE_DIR}/meshlet.ms.dxil")
 set(MESHLET_PS_DXIL "${SHADER_STAGE_DIR}/meshlet.ps.dxil")
 set(MESHLET_PS_ALPHAMASK_DXIL "${SHADER_STAGE_DIR}/meshlet.alphamask.ps.dxil")
 set(MESHLET_PS_ALPHABLEND_DXIL "${SHADER_STAGE_DIR}/meshlet.alphablend.ps.dxil")
+set(TONEMAP_CS_DXIL "${SHADER_STAGE_DIR}/tonemap.cs.dxil")
 
 set(DXC_COMMON_FLAGS
     -WX
@@ -272,6 +278,15 @@ add_custom_command(
     VERBATIM
 )
 
+add_custom_command(
+    OUTPUT "${TONEMAP_CS_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E CSMain ${DXC_COMMON_FLAGS} -Fo "${TONEMAP_CS_DXIL}" "${TONEMAP_SHADER_SOURCE}"
+    DEPENDS "${TONEMAP_SHADER_SOURCE}"
+    COMMENT "Compiling tonemap.hlsl (CSMain -> cs_6_9) with DXC"
+    VERBATIM
+)
+
 add_custom_target(CompileShaders ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ModernRenderer>/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -280,8 +295,9 @@ add_custom_target(CompileShaders ALL
         "${MESHLET_PS_DXIL}"
         "${MESHLET_PS_ALPHAMASK_DXIL}"
         "${MESHLET_PS_ALPHABLEND_DXIL}"
+        "${TONEMAP_CS_DXIL}"
         "$<TARGET_FILE_DIR:ModernRenderer>/shaders/"
-    DEPENDS "${MESHLET_AS_DXIL}" "${MESHLET_MS_DXIL}" "${MESHLET_PS_DXIL}" "${MESHLET_PS_ALPHAMASK_DXIL}" "${MESHLET_PS_ALPHABLEND_DXIL}"
+    DEPENDS "${MESHLET_AS_DXIL}" "${MESHLET_MS_DXIL}" "${MESHLET_PS_DXIL}" "${MESHLET_PS_ALPHAMASK_DXIL}" "${MESHLET_PS_ALPHABLEND_DXIL}" "${TONEMAP_CS_DXIL}"
     COMMENT "Staging compiled SM 6.9 shaders to $<TARGET_FILE_DIR:ModernRenderer>/shaders/"
 )
 
@@ -300,3 +316,52 @@ add_custom_command(TARGET ModernRenderer POST_BUILD
         "$<IF:$<CONFIG:Debug>,$<TARGET_FILE_DIR:ModernRenderer>/D3D12/,$<TARGET_FILE_DIR:ModernRenderer>/D3D12/d3d12SDKLayers.dll>"
     COMMENT "Copying DirectX 12 Agility SDK ${DX12_AGILITY_SDK_VERSION} runtime DLLs to D3D12/"
 )
+
+# ------------------------------------------------------------------------------
+# Unit tests
+# ------------------------------------------------------------------------------
+enable_testing()
+
+add_executable(RendererUnitTests
+    tests/RendererUnitTests.cpp
+    src/GpuUploader.hpp
+    src/GpuUploader.cpp
+    src/SamplerManager.hpp
+    src/SamplerManager.cpp
+)
+
+target_compile_features(RendererUnitTests PRIVATE cxx_std_20)
+
+target_include_directories(RendererUnitTests BEFORE PRIVATE
+    "${DX12_AGILITY_INCLUDE_DIR}"
+    "${DX12_AGILITY_INCLUDE_DIR}/d3dx12"
+)
+
+target_include_directories(RendererUnitTests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_compile_definitions(RendererUnitTests PRIVATE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    UNICODE
+    _UNICODE
+)
+
+if(MSVC)
+    target_compile_options(RendererUnitTests PRIVATE
+        /W4
+        /WX
+        /permissive-
+        /Zc:__cplusplus
+        /EHsc
+    )
+endif()
+
+target_link_libraries(RendererUnitTests PRIVATE
+    D3D12MemoryAllocator
+    fastgltf::fastgltf
+    d3d12
+)
+
+add_test(NAME RendererUnitTests COMMAND RendererUnitTests)

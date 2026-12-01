@@ -2,6 +2,7 @@
 
 #include "DepthBuffer.hpp"
 #include "GpuUploader.hpp"
+#include "HdrPipeline.hpp"
 #include "MeshletScene.hpp"
 #include "SamplerManager.hpp"
 #include "SceneConstants.hpp"
@@ -82,6 +83,8 @@ public:
     [[nodiscard]] SamplerManager& GetSamplerManager() noexcept { return m_samplerManager; }
     [[nodiscard]] TextureManager& GetTextureManager() noexcept { return m_textureManager; }
     [[nodiscard]] const MeshletScene& GetMeshletScene() const noexcept { return m_meshletScene; }
+    [[nodiscard]] bool CanWaitForGpu() const noexcept { return m_commandQueue && m_fence && m_fenceEvent; }
+    [[nodiscard]] bool WaitForGpu();
 
     [[nodiscard]] uint32_t AllocateBindlessSlot();
     void FreeBindlessSlot(uint32_t index);
@@ -101,7 +104,6 @@ private:
     bool CreateRtvHeapAndBackBuffers();
     bool CreateFrameResources();
     bool CreateUniversalRootSignature();
-    [[nodiscard]] bool WaitForGpu();
     [[nodiscard]] bool WaitForFenceValue(uint64_t fenceValue);
 
     [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE GetRtvHandle(uint32_t backBufferIndex) const noexcept;
@@ -141,6 +143,7 @@ private:
 
     DepthBuffer m_depthBuffer;
     GpuUploader m_gpuUploader;
+    HdrPipeline m_hdrPipeline;
     SamplerManager m_samplerManager;
     TextureManager m_textureManager;
     SceneConstants m_sceneConstants;

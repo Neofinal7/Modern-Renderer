@@ -3,6 +3,7 @@
 #include "DepthBuffer.hpp"
 #include "Dx12Context.hpp"
 #include "GpuUploader.hpp"
+#include "HdrPipeline.hpp"
 #include "SamplerManager.hpp"
 #include "TextureManager.hpp"
 
@@ -68,52 +69,6 @@ bool ReadShaderBytecode(const std::filesystem::path& filePath, std::vector<uint8
     return true;
 }
 
-void ComputeSceneBounds(
-    const std::vector<MeshletVertex>& vertices,
-    DirectX::XMFLOAT3& outCenter,
-    float& outRadius) noexcept {
-    if (vertices.empty()) {
-        outCenter = DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f };
-        outRadius = 1.0f;
-        return;
-    }
-
-    DirectX::XMFLOAT3 minP{
-        std::numeric_limits<float>::max(),
-        std::numeric_limits<float>::max(),
-        std::numeric_limits<float>::max()
-    };
-    DirectX::XMFLOAT3 maxP{
-        std::numeric_limits<float>::lowest(),
-        std::numeric_limits<float>::lowest(),
-        std::numeric_limits<float>::lowest()
-    };
-
-    for (const auto& v : vertices) {
-        minP.x = std::min(minP.x, v.position.x);
-        minP.y = std::min(minP.y, v.position.y);
-        minP.z = std::min(minP.z, v.position.z);
-        maxP.x = std::max(maxP.x, v.position.x);
-        maxP.y = std::max(maxP.y, v.position.y);
-        maxP.z = std::max(maxP.z, v.position.z);
-    }
-
-    outCenter = DirectX::XMFLOAT3{
-        0.5f * (minP.x + maxP.x),
-        0.5f * (minP.y + maxP.y),
-        0.5f * (minP.z + maxP.z),
-    };
-
-    float maxDistSq = 0.0f;
-    for (const auto& v : vertices) {
-        const float dx = v.position.x - outCenter.x;
-        const float dy = v.position.y - outCenter.y;
-        const float dz = v.position.z - outCenter.z;
-        maxDistSq = std::max(maxDistSq, dx * dx + dy * dy + dz * dz);
-    }
-    outRadius = std::max(std::sqrt(maxDistSq), 0.01f);
-}
-
 DirectX::XMFLOAT4 MakeOrthogonalFallbackTangent(const DirectX::XMFLOAT3& normal) noexcept {
     const DirectX::XMVECTOR n = DirectX::XMVector3Normalize(DirectX::XMLoadFloat3(&normal));
     const DirectX::XMVECTOR ref = (std::abs(normal.x) < 0.9f)
@@ -148,10 +103,15 @@ DirectX::XMFLOAT4 OrthogonalizeTangent(
 }
 
 void GeneratePrimitiveTangents(
-    std::vector<MeshletVertex>& vertices,
-    const std::vector<uint32_t>& indices) {
-    std::vector<DirectX::XMFLOAT3> tan1(vertices.size(), DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });
-    std::vector<DirectX::XMFLOAT3> tan2(vertices.size(), DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+    const std::vector<DirectX::XMFLOAT3>& positions,
+    const std::vector<DirectX::XMFLOAT3>& normals,
+    const std::vector<DirectX::XMFLOAT2>& uv0,
+    const std::vector<uint32_t>& indices,
+    std::vector<DirectX::XMFLOAT4>& outTangents) {
+    const size_t vertCount = positions.size();
+    outTangents.resize(vertCount);
+    std::vector<DirectX::XMFLOAT3> tan1(vertCount, DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+    std::vector<DirectX::XMFLOAT3> tan2(vertCount, DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });
 
     const size_t triCount = indices.size() / 3;
     for (size_t t = 0; t < triCount; ++t) {
@@ -159,21 +119,21 @@ void GeneratePrimitiveTangents(
         const uint32_t i1 = indices[t * 3 + 1];
         const uint32_t i2 = indices[t * 3 + 2];
 
-        const MeshletVertex& v0 = vertices[i0];
-        const MeshletVertex& v1 = vertices[i1];
-        const MeshletVertex& v2 = vertices[i2];
+        const DirectX::XMFLOAT3& p0 = positions[i0];
+        const DirectX::XMFLOAT3& p1 = positions[i1];
+        const DirectX::XMFLOAT3& p2 = positions[i2];
 
-        const float x1 = v1.position.x - v0.position.x;
-        const float y1 = v1.position.y - v0.position.y;
-        const float z1 = v1.position.z - v0.position.z;
-        const float x2 = v2.position.x - v0.position.x;
-        const float y2 = v2.position.y - v0.position.y;
-        const float z2 = v2.position.z - v0.position.z;
+        const float x1 = p1.x - p0.x;
+        const float y1 = p1.y - p0.y;
+        const float z1 = p1.z - p0.z;
+        const float x2 = p2.x - p0.x;
+        const float y2 = p2.y - p0.y;
+        const float z2 = p2.z - p0.z;
 
-        const float s1 = v1.uv.x - v0.uv.x;
-        const float t1 = v1.uv.y - v0.uv.y;
-        const float s2 = v2.uv.x - v0.uv.x;
-        const float t2 = v2.uv.y - v0.uv.y;
+        const float s1 = uv0[i1].x - uv0[i0].x;
+        const float t1 = uv0[i1].y - uv0[i0].y;
+        const float s2 = uv0[i2].x - uv0[i0].x;
+        const float t2 = uv0[i2].y - uv0[i0].y;
 
         const float denom = s1 * t2 - s2 * t1;
         if (std::abs(denom) <= 1e-12f) {
@@ -201,12 +161,12 @@ void GeneratePrimitiveTangents(
         }
     }
 
-    for (size_t i = 0; i < vertices.size(); ++i) {
-        const DirectX::XMVECTOR n = DirectX::XMLoadFloat3(&vertices[i].normal);
+    for (size_t i = 0; i < vertCount; ++i) {
+        const DirectX::XMVECTOR n = DirectX::XMLoadFloat3(&normals[i]);
         const DirectX::XMVECTOR t = DirectX::XMLoadFloat3(&tan1[i]);
         const DirectX::XMVECTOR b = DirectX::XMLoadFloat3(&tan2[i]);
         const float detSign = DirectX::XMVectorGetX(DirectX::XMVector3Dot(DirectX::XMVector3Cross(n, t), b));
-        vertices[i].tangent = OrthogonalizeTangent(vertices[i].normal, t, (detSign < 0.0f) ? -1.0f : 1.0f);
+        outTangents[i] = OrthogonalizeTangent(normals[i], t, (detSign < 0.0f) ? -1.0f : 1.0f);
     }
 }
 
@@ -276,7 +236,7 @@ uint32_t ResolveGltfTexture(
     const std::filesystem::path& sceneDir,
     std::string_view sceneKey,
     size_t textureIndex,
-    TextureColorSpace colorSpace,
+    TextureUsage usage,
     uint32_t fallbackIdx) {
     TextureManager& texMgr = dx12.GetTextureManager();
 
@@ -304,7 +264,7 @@ uint32_t ResolveGltfTexture(
                     return fallbackIdx;
                 }
                 const std::filesystem::path resolved = sceneDir / src.uri->fspath();
-                return texMgr.LoadFromFile(dx12, resolved, colorSpace, fallbackIdx);
+                return texMgr.LoadFromFile(dx12, resolved, usage, fallbackIdx);
             } else if constexpr (std::is_same_v<T, fastgltf::sources::BufferView>) {
                 if (src.bufferViewIndex >= asset.bufferViews.size()) {
                     return fallbackIdx;
@@ -321,24 +281,24 @@ uint32_t ResolveGltfTexture(
                     dx12,
                     bufferBytes.subspan(bv.byteOffset, bv.byteLength),
                     memCacheKey,
-                    colorSpace,
+                    usage,
                     fallbackIdx);
             } else if constexpr (std::is_same_v<T, fastgltf::sources::Array>) {
                 return texMgr.LoadFromMemory(
                     dx12,
                     std::span<const std::byte>(src.bytes.data(), src.bytes.size_bytes()),
                     memCacheKey,
-                    colorSpace,
+                    usage,
                     fallbackIdx);
             } else if constexpr (std::is_same_v<T, fastgltf::sources::Vector>) {
                 return texMgr.LoadFromMemory(
                     dx12,
                     std::span<const std::byte>(src.bytes.data(), src.bytes.size()),
                     memCacheKey,
-                    colorSpace,
+                    usage,
                     fallbackIdx);
             } else if constexpr (std::is_same_v<T, fastgltf::sources::ByteView>) {
-                return texMgr.LoadFromMemory(dx12, src.bytes, memCacheKey, colorSpace, fallbackIdx);
+                return texMgr.LoadFromMemory(dx12, src.bytes, memCacheKey, usage, fallbackIdx);
             } else {
                 return fallbackIdx;
             }
@@ -352,7 +312,7 @@ void ApplyGltfTextureInfo(
     const std::filesystem::path& sceneDir,
     std::string_view sceneKey,
     const fastgltf::TextureInfo& texInfo,
-    TextureColorSpace colorSpace,
+    TextureUsage usage,
     uint32_t fallbackIdx,
     uint32_t hasMapFlag,
     uint32_t uv1Flag,
@@ -360,7 +320,7 @@ void ApplyGltfTextureInfo(
     uint32_t& outSamplerIdx,
     uint32_t& inOutFlags) {
     outTexIdx = ResolveGltfTexture(
-        dx12, asset, sceneDir, sceneKey, texInfo.textureIndex, colorSpace, fallbackIdx);
+        dx12, asset, sceneDir, sceneKey, texInfo.textureIndex, usage, fallbackIdx);
     outSamplerIdx = ResolveGltfSampler(dx12, asset, texInfo.textureIndex);
     if (outTexIdx != fallbackIdx) {
         inOutFlags |= hasMapFlag;
@@ -771,14 +731,14 @@ SpecGlossPreparedImages BuildSpecGlossConvertedImages(
     const bool needConvertedBase = !(allMetallicZero && job.diffTexIdx.has_value());
     if (needConvertedBase) {
         if (!TextureManager::PrepareConvertedImage(
-                baseColorScratch, TextureColorSpace::Srgb, true, baseHasAlpha, out.baseColorPrepared)) {
+                baseColorScratch, TextureUsage::Color, true, baseHasAlpha, out.baseColorPrepared)) {
             return out;
         }
     }
     if (!TextureManager::PrepareConvertedImage(
-            roughMetalScratch, TextureColorSpace::Linear, true, false, out.roughMetalPrepared) ||
+            roughMetalScratch, TextureUsage::LinearData, true, false, out.roughMetalPrepared) ||
         !TextureManager::PrepareConvertedImage(
-            specularScratch, TextureColorSpace::Srgb, true, specHasWeightAlpha, out.specularPrepared)) {
+            specularScratch, TextureUsage::Color, true, specHasWeightAlpha, out.specularPrepared)) {
         return out;
     }
 
@@ -793,7 +753,6 @@ void PreconvertSpecGlossTextures(
     const std::filesystem::path& sceneDir,
     std::string_view sceneKey,
     std::unordered_map<std::string, SpecGlossConversionCacheEntry>& outCache) {
-    // Initialize LUTs before spawning worker threads.
     static_cast<void>(GetSrgbToLinearTable());
     static_cast<void>(GetLinearToSrgbTable());
 
@@ -905,7 +864,7 @@ void PreconvertSpecGlossTextures(
                         sceneDir,
                         sceneKey,
                         *job.diffTexIdx,
-                        TextureColorSpace::Srgb,
+                        TextureUsage::Color,
                         texMgr.GetDefaultWhiteSrgbIndex());
                 } else if (prep.baseColorPrepared.GetImageCount() > 0) {
                     entry.reusedOriginalAlbedo = false;
@@ -913,7 +872,7 @@ void PreconvertSpecGlossTextures(
                     entry.albedoTexIdx = texMgr.RegisterPreparedImage(
                         dx12,
                         prep.baseColorPrepared,
-                        TextureColorSpace::Srgb,
+                        TextureUsage::Color,
                         baseKey,
                         L"SpecGlossConvertedBaseColor",
                         texMgr.GetDefaultWhiteSrgbIndex());
@@ -923,7 +882,7 @@ void PreconvertSpecGlossTextures(
                 entry.roughMetalTexIdx = texMgr.RegisterPreparedImage(
                     dx12,
                     prep.roughMetalPrepared,
-                    TextureColorSpace::Linear,
+                    TextureUsage::LinearData,
                     rmKey,
                     L"SpecGlossConvertedRoughMetal",
                     texMgr.GetDefaultWhiteLinearIndex());
@@ -932,7 +891,7 @@ void PreconvertSpecGlossTextures(
                 entry.specularTexIdx = texMgr.RegisterPreparedImage(
                     dx12,
                     prep.specularPrepared,
-                    TextureColorSpace::Srgb,
+                    TextureUsage::Color,
                     specKey,
                     L"SpecGlossConvertedSpecular",
                     texMgr.GetDefaultWhiteSrgbIndex());
@@ -1051,7 +1010,7 @@ void ConvertSpecGlossMaterial(
         ApplyGltfTextureInfo(
             dx12, asset, sceneDir, sceneKey,
             *sg.diffuseTexture,
-            TextureColorSpace::Srgb,
+            TextureUsage::Color,
             texMgr.GetDefaultWhiteSrgbIndex(),
             kMaterialFlagHasAlbedoMap,
             kMaterialFlagAlbedoUv1,
@@ -1082,7 +1041,6 @@ bool CreateMeshletPipelineState(
     const std::vector<uint8_t>& asBytecode,
     const std::vector<uint8_t>& msBytecode,
     const std::vector<uint8_t>& psBytecode,
-    D3D12_CULL_MODE cullMode,
     bool alphaBlend,
     const wchar_t* debugName,
     Microsoft::WRL::ComPtr<ID3D12PipelineState>& outPso) {
@@ -1103,12 +1061,13 @@ bool CreateMeshletPipelineState(
         blendDesc.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
     }
 
+    // Per-primitive backface culling for single-sided instances is handled in MSMain via SV_CullPrimitive.
     CD3DX12_RASTERIZER_DESC rasterizerDesc(CD3DX12_DEFAULT{});
-    rasterizerDesc.CullMode = cullMode;
+    rasterizerDesc.CullMode = D3D12_CULL_MODE_NONE;
 
     D3D12_RT_FORMAT_ARRAY rtFormats{};
     rtFormats.NumRenderTargets = 1;
-    rtFormats.RTFormats[0] = dx12.GetRtvFormat();
+    rtFormats.RTFormats[0] = HdrPipeline::kHdrFormat;
 
     struct alignas(void*) MeshletPipelineStateStream {
         CD3DX12_PIPELINE_STATE_STREAM_ROOT_SIGNATURE pRootSignature;
@@ -1154,24 +1113,26 @@ bool CreateMeshletPipelineState(
 
 MeshletScene::~MeshletScene() {
     m_opaquePipelineState.Reset();
-    m_opaqueDoubleSidedPipelineState.Reset();
     m_alphaMaskPipelineState.Reset();
-    m_alphaMaskDoubleSidedPipelineState.Reset();
     m_alphaBlendPipelineState.Reset();
-    m_alphaBlendDoubleSidedPipelineState.Reset();
     m_verticesBuffer.allocation.Reset();
     m_meshletsBuffer.allocation.Reset();
     m_meshletBoundsBuffer.allocation.Reset();
     m_meshletVerticesBuffer.allocation.Reset();
     m_meshletTrianglesBuffer.allocation.Reset();
     m_materialsBuffer.allocation.Reset();
+    m_instancesBuffer.allocation.Reset();
+    m_meshletInstancesBuffer.allocation.Reset();
 }
 
 bool MeshletScene::Initialize(Dx12Context& dx12, const std::filesystem::path& scenePath) {
+    static_cast<void>(dx12.WaitForGpu());
+    static_cast<void>(dx12.GetGpuUploader().Flush());
     Shutdown(dx12);
     dx12.GetTextureManager().ClearSceneTextures(dx12);
 
     auto cleanupOnFailure = [&]() {
+        static_cast<void>(dx12.WaitForGpu());
         static_cast<void>(dx12.GetGpuUploader().Flush());
         Shutdown(dx12);
         dx12.GetTextureManager().ClearSceneTextures(dx12);
@@ -1185,45 +1146,43 @@ bool MeshletScene::Initialize(Dx12Context& dx12, const std::filesystem::path& sc
         }
         std::fprintf(
             stderr,
-            "[SCENE] Loaded glTF '%s': %zu material(s).\n",
+            "[SCENE] Loaded glTF '%s': %zu material(s), %zu unique primitive(s), %zu instance(s).\n",
             scenePath.string().c_str(),
-            cpuScene.materials.size());
+            cpuScene.materials.size(),
+            cpuScene.primitives.size(),
+            cpuScene.instances.size());
         std::fflush(stderr);
     } else {
         cpuScene = BuildProceduralIcosphere(dx12, 4);
         std::fprintf(
             stderr,
             "[SCENE] Generated procedural icosphere: %zu vertices, %zu triangles.\n",
-            cpuScene.buckets[0].vertices.size(),
-            cpuScene.buckets[0].indices.size() / 3);
+            cpuScene.primitives[0].positions.size(),
+            cpuScene.primitives[0].indices.size() / 3);
         std::fflush(stderr);
     }
 
     const BuiltMeshletData built = BuildMeshlets(cpuScene);
-    if (built.vertices.empty() || built.meshlets.empty() || built.materials.empty()) {
+    if (built.vertices.empty() || built.meshlets.empty() || built.materials.empty() || built.meshletInstances.empty()) {
         std::fprintf(stderr, "[SCENE ERROR] Scene has no renderable meshlet geometry.\n");
         cleanupOnFailure();
         return false;
     }
 
-    ComputeSceneBounds(built.vertices, m_boundsCenter, m_boundsRadius);
+    m_boundsCenter = built.boundsCenter;
+    m_boundsRadius = built.boundsRadius;
     m_opaqueMeshletCount = built.opaqueMeshletCount;
-    m_opaqueDoubleSidedMeshletCount = built.opaqueDoubleSidedMeshletCount;
     m_alphaMaskMeshletCount = built.alphaMaskMeshletCount;
-    m_alphaMaskDoubleSidedMeshletCount = built.alphaMaskDoubleSidedMeshletCount;
     m_alphaBlendMeshletCount = built.alphaBlendMeshletCount;
-    m_alphaBlendDoubleSidedMeshletCount = built.alphaBlendDoubleSidedMeshletCount;
 
     std::fprintf(
         stderr,
-        "[SCENE] Built %u meshlet(s) (%u opaque, %u opaque-2sided, %u alpha-mask, %u alpha-mask-2sided, %u alpha-blend, %u alpha-blend-2sided; max %zu verts, %zu tris).\n",
+        "[SCENE] Built %zu unique meshlet(s), %u instance-meshlet(s) (%u opaque, %u alpha-mask, %u alpha-blend; max %zu verts, %zu tris).\n",
+        built.meshlets.size(),
         GetMeshletCount(),
         m_opaqueMeshletCount,
-        m_opaqueDoubleSidedMeshletCount,
         m_alphaMaskMeshletCount,
-        m_alphaMaskDoubleSidedMeshletCount,
         m_alphaBlendMeshletCount,
-        m_alphaBlendDoubleSidedMeshletCount,
         kMaxMeshletVertices,
         kMaxMeshletTriangles);
     std::fflush(stderr);
@@ -1248,11 +1207,8 @@ bool MeshletScene::Initialize(Dx12Context& dx12, const std::filesystem::path& sc
 
 void MeshletScene::Shutdown(Dx12Context& dx12) {
     m_opaquePipelineState.Reset();
-    m_opaqueDoubleSidedPipelineState.Reset();
     m_alphaMaskPipelineState.Reset();
-    m_alphaMaskDoubleSidedPipelineState.Reset();
     m_alphaBlendPipelineState.Reset();
-    m_alphaBlendDoubleSidedPipelineState.Reset();
 
     auto releaseBuffer = [&dx12](GpuBuffer& buf) {
         if (buf.srvIndex != Dx12Context::kInvalidDescriptorIndex) {
@@ -1268,12 +1224,11 @@ void MeshletScene::Shutdown(Dx12Context& dx12) {
     releaseBuffer(m_meshletVerticesBuffer);
     releaseBuffer(m_meshletTrianglesBuffer);
     releaseBuffer(m_materialsBuffer);
+    releaseBuffer(m_instancesBuffer);
+    releaseBuffer(m_meshletInstancesBuffer);
     m_opaqueMeshletCount = 0;
-    m_opaqueDoubleSidedMeshletCount = 0;
     m_alphaMaskMeshletCount = 0;
-    m_alphaMaskDoubleSidedMeshletCount = 0;
     m_alphaBlendMeshletCount = 0;
-    m_alphaBlendDoubleSidedMeshletCount = 0;
 }
 
 void MeshletScene::Render(
@@ -1281,23 +1236,18 @@ void MeshletScene::Render(
     uint32_t sceneCbvIndex,
     uint32_t shadingMode,
     bool cullingEnabled) const {
-    if (!m_opaquePipelineState &&
-        !m_opaqueDoubleSidedPipelineState &&
-        !m_alphaMaskPipelineState &&
-        !m_alphaMaskDoubleSidedPipelineState &&
-        !m_alphaBlendPipelineState &&
-        !m_alphaBlendDoubleSidedPipelineState) {
+    if (!m_opaquePipelineState && !m_alphaMaskPipelineState && !m_alphaBlendPipelineState) {
         return;
     }
 
-    auto dispatchBucket = [&](ID3D12PipelineState* pso, uint32_t offset, uint32_t count) {
+    auto dispatchPass = [&](ID3D12PipelineState* pso, uint32_t offset, uint32_t count) {
         if (!pso || count == 0) {
             return;
         }
 
         commandList->SetPipelineState(pso);
 
-        constexpr uint32_t kMaxMeshletsPerDispatch = 65535u * 32u;
+        constexpr uint32_t kMaxMeshletsPerDispatch = 65535u * 64u;
         uint32_t remaining = count;
         uint32_t currentOffset = offset;
         while (remaining > 0) {
@@ -1314,11 +1264,13 @@ void MeshletScene::Render(
                 .materialsSrvIndex = m_materialsBuffer.srvIndex,
                 .meshletOffset = currentOffset,
                 .cullingEnabled = cullingEnabled ? 1u : 0u,
+                .instancesSrvIndex = m_instancesBuffer.srvIndex,
+                .meshletInstancesSrvIndex = m_meshletInstancesBuffer.srvIndex,
                 .reserved = {},
             };
 
             commandList->SetGraphicsRoot32BitConstants(0, 16, &rootConstants, 0);
-            const uint32_t dispatchGroups = (chunk + 31u) / 32u;
+            const uint32_t dispatchGroups = (chunk + 63u) / 64u;
             commandList->DispatchMesh(dispatchGroups, 1, 1);
 
             currentOffset += chunk;
@@ -1327,18 +1279,11 @@ void MeshletScene::Render(
     };
 
     uint32_t offset = 0u;
-    dispatchBucket(m_opaquePipelineState.Get(), offset, m_opaqueMeshletCount);
+    dispatchPass(m_opaquePipelineState.Get(), offset, m_opaqueMeshletCount);
     offset += m_opaqueMeshletCount;
-    dispatchBucket(m_opaqueDoubleSidedPipelineState.Get(), offset, m_opaqueDoubleSidedMeshletCount);
-    offset += m_opaqueDoubleSidedMeshletCount;
-    dispatchBucket(m_alphaMaskPipelineState.Get(), offset, m_alphaMaskMeshletCount);
+    dispatchPass(m_alphaMaskPipelineState.Get(), offset, m_alphaMaskMeshletCount);
     offset += m_alphaMaskMeshletCount;
-    dispatchBucket(m_alphaMaskDoubleSidedPipelineState.Get(), offset, m_alphaMaskDoubleSidedMeshletCount);
-    offset += m_alphaMaskDoubleSidedMeshletCount;
-    // Alpha-blended buckets render in static material order without per-meshlet depth sorting.
-    dispatchBucket(m_alphaBlendPipelineState.Get(), offset, m_alphaBlendMeshletCount);
-    offset += m_alphaBlendMeshletCount;
-    dispatchBucket(m_alphaBlendDoubleSidedPipelineState.Get(), offset, m_alphaBlendDoubleSidedMeshletCount);
+    dispatchPass(m_alphaBlendPipelineState.Get(), offset, m_alphaBlendMeshletCount);
 }
 
 bool MeshletScene::LoadGltfScene(
@@ -1452,7 +1397,7 @@ bool MeshletScene::LoadGltfScene(
                 ApplyGltfTextureInfo(
                     dx12, asset, sceneDir, sceneKey,
                     *gltfMat.pbrData.baseColorTexture,
-                    TextureColorSpace::Srgb,
+                    TextureUsage::Color,
                     texMgr.GetDefaultWhiteSrgbIndex(),
                     kMaterialFlagHasAlbedoMap,
                     kMaterialFlagAlbedoUv1,
@@ -1464,7 +1409,7 @@ bool MeshletScene::LoadGltfScene(
                 ApplyGltfTextureInfo(
                     dx12, asset, sceneDir, sceneKey,
                     *gltfMat.pbrData.metallicRoughnessTexture,
-                    TextureColorSpace::Linear,
+                    TextureUsage::LinearData,
                     texMgr.GetDefaultWhiteLinearIndex(),
                     kMaterialFlagHasRoughMetalMap,
                     kMaterialFlagRoughMetalUv1,
@@ -1484,7 +1429,7 @@ bool MeshletScene::LoadGltfScene(
                     ApplyGltfTextureInfo(
                         dx12, asset, sceneDir, sceneKey,
                         *spec.specularTexture,
-                        TextureColorSpace::Linear,
+                        TextureUsage::LinearData,
                         texMgr.GetDefaultWhiteLinearIndex(),
                         kMaterialFlagHasSpecularMap,
                         kMaterialFlagSpecularUv1,
@@ -1496,7 +1441,7 @@ bool MeshletScene::LoadGltfScene(
                     ApplyGltfTextureInfo(
                         dx12, asset, sceneDir, sceneKey,
                         *spec.specularColorTexture,
-                        TextureColorSpace::Srgb,
+                        TextureUsage::Color,
                         texMgr.GetDefaultWhiteSrgbIndex(),
                         kMaterialFlagHasSpecColorMap,
                         kMaterialFlagSpecColorUv1,
@@ -1518,7 +1463,7 @@ bool MeshletScene::LoadGltfScene(
             ApplyGltfTextureInfo(
                 dx12, asset, sceneDir, sceneKey,
                 *gltfMat.normalTexture,
-                TextureColorSpace::Linear,
+                TextureUsage::NormalMap,
                 texMgr.GetDefaultFlatNormalIndex(),
                 kMaterialFlagHasNormalMap,
                 kMaterialFlagNormalUv1,
@@ -1534,7 +1479,7 @@ bool MeshletScene::LoadGltfScene(
             ApplyGltfTextureInfo(
                 dx12, asset, sceneDir, sceneKey,
                 *gltfMat.emissiveTexture,
-                TextureColorSpace::Srgb,
+                TextureUsage::Color,
                 texMgr.GetDefaultBlackSrgbIndex(),
                 kMaterialFlagHasEmissiveMap,
                 kMaterialFlagEmissiveUv1,
@@ -1551,25 +1496,212 @@ bool MeshletScene::LoadGltfScene(
 
     const uint32_t defaultMaterialIndex = static_cast<uint32_t>(outScene.materials.size());
     outScene.materials.push_back(MakeDefaultMaterial(texMgr, samplerMgr));
-    outScene.buckets.resize(outScene.materials.size());
 
-    bool hasInvalidIndex = false;
+    // Build only local-space primitive meshes referenced by scene nodes (RH -> LH), decoupled from world transforms.
+    std::vector<bool> meshReferenced(asset.meshes.size(), false);
+    fastgltf::iterateSceneNodes(
+        asset,
+        sceneIndex,
+        fastgltf::math::fmat4x4(),
+        [&](const fastgltf::Node& node, const fastgltf::math::fmat4x4&) {
+            if (node.meshIndex.has_value() && *node.meshIndex < meshReferenced.size()) {
+                meshReferenced[*node.meshIndex] = true;
+            }
+        });
+
+    std::vector<std::vector<uint32_t>> meshPrimitiveIndices(asset.meshes.size());
+
+    for (size_t meshIdx = 0; meshIdx < asset.meshes.size(); ++meshIdx) {
+        if (!meshReferenced[meshIdx]) {
+            continue;
+        }
+        const fastgltf::Mesh& mesh = asset.meshes[meshIdx];
+        for (const fastgltf::Primitive& prim : mesh.primitives) {
+            if (prim.type != fastgltf::PrimitiveType::Triangles) {
+                continue;
+            }
+            const auto posAttr = prim.findAttribute("POSITION");
+            if (posAttr == prim.attributes.end()) {
+                continue;
+            }
+            const fastgltf::Accessor& posAccessor = asset.accessors[posAttr->accessorIndex];
+            if (posAccessor.count == 0) {
+                continue;
+            }
+
+            CpuPrimitiveMesh cpuPrim{};
+            cpuPrim.defaultMaterialIndex = (prim.materialIndex.has_value() && *prim.materialIndex < defaultMaterialIndex)
+                ? static_cast<uint32_t>(*prim.materialIndex)
+                : defaultMaterialIndex;
+
+            cpuPrim.positions.resize(posAccessor.count);
+            cpuPrim.normals.assign(posAccessor.count, DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+            cpuPrim.uv0.assign(posAccessor.count, DirectX::XMFLOAT2{ 0.0f, 0.0f });
+            cpuPrim.uv1.assign(posAccessor.count, DirectX::XMFLOAT2{ 0.0f, 0.0f });
+
+            fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT3>(
+                asset,
+                posAccessor,
+                [&](DirectX::XMFLOAT3 pos, size_t idx) {
+                    pos.z = -pos.z; // RH -> LH
+                    cpuPrim.positions[idx] = pos;
+                });
+
+            MeshletScene::ComputeLocalAabb(cpuPrim.positions, cpuPrim.posOffset, cpuPrim.posScale);
+
+            bool hasNormals = false;
+            if (const auto normAttr = prim.findAttribute("NORMAL"); normAttr != prim.attributes.end()) {
+                const fastgltf::Accessor& normAccessor = asset.accessors[normAttr->accessorIndex];
+                if (normAccessor.count == posAccessor.count) {
+                    hasNormals = true;
+                    fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT3>(
+                        asset,
+                        normAccessor,
+                        [&](DirectX::XMFLOAT3 n, size_t idx) {
+                            n.z = -n.z; // RH -> LH
+                            const float lenSq = n.x * n.x + n.y * n.y + n.z * n.z;
+                            if (lenSq > 1e-12f) {
+                                const float invLen = 1.0f / std::sqrt(lenSq);
+                                n.x *= invLen;
+                                n.y *= invLen;
+                                n.z *= invLen;
+                            } else {
+                                n = DirectX::XMFLOAT3{ 0.0f, 1.0f, 0.0f };
+                            }
+                            cpuPrim.normals[idx] = n;
+                        });
+                }
+            }
+
+            if (const auto uvAttr = prim.findAttribute("TEXCOORD_0"); uvAttr != prim.attributes.end()) {
+                const fastgltf::Accessor& uvAccessor = asset.accessors[uvAttr->accessorIndex];
+                if (uvAccessor.count == posAccessor.count) {
+                    fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT2>(
+                        asset,
+                        uvAccessor,
+                        [&](DirectX::XMFLOAT2 uv, size_t idx) {
+                            cpuPrim.uv0[idx] = uv;
+                            cpuPrim.uv1[idx] = uv;
+                        });
+                }
+            }
+
+            if (const auto uv1Attr = prim.findAttribute("TEXCOORD_1"); uv1Attr != prim.attributes.end()) {
+                const fastgltf::Accessor& uv1Accessor = asset.accessors[uv1Attr->accessorIndex];
+                if (uv1Accessor.count == posAccessor.count) {
+                    fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT2>(
+                        asset,
+                        uv1Accessor,
+                        [&](DirectX::XMFLOAT2 uv1, size_t idx) {
+                            cpuPrim.uv1[idx] = uv1;
+                        });
+                }
+            }
+
+            std::vector<uint32_t> rawIndices;
+            if (prim.indicesAccessor.has_value()) {
+                const fastgltf::Accessor& idxAccessor = asset.accessors[*prim.indicesAccessor];
+                rawIndices.reserve(idxAccessor.count);
+                fastgltf::iterateAccessor<uint32_t>(asset, idxAccessor, [&](uint32_t index) {
+                    rawIndices.push_back(index);
+                });
+            } else {
+                rawIndices.resize(posAccessor.count);
+                for (uint32_t i = 0; i < posAccessor.count; ++i) {
+                    rawIndices[i] = i;
+                }
+            }
+
+            const size_t triCount = rawIndices.size() / 3;
+            cpuPrim.indices.reserve(triCount * 3);
+            for (size_t t = 0; t < triCount; ++t) {
+                const uint32_t i0 = rawIndices[t * 3 + 0];
+                const uint32_t i1 = rawIndices[t * 3 + 2]; // RH -> LH winding flip
+                const uint32_t i2 = rawIndices[t * 3 + 1];
+
+                if (i0 >= cpuPrim.positions.size() || i1 >= cpuPrim.positions.size() || i2 >= cpuPrim.positions.size()) {
+                    std::fprintf(
+                        stderr,
+                        "[SCENE ERROR] glTF primitive index out of bounds (%u, %u, %u >= %zu).\n",
+                        i0, i1, i2, cpuPrim.positions.size());
+                    return false;
+                }
+
+                if (!hasNormals) {
+                    const DirectX::XMVECTOR p0 = DirectX::XMLoadFloat3(&cpuPrim.positions[i0]);
+                    const DirectX::XMVECTOR p1 = DirectX::XMLoadFloat3(&cpuPrim.positions[i1]);
+                    const DirectX::XMVECTOR p2 = DirectX::XMLoadFloat3(&cpuPrim.positions[i2]);
+                    const DirectX::XMVECTOR fn = DirectX::XMVector3Cross(
+                        DirectX::XMVectorSubtract(p1, p0),
+                        DirectX::XMVectorSubtract(p2, p0));
+                    for (uint32_t vi : { i0, i1, i2 }) {
+                        const DirectX::XMVECTOR acc = DirectX::XMVectorAdd(
+                            DirectX::XMLoadFloat3(&cpuPrim.normals[vi]), fn);
+                        DirectX::XMStoreFloat3(&cpuPrim.normals[vi], acc);
+                    }
+                }
+
+                cpuPrim.indices.push_back(i0);
+                cpuPrim.indices.push_back(i1);
+                cpuPrim.indices.push_back(i2);
+            }
+
+            if (!hasNormals) {
+                for (auto& n : cpuPrim.normals) {
+                    const DirectX::XMVECTOR nv = DirectX::XMLoadFloat3(&n);
+                    if (DirectX::XMVectorGetX(DirectX::XMVector3LengthSq(nv)) > 1e-12f) {
+                        DirectX::XMStoreFloat3(&n, DirectX::XMVector3Normalize(nv));
+                    } else {
+                        n = DirectX::XMFLOAT3{ 0.0f, 1.0f, 0.0f };
+                    }
+                }
+            }
+
+            bool hasTangents = false;
+            if (const auto tanAttr = prim.findAttribute("TANGENT"); tanAttr != prim.attributes.end()) {
+                const fastgltf::Accessor& tanAccessor = asset.accessors[tanAttr->accessorIndex];
+                if (tanAccessor.count == posAccessor.count) {
+                    hasTangents = true;
+                    cpuPrim.tangents.resize(posAccessor.count);
+                    fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT4>(
+                        asset,
+                        tanAccessor,
+                        [&](DirectX::XMFLOAT4 tan, size_t idx) {
+                            const DirectX::XMVECTOR rawTan = DirectX::XMVectorSet(tan.x, tan.y, -tan.z, 0.0f);
+                            const float wSign = (tan.w < 0.0f) ? -1.0f : 1.0f;
+                            cpuPrim.tangents[idx] = OrthogonalizeTangent(cpuPrim.normals[idx], rawTan, -wSign);
+                        });
+                }
+            }
+            if (!hasTangents) {
+                GeneratePrimitiveTangents(cpuPrim.positions, cpuPrim.normals, cpuPrim.uv0, cpuPrim.indices, cpuPrim.tangents);
+            }
+
+            const uint32_t globalPrimIdx = static_cast<uint32_t>(outScene.primitives.size());
+            outScene.primitives.push_back(std::move(cpuPrim));
+            meshPrimitiveIndices[meshIdx].push_back(globalPrimIdx);
+        }
+    }
+
+    // Collect scene node instances without baking world transforms into vertex buffers.
+    const DirectX::XMMATRIX zFlip = DirectX::XMMatrixScaling(1.0f, 1.0f, -1.0f);
     fastgltf::iterateSceneNodes(
         asset,
         sceneIndex,
         fastgltf::math::fmat4x4(),
         [&](const fastgltf::Node& node, const fastgltf::math::fmat4x4& worldMatrix) {
-            if (hasInvalidIndex || !node.meshIndex.has_value()) {
+            if (!node.meshIndex.has_value() || *node.meshIndex >= meshPrimitiveIndices.size()) {
                 return;
             }
 
-            const DirectX::XMMATRIX worldMat(
+            const DirectX::XMMATRIX rhWorld(
                 worldMatrix[0][0], worldMatrix[0][1], worldMatrix[0][2], worldMatrix[0][3],
                 worldMatrix[1][0], worldMatrix[1][1], worldMatrix[1][2], worldMatrix[1][3],
                 worldMatrix[2][0], worldMatrix[2][1], worldMatrix[2][2], worldMatrix[2][3],
                 worldMatrix[3][0], worldMatrix[3][1], worldMatrix[3][2], worldMatrix[3][3]);
+            const DirectX::XMMATRIX lhWorld = DirectX::XMMatrixMultiply(DirectX::XMMatrixMultiply(zFlip, rhWorld), zFlip);
 
-            DirectX::XMMATRIX linearPart = worldMat;
+            DirectX::XMMATRIX linearPart = lhWorld;
             linearPart.r[3] = DirectX::XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f);
             DirectX::XMVECTOR detVec{};
             const DirectX::XMMATRIX invLinear = DirectX::XMMatrixInverse(&detVec, linearPart);
@@ -1577,200 +1709,25 @@ bool MeshletScene::LoadGltfScene(
             const DirectX::XMMATRIX normalMat = (std::abs(det) > 1e-8f)
                 ? DirectX::XMMatrixTranspose(invLinear)
                 : DirectX::XMMatrixIdentity();
-            const bool flipWinding = (det >= 0.0f);
+            const bool flipWinding = (det < 0.0f);
 
-            const fastgltf::Mesh& mesh = asset.meshes[*node.meshIndex];
-            for (const fastgltf::Primitive& prim : mesh.primitives) {
-                if (prim.type != fastgltf::PrimitiveType::Triangles) {
-                    continue;
-                }
+            DirectX::XMFLOAT4X4 worldOut{};
+            DirectX::XMFLOAT4X4 normalOut{};
+            DirectX::XMStoreFloat4x4(&worldOut, lhWorld);
+            DirectX::XMStoreFloat4x4(&normalOut, normalMat);
 
-                const auto posAttr = prim.findAttribute("POSITION");
-                if (posAttr == prim.attributes.end()) {
-                    continue;
-                }
-                const fastgltf::Accessor& posAccessor = asset.accessors[posAttr->accessorIndex];
-                if (posAccessor.count == 0) {
-                    continue;
-                }
-
-                const uint32_t matIdx = (prim.materialIndex.has_value() && *prim.materialIndex < defaultMaterialIndex)
-                    ? static_cast<uint32_t>(*prim.materialIndex)
-                    : defaultMaterialIndex;
-                CpuMaterialBucket& bucket = outScene.buckets[matIdx];
-
-                const uint32_t baseVertex = static_cast<uint32_t>(bucket.vertices.size());
-                std::vector<MeshletVertex> primVerts(posAccessor.count);
-
-                fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT3>(
-                    asset,
-                    posAccessor,
-                    [&](DirectX::XMFLOAT3 pos, size_t idx) {
-                        const DirectX::XMVECTOR p = DirectX::XMVector3TransformCoord(
-                            DirectX::XMLoadFloat3(&pos), worldMat);
-                        DirectX::XMFLOAT3 wp{};
-                        DirectX::XMStoreFloat3(&wp, p);
-                        wp.z = -wp.z; // RH -> LH
-                        primVerts[idx].position = wp;
-                        primVerts[idx].normal = DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f };
-                        primVerts[idx].uv = DirectX::XMFLOAT2{ 0.0f, 0.0f };
-                        primVerts[idx].tangent = DirectX::XMFLOAT4{ 1.0f, 0.0f, 0.0f, 1.0f };
-                        primVerts[idx].uv1 = DirectX::XMFLOAT2{ 0.0f, 0.0f };
-                    });
-
-                bool hasNormals = false;
-                if (const auto normAttr = prim.findAttribute("NORMAL"); normAttr != prim.attributes.end()) {
-                    const fastgltf::Accessor& normAccessor = asset.accessors[normAttr->accessorIndex];
-                    if (normAccessor.count == posAccessor.count) {
-                        hasNormals = true;
-                        fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT3>(
-                            asset,
-                            normAccessor,
-                            [&](DirectX::XMFLOAT3 n, size_t idx) {
-                                DirectX::XMVECTOR wn = DirectX::XMVector3TransformNormal(
-                                    DirectX::XMLoadFloat3(&n), normalMat);
-                                wn = DirectX::XMVector3Normalize(wn);
-                                DirectX::XMFLOAT3 wnf{};
-                                DirectX::XMStoreFloat3(&wnf, wn);
-                                wnf.z = -wnf.z; // RH -> LH
-                                primVerts[idx].normal = wnf;
-                            });
-                    }
-                }
-
-                if (const auto uvAttr = prim.findAttribute("TEXCOORD_0"); uvAttr != prim.attributes.end()) {
-                    const fastgltf::Accessor& uvAccessor = asset.accessors[uvAttr->accessorIndex];
-                    if (uvAccessor.count == posAccessor.count) {
-                        fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT2>(
-                            asset,
-                            uvAccessor,
-                            [&](DirectX::XMFLOAT2 uv, size_t idx) {
-                                primVerts[idx].uv = uv;
-                                primVerts[idx].uv1 = uv;
-                            });
-                    }
-                }
-
-                if (const auto uv1Attr = prim.findAttribute("TEXCOORD_1"); uv1Attr != prim.attributes.end()) {
-                    const fastgltf::Accessor& uv1Accessor = asset.accessors[uv1Attr->accessorIndex];
-                    if (uv1Accessor.count == posAccessor.count) {
-                        fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT2>(
-                            asset,
-                            uv1Accessor,
-                            [&](DirectX::XMFLOAT2 uv1, size_t idx) {
-                                primVerts[idx].uv1 = uv1;
-                            });
-                    }
-                }
-
-                std::vector<uint32_t> primRawIndices;
-                if (prim.indicesAccessor.has_value()) {
-                    const fastgltf::Accessor& idxAccessor = asset.accessors[*prim.indicesAccessor];
-                    primRawIndices.reserve(idxAccessor.count);
-                    fastgltf::iterateAccessor<uint32_t>(asset, idxAccessor, [&](uint32_t index) {
-                        primRawIndices.push_back(index);
-                    });
-                } else {
-                    primRawIndices.resize(posAccessor.count);
-                    for (uint32_t i = 0; i < posAccessor.count; ++i) {
-                        primRawIndices[i] = i;
-                    }
-                }
-
-                const size_t triCount = primRawIndices.size() / 3;
-                std::vector<uint32_t> primLocalIndices;
-                primLocalIndices.reserve(triCount * 3);
-
-                for (size_t t = 0; t < triCount; ++t) {
-                    const uint32_t i0 = primRawIndices[t * 3 + 0];
-                    const uint32_t i1 = primRawIndices[t * 3 + (flipWinding ? 2 : 1)];
-                    const uint32_t i2 = primRawIndices[t * 3 + (flipWinding ? 1 : 2)];
-
-                    if (i0 >= primVerts.size() || i1 >= primVerts.size() || i2 >= primVerts.size()) {
-                        std::fprintf(
-                            stderr,
-                            "[SCENE ERROR] glTF primitive index out of bounds (%u, %u, %u >= %zu).\n",
-                            i0, i1, i2, primVerts.size());
-                        hasInvalidIndex = true;
-                        return;
-                    }
-
-                    if (!hasNormals) {
-                        const DirectX::XMVECTOR p0 = DirectX::XMLoadFloat3(&primVerts[i0].position);
-                        const DirectX::XMVECTOR p1 = DirectX::XMLoadFloat3(&primVerts[i1].position);
-                        const DirectX::XMVECTOR p2 = DirectX::XMLoadFloat3(&primVerts[i2].position);
-                        const DirectX::XMVECTOR fn = DirectX::XMVector3Cross(
-                            DirectX::XMVectorSubtract(p1, p0),
-                            DirectX::XMVectorSubtract(p2, p0));
-                        for (uint32_t vi : { i0, i1, i2 }) {
-                            const DirectX::XMVECTOR acc = DirectX::XMVectorAdd(
-                                DirectX::XMLoadFloat3(&primVerts[vi].normal), fn);
-                            DirectX::XMStoreFloat3(&primVerts[vi].normal, acc);
-                        }
-                    }
-
-                    primLocalIndices.push_back(i0);
-                    primLocalIndices.push_back(i1);
-                    primLocalIndices.push_back(i2);
-                }
-
-                if (!hasNormals) {
-                    for (auto& v : primVerts) {
-                        const DirectX::XMVECTOR n = DirectX::XMLoadFloat3(&v.normal);
-                        if (DirectX::XMVectorGetX(DirectX::XMVector3LengthSq(n)) > 1e-12f) {
-                            DirectX::XMStoreFloat3(&v.normal, DirectX::XMVector3Normalize(n));
-                        } else {
-                            v.normal = DirectX::XMFLOAT3{ 0.0f, 1.0f, 0.0f };
-                        }
-                    }
-                }
-
-                bool hasTangents = false;
-                if (const auto tanAttr = prim.findAttribute("TANGENT"); tanAttr != prim.attributes.end()) {
-                    const fastgltf::Accessor& tanAccessor = asset.accessors[tanAttr->accessorIndex];
-                    if (tanAccessor.count == posAccessor.count) {
-                        hasTangents = true;
-                        fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT4>(
-                            asset,
-                            tanAccessor,
-                            [&](DirectX::XMFLOAT4 tan, size_t idx) {
-                                const DirectX::XMVECTOR rawTan = DirectX::XMVectorSet(tan.x, tan.y, tan.z, 0.0f);
-                                DirectX::XMVECTOR wt = DirectX::XMVector3TransformNormal(rawTan, worldMat);
-                                DirectX::XMFLOAT3 wtf{};
-                                DirectX::XMStoreFloat3(&wtf, wt);
-                                wtf.z = -wtf.z; // RH -> LH
-                                const float wSign = (tan.w < 0.0f) ? -1.0f : 1.0f;
-                                const float lhHandedness = (det < 0.0f) ? wSign : -wSign;
-                                primVerts[idx].tangent = OrthogonalizeTangent(
-                                    primVerts[idx].normal,
-                                    DirectX::XMLoadFloat3(&wtf),
-                                    lhHandedness);
-                            });
-                    }
-                }
-
-                if (!hasTangents) {
-                    GeneratePrimitiveTangents(primVerts, primLocalIndices);
-                }
-
-                bucket.vertices.insert(bucket.vertices.end(), primVerts.begin(), primVerts.end());
-                bucket.indices.reserve(bucket.indices.size() + primLocalIndices.size());
-                for (uint32_t localIdx : primLocalIndices) {
-                    bucket.indices.push_back(baseVertex + localIdx);
-                }
+            for (uint32_t primIdx : meshPrimitiveIndices[*node.meshIndex]) {
+                outScene.instances.push_back(CpuInstance{
+                    .primitiveIndex = primIdx,
+                    .materialIndex = outScene.primitives[primIdx].defaultMaterialIndex,
+                    .worldMatrix = worldOut,
+                    .normalMatrix = normalOut,
+                    .flipWinding = flipWinding,
+                });
             }
         });
 
-    if (hasInvalidIndex) {
-        return false;
-    }
-
-    for (const auto& b : outScene.buckets) {
-        if (!b.vertices.empty() && !b.indices.empty()) {
-            return true;
-        }
-    }
-    return false;
+    return !outScene.primitives.empty() && !outScene.instances.empty();
 }
 
 MeshletScene::CpuSceneData MeshletScene::BuildProceduralIcosphere(Dx12Context& dx12, uint32_t subdivisions) {
@@ -1862,22 +1819,35 @@ MeshletScene::CpuSceneData MeshletScene::BuildProceduralIcosphere(Dx12Context& d
     MaterialData defaultMat = MakeDefaultMaterial(dx12.GetTextureManager(), dx12.GetSamplerManager());
     defaultMat.baseColorFactor = DirectX::XMFLOAT4{ 0.78f, 0.82f, 0.88f, 1.0f };
     scene.materials.push_back(defaultMat);
-    scene.buckets.resize(1);
 
-    auto& bucket = scene.buckets[0];
-    bucket.vertices.resize(positions.size());
-    for (size_t i = 0; i < positions.size(); ++i) {
-        const DirectX::XMFLOAT3& p = positions[i];
-        bucket.vertices[i].position = p;
-        bucket.vertices[i].normal = p;
-        bucket.vertices[i].uv = DirectX::XMFLOAT2{
+    CpuPrimitiveMesh prim{};
+    prim.positions = std::move(positions);
+    prim.normals = prim.positions;
+    prim.uv0.resize(prim.positions.size());
+    for (size_t i = 0; i < prim.positions.size(); ++i) {
+        const DirectX::XMFLOAT3& p = prim.positions[i];
+        prim.uv0[i] = DirectX::XMFLOAT2{
             0.5f + std::atan2(p.z, p.x) / kTwoPi,
             0.5f - std::asin(std::clamp(p.y, -1.0f, 1.0f)) / kPi,
         };
-        bucket.vertices[i].uv1 = bucket.vertices[i].uv;
     }
-    bucket.indices = std::move(indices);
-    GeneratePrimitiveTangents(bucket.vertices, bucket.indices);
+    prim.uv1 = prim.uv0;
+    prim.indices = std::move(indices);
+    prim.defaultMaterialIndex = 0;
+    MeshletScene::ComputeLocalAabb(prim.positions, prim.posOffset, prim.posScale);
+    GeneratePrimitiveTangents(prim.positions, prim.normals, prim.uv0, prim.indices, prim.tangents);
+
+    scene.primitives.push_back(std::move(prim));
+
+    DirectX::XMFLOAT4X4 identity{};
+    DirectX::XMStoreFloat4x4(&identity, DirectX::XMMatrixIdentity());
+    scene.instances.push_back(CpuInstance{
+        .primitiveIndex = 0,
+        .materialIndex = 0,
+        .worldMatrix = identity,
+        .normalMatrix = identity,
+        .flipWinding = false,
+    });
     return scene;
 }
 
@@ -1885,34 +1855,61 @@ MeshletScene::BuiltMeshletData MeshletScene::BuildMeshlets(const CpuSceneData& c
     BuiltMeshletData result{};
     result.materials = cpuScene.materials;
 
-    auto appendMaterialBucket = [&](uint32_t materialIndex, bool disableBackfaceConeCull) {
-        const CpuMaterialBucket& bucket = cpuScene.buckets[materialIndex];
-        if (bucket.vertices.empty() || bucket.indices.empty()) {
-            return 0u;
+    struct PrimMeshletRange {
+        uint32_t offset = 0;
+        uint32_t count = 0;
+    };
+    std::vector<PrimMeshletRange> primRanges(cpuScene.primitives.size());
+
+    // 1. Build meshlets once per unique local-space primitive.
+    for (size_t primIdx = 0; primIdx < cpuScene.primitives.size(); ++primIdx) {
+        const CpuPrimitiveMesh& prim = cpuScene.primitives[primIdx];
+        if (prim.positions.empty() || prim.indices.empty()) {
+            continue;
         }
 
-        std::vector<uint32_t> remap(bucket.indices.size());
+        std::vector<MeshletVertex> packedVerts(prim.positions.size());
+        for (size_t v = 0; v < prim.positions.size(); ++v) {
+            packedVerts[v] = MeshletScene::PackVertex(
+                prim.positions[v],
+                prim.posOffset,
+                prim.posScale,
+                prim.normals[v],
+                prim.tangents[v],
+                prim.uv0[v],
+                prim.uv1[v]);
+        }
+
+        std::vector<uint32_t> remap(packedVerts.size());
         const size_t uniqueVertices = meshopt_generateVertexRemap(
             remap.data(),
-            bucket.indices.data(),
-            bucket.indices.size(),
-            bucket.vertices.data(),
-            bucket.vertices.size(),
+            prim.indices.data(),
+            prim.indices.size(),
+            packedVerts.data(),
+            packedVerts.size(),
             sizeof(MeshletVertex));
 
-        std::vector<uint32_t> remappedIndices(bucket.indices.size());
+        std::vector<uint32_t> remappedIndices(prim.indices.size());
         meshopt_remapIndexBuffer(
             remappedIndices.data(),
-            bucket.indices.data(),
-            bucket.indices.size(),
+            prim.indices.data(),
+            prim.indices.size(),
             remap.data());
 
-        std::vector<MeshletVertex> remappedVertices(uniqueVertices);
+        std::vector<MeshletVertex> remappedPacked(uniqueVertices);
         meshopt_remapVertexBuffer(
-            remappedVertices.data(),
-            bucket.vertices.data(),
-            bucket.vertices.size(),
+            remappedPacked.data(),
+            packedVerts.data(),
+            packedVerts.size(),
             sizeof(MeshletVertex),
+            remap.data());
+
+        std::vector<DirectX::XMFLOAT3> remappedPositions(uniqueVertices);
+        meshopt_remapVertexBuffer(
+            remappedPositions.data(),
+            prim.positions.data(),
+            prim.positions.size(),
+            sizeof(DirectX::XMFLOAT3),
             remap.data());
 
         meshopt_optimizeVertexCache(
@@ -1920,16 +1917,31 @@ MeshletScene::BuiltMeshletData MeshletScene::BuildMeshlets(const CpuSceneData& c
             remappedIndices.data(),
             remappedIndices.size(),
             uniqueVertices);
-        meshopt_optimizeVertexFetch(
-            remappedVertices.data(),
+        meshopt_optimizeVertexFetchRemap(
+            remap.data(),
             remappedIndices.data(),
             remappedIndices.size(),
-            remappedVertices.data(),
+            uniqueVertices);
+        meshopt_remapIndexBuffer(
+            remappedIndices.data(),
+            remappedIndices.data(),
+            remappedIndices.size(),
+            remap.data());
+        meshopt_remapVertexBuffer(
+            remappedPacked.data(),
+            remappedPacked.data(),
             uniqueVertices,
-            sizeof(MeshletVertex));
+            sizeof(MeshletVertex),
+            remap.data());
+        meshopt_remapVertexBuffer(
+            remappedPositions.data(),
+            remappedPositions.data(),
+            uniqueVertices,
+            sizeof(DirectX::XMFLOAT3),
+            remap.data());
 
         const uint32_t baseGlobalVertex = static_cast<uint32_t>(result.vertices.size());
-        result.vertices.insert(result.vertices.end(), remappedVertices.begin(), remappedVertices.end());
+        result.vertices.insert(result.vertices.end(), remappedPacked.begin(), remappedPacked.end());
 
         const size_t maxMeshlets = meshopt_buildMeshletsBound(
             remappedIndices.size(),
@@ -1947,14 +1959,15 @@ MeshletScene::BuiltMeshletData MeshletScene::BuildMeshlets(const CpuSceneData& c
             meshletTriangles.data(),
             remappedIndices.data(),
             remappedIndices.size(),
-            &remappedVertices[0].position.x,
-            remappedVertices.size(),
-            sizeof(MeshletVertex),
+            &remappedPositions[0].x,
+            remappedPositions.size(),
+            sizeof(DirectX::XMFLOAT3),
             kMaxMeshletVertices,
             kMaxMeshletTriangles,
             kConeWeight);
 
         meshlets.resize(meshletCount);
+        const uint32_t primMeshletOffset = static_cast<uint32_t>(result.meshlets.size());
         result.meshlets.reserve(result.meshlets.size() + meshletCount);
         result.bounds.reserve(result.bounds.size() + meshletCount);
 
@@ -1971,9 +1984,9 @@ MeshletScene::BuiltMeshletData MeshletScene::BuildMeshlets(const CpuSceneData& c
                 &meshletVertices[m.vertex_offset],
                 &meshletTriangles[m.triangle_offset],
                 m.triangle_count,
-                &remappedVertices[0].position.x,
-                remappedVertices.size(),
-                sizeof(MeshletVertex));
+                &remappedPositions[0].x,
+                remappedPositions.size(),
+                sizeof(DirectX::XMFLOAT3));
 
             const uint32_t gpuVertOffset = static_cast<uint32_t>(result.meshletVertices.size());
             const uint32_t gpuTriOffset = static_cast<uint32_t>(result.meshletTriangles.size());
@@ -1994,69 +2007,122 @@ MeshletScene::BuiltMeshletData MeshletScene::BuildMeshlets(const CpuSceneData& c
                 .triangleOffset = gpuTriOffset,
                 .vertexCount = m.vertex_count,
                 .triangleCount = m.triangle_count,
-                .materialIndex = materialIndex,
+                .materialIndex = prim.defaultMaterialIndex,
             });
 
             result.bounds.push_back(GpuMeshletBounds{
                 .center = DirectX::XMFLOAT3{ b.center[0], b.center[1], b.center[2] },
                 .radius = b.radius,
                 .coneApex = DirectX::XMFLOAT3{ b.cone_apex[0], b.cone_apex[1], b.cone_apex[2] },
-                .coneCutoff = disableBackfaceConeCull ? 1.0f : b.cone_cutoff,
+                .coneCutoff = b.cone_cutoff,
                 .coneAxis = DirectX::XMFLOAT3{ b.cone_axis[0], b.cone_axis[1], b.cone_axis[2] },
                 .pad = 0.0f,
             });
         }
 
-        return static_cast<uint32_t>(meshletCount);
+        primRanges[primIdx] = PrimMeshletRange{
+            .offset = primMeshletOffset,
+            .count = static_cast<uint32_t>(meshletCount),
+        };
+    }
+
+    // 2. Build InstanceData and partition MeshletInstances into 3 contiguous PSO passes (Opaque, AlphaMask, AlphaBlend).
+    std::vector<MeshletInstance> opaqueList;
+    std::vector<MeshletInstance> alphaMaskList;
+    std::vector<MeshletInstance> alphaBlendList;
+
+    DirectX::XMFLOAT3 minWorld{
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max()
+    };
+    DirectX::XMFLOAT3 maxWorld{
+        std::numeric_limits<float>::lowest(),
+        std::numeric_limits<float>::lowest(),
+        std::numeric_limits<float>::lowest()
     };
 
-    // Contiguous Bucket 0: Opaque single-sided materials (D3D12_CULL_MODE_BACK)
-    for (uint32_t m = 0; m < static_cast<uint32_t>(cpuScene.materials.size()); ++m) {
-        const uint32_t f = cpuScene.materials[m].flags;
-        if ((f & (kMaterialFlagAlphaMask | kMaterialFlagAlphaBlend | kMaterialFlagDoubleSided)) == 0u) {
-            result.opaqueMeshletCount += appendMaterialBucket(m, false);
+    result.instances.reserve(cpuScene.instances.size());
+    for (const CpuInstance& cpuInst : cpuScene.instances) {
+        const PrimMeshletRange range = primRanges[cpuInst.primitiveIndex];
+        if (range.count == 0) {
+            continue;
+        }
+
+        const CpuPrimitiveMesh& prim = cpuScene.primitives[cpuInst.primitiveIndex];
+        const uint32_t matFlags = cpuScene.materials[cpuInst.materialIndex].flags;
+        uint32_t instFlags = kInstanceFlagNone;
+        if (cpuInst.flipWinding) {
+            instFlags |= kInstanceFlagFlipWinding;
+        }
+        if ((matFlags & kMaterialFlagDoubleSided) != 0u) {
+            instFlags |= kInstanceFlagDoubleSided;
+        }
+
+        const uint32_t gpuInstIdx = static_cast<uint32_t>(result.instances.size());
+        result.instances.push_back(InstanceData{
+            .worldMatrix = cpuInst.worldMatrix,
+            .normalMatrix = cpuInst.normalMatrix,
+            .posOffset = prim.posOffset,
+            .materialIndex = cpuInst.materialIndex,
+            .posScale = prim.posScale,
+            .flags = instFlags,
+        });
+
+        // Transform primitive AABB corners to compute world-space scene bounds.
+        const DirectX::XMMATRIX worldMat = DirectX::XMLoadFloat4x4(&cpuInst.worldMatrix);
+        for (uint32_t corner = 0; corner < 8u; ++corner) {
+            const DirectX::XMFLOAT3 localCorner{
+                prim.posOffset.x + ((corner & 1u) ? prim.posScale.x : 0.0f),
+                prim.posOffset.y + ((corner & 2u) ? prim.posScale.y : 0.0f),
+                prim.posOffset.z + ((corner & 4u) ? prim.posScale.z : 0.0f),
+            };
+            const DirectX::XMVECTOR wc = DirectX::XMVector3TransformCoord(
+                DirectX::XMLoadFloat3(&localCorner), worldMat);
+            DirectX::XMFLOAT3 wcf{};
+            DirectX::XMStoreFloat3(&wcf, wc);
+            minWorld.x = std::min(minWorld.x, wcf.x);
+            minWorld.y = std::min(minWorld.y, wcf.y);
+            minWorld.z = std::min(minWorld.z, wcf.z);
+            maxWorld.x = std::max(maxWorld.x, wcf.x);
+            maxWorld.y = std::max(maxWorld.y, wcf.y);
+            maxWorld.z = std::max(maxWorld.z, wcf.z);
+        }
+
+        std::vector<MeshletInstance>* targetList = &opaqueList;
+        if ((matFlags & kMaterialFlagAlphaBlend) != 0u) {
+            targetList = &alphaBlendList;
+        } else if ((matFlags & kMaterialFlagAlphaMask) != 0u) {
+            targetList = &alphaMaskList;
+        }
+
+        for (uint32_t m = 0; m < range.count; ++m) {
+            targetList->push_back(MeshletInstance{
+                .meshletIndex = range.offset + m,
+                .instanceIndex = gpuInstIdx,
+            });
         }
     }
 
-    // Contiguous Bucket 1: Opaque double-sided materials (D3D12_CULL_MODE_NONE)
-    for (uint32_t m = 0; m < static_cast<uint32_t>(cpuScene.materials.size()); ++m) {
-        const uint32_t f = cpuScene.materials[m].flags;
-        if ((f & (kMaterialFlagAlphaMask | kMaterialFlagAlphaBlend)) == 0u &&
-            (f & kMaterialFlagDoubleSided) != 0u) {
-            result.opaqueDoubleSidedMeshletCount += appendMaterialBucket(m, true);
-        }
-    }
+    result.opaqueMeshletCount = static_cast<uint32_t>(opaqueList.size());
+    result.alphaMaskMeshletCount = static_cast<uint32_t>(alphaMaskList.size());
+    result.alphaBlendMeshletCount = static_cast<uint32_t>(alphaBlendList.size());
 
-    // Contiguous Bucket 2: Alpha-Masked single-sided materials (D3D12_CULL_MODE_BACK)
-    for (uint32_t m = 0; m < static_cast<uint32_t>(cpuScene.materials.size()); ++m) {
-        const uint32_t f = cpuScene.materials[m].flags;
-        if ((f & kMaterialFlagAlphaMask) != 0u && (f & kMaterialFlagDoubleSided) == 0u) {
-            result.alphaMaskMeshletCount += appendMaterialBucket(m, false);
-        }
-    }
+    result.meshletInstances.reserve(opaqueList.size() + alphaMaskList.size() + alphaBlendList.size());
+    result.meshletInstances.insert(result.meshletInstances.end(), opaqueList.begin(), opaqueList.end());
+    result.meshletInstances.insert(result.meshletInstances.end(), alphaMaskList.begin(), alphaMaskList.end());
+    result.meshletInstances.insert(result.meshletInstances.end(), alphaBlendList.begin(), alphaBlendList.end());
 
-    // Contiguous Bucket 3: Alpha-Masked double-sided materials (D3D12_CULL_MODE_NONE)
-    for (uint32_t m = 0; m < static_cast<uint32_t>(cpuScene.materials.size()); ++m) {
-        const uint32_t f = cpuScene.materials[m].flags;
-        if ((f & kMaterialFlagAlphaMask) != 0u && (f & kMaterialFlagDoubleSided) != 0u) {
-            result.alphaMaskDoubleSidedMeshletCount += appendMaterialBucket(m, true);
-        }
-    }
-
-    // Contiguous Bucket 4: Alpha-Blended single-sided materials (D3D12_CULL_MODE_BACK)
-    for (uint32_t m = 0; m < static_cast<uint32_t>(cpuScene.materials.size()); ++m) {
-        const uint32_t f = cpuScene.materials[m].flags;
-        if ((f & kMaterialFlagAlphaBlend) != 0u && (f & kMaterialFlagDoubleSided) == 0u) {
-            result.alphaBlendMeshletCount += appendMaterialBucket(m, false);
-        }
-    }
-
-    // Contiguous Bucket 5: Alpha-Blended double-sided materials (D3D12_CULL_MODE_NONE)
-    for (uint32_t m = 0; m < static_cast<uint32_t>(cpuScene.materials.size()); ++m) {
-        const uint32_t f = cpuScene.materials[m].flags;
-        if ((f & kMaterialFlagAlphaBlend) != 0u && (f & kMaterialFlagDoubleSided) != 0u) {
-            result.alphaBlendDoubleSidedMeshletCount += appendMaterialBucket(m, true);
-        }
+    if (!result.instances.empty()) {
+        result.boundsCenter = DirectX::XMFLOAT3{
+            0.5f * (minWorld.x + maxWorld.x),
+            0.5f * (minWorld.y + maxWorld.y),
+            0.5f * (minWorld.z + maxWorld.z),
+        };
+        const float dx = 0.5f * (maxWorld.x - minWorld.x);
+        const float dy = 0.5f * (maxWorld.y - minWorld.y);
+        const float dz = 0.5f * (maxWorld.z - minWorld.z);
+        result.boundsRadius = std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 0.01f);
     }
 
     return result;
@@ -2077,15 +2143,27 @@ bool MeshletScene::UploadBuffers(Dx12Context& dx12, const BuiltMeshletData& data
         const wchar_t* debugName;
     };
 
-    const std::array<BufferUploadDesc, 6> uploads = { {
+    const std::array<BufferUploadDesc, 8> uploads = { {
         { &m_verticesBuffer,         data.vertices.data(),         static_cast<uint32_t>(data.vertices.size()),         sizeof(MeshletVertex),    L"MeshletVerticesData" },
         { &m_meshletsBuffer,         data.meshlets.data(),         static_cast<uint32_t>(data.meshlets.size()),         sizeof(GpuMeshlet),       L"MeshletsBuffer" },
         { &m_meshletBoundsBuffer,    data.bounds.data(),           static_cast<uint32_t>(data.bounds.size()),           sizeof(GpuMeshletBounds), L"MeshletBoundsBuffer" },
         { &m_meshletVerticesBuffer,  data.meshletVertices.data(),  static_cast<uint32_t>(data.meshletVertices.size()),  sizeof(uint32_t),         L"MeshletVertexIndices" },
         { &m_meshletTrianglesBuffer, data.meshletTriangles.data(), static_cast<uint32_t>(data.meshletTriangles.size()), sizeof(uint32_t),         L"MeshletTriangleIndices" },
         { &m_materialsBuffer,        data.materials.data(),        static_cast<uint32_t>(data.materials.size()),        sizeof(MaterialData),     L"SceneMaterialsBuffer" },
+        { &m_instancesBuffer,        data.instances.data(),        static_cast<uint32_t>(data.instances.size()),        sizeof(InstanceData),     L"SceneInstancesBuffer" },
+        { &m_meshletInstancesBuffer, data.meshletInstances.data(), static_cast<uint32_t>(data.meshletInstances.size()), sizeof(MeshletInstance),  L"MeshletInstancesBuffer" },
     } };
 
+    GpuUploader& uploader = dx12.GetGpuUploader();
+    const bool useGpuUploadHeap = allocator->IsGPUUploadHeapSupported();
+
+    const D3D12MA::ALLOCATION_DESC gpuUploadAllocDesc{
+        .Flags = D3D12MA::ALLOCATION_FLAG_NONE,
+        .HeapType = D3D12_HEAP_TYPE_GPU_UPLOAD,
+        .ExtraHeapFlags = D3D12_HEAP_FLAG_NONE,
+        .CustomPool = nullptr,
+        .pPrivateData = nullptr,
+    };
     const D3D12MA::ALLOCATION_DESC defaultAllocDesc{
         .Flags = D3D12MA::ALLOCATION_FLAG_NONE,
         .HeapType = D3D12_HEAP_TYPE_DEFAULT,
@@ -2094,7 +2172,6 @@ bool MeshletScene::UploadBuffers(Dx12Context& dx12, const BuiltMeshletData& data
         .pPrivateData = nullptr,
     };
 
-    GpuUploader& uploader = dx12.GetGpuUploader();
     for (const auto& u : uploads) {
         const uint64_t byteSize = static_cast<uint64_t>(u.elementCount) * static_cast<uint64_t>(u.elementStride);
         if (byteSize == 0 || u.srcData == nullptr) {
@@ -2122,28 +2199,53 @@ bool MeshletScene::UploadBuffers(Dx12Context& dx12, const BuiltMeshletData& data
             return false;
         }
 
-        const HRESULT hr = allocator->CreateResource3(
-            &defaultAllocDesc,
-            &bufDesc,
-            D3D12_BARRIER_LAYOUT_UNDEFINED,
-            nullptr,
-            0,
-            nullptr,
-            &u.target->allocation,
-            IID_NULL,
-            nullptr);
-        if (FAILED(hr)) {
-            std::fprintf(stderr, "[DX12 ERROR] CreateResource3(meshlet buffer) failed (0x%08lX)\n", static_cast<unsigned long>(hr));
-            dx12.FreeBindlessSlot(slot);
-            return false;
+        bool uploadedViaGpuUpload = false;
+        if (useGpuUploadHeap) {
+            const HRESULT hr = allocator->CreateResource3(
+                &gpuUploadAllocDesc,
+                &bufDesc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                nullptr,
+                0,
+                nullptr,
+                &u.target->allocation,
+                IID_NULL,
+                nullptr);
+            if (SUCCEEDED(hr)) {
+                void* mapped = nullptr;
+                const D3D12_RANGE readRange{ 0, 0 };
+                if (SUCCEEDED(u.target->allocation->GetResource()->Map(0, &readRange, &mapped)) && mapped) {
+                    std::memcpy(mapped, u.srcData, static_cast<size_t>(byteSize));
+                    u.target->allocation->GetResource()->Unmap(0, nullptr);
+                    uploadedViaGpuUpload = true;
+                } else {
+                    u.target->allocation.Reset();
+                }
+            }
+        }
+        if (!uploadedViaGpuUpload) {
+            const HRESULT hr = allocator->CreateResource3(
+                &defaultAllocDesc,
+                &bufDesc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                nullptr,
+                0,
+                nullptr,
+                &u.target->allocation,
+                IID_NULL,
+                nullptr);
+            if (FAILED(hr)) {
+                std::fprintf(stderr, "[DX12 ERROR] CreateResource3(meshlet buffer) failed (0x%08lX)\n", static_cast<unsigned long>(hr));
+                dx12.FreeBindlessSlot(slot);
+                return false;
+            }
+            if (!uploader.UploadBuffer(u.target->allocation->GetResource(), u.srcData, byteSize)) {
+                dx12.FreeBindlessSlot(slot);
+                return false;
+            }
         }
         u.target->allocation->SetName(u.debugName);
         u.target->allocation->GetResource()->SetName(u.debugName);
-
-        if (!uploader.UploadBuffer(u.target->allocation->GetResource(), u.srcData, byteSize)) {
-            dx12.FreeBindlessSlot(slot);
-            return false;
-        }
 
         u.target->srvIndex = slot;
 
@@ -2193,7 +2295,6 @@ bool MeshletScene::CreatePipelines(Dx12Context& dx12) {
             asBytecode,
             msBytecode,
             psOpaqueBytecode,
-            D3D12_CULL_MODE_BACK,
             false,
             L"MeshletOpaquePSO",
             m_opaquePipelineState)) {
@@ -2204,20 +2305,7 @@ bool MeshletScene::CreatePipelines(Dx12Context& dx12) {
             dx12,
             asBytecode,
             msBytecode,
-            psOpaqueBytecode,
-            D3D12_CULL_MODE_NONE,
-            false,
-            L"MeshletOpaqueDoubleSidedPSO",
-            m_opaqueDoubleSidedPipelineState)) {
-        return false;
-    }
-
-    if (!CreateMeshletPipelineState(
-            dx12,
-            asBytecode,
-            msBytecode,
             psAlphaMaskBytecode,
-            D3D12_CULL_MODE_BACK,
             false,
             L"MeshletAlphaMaskPSO",
             m_alphaMaskPipelineState)) {
@@ -2228,35 +2316,10 @@ bool MeshletScene::CreatePipelines(Dx12Context& dx12) {
             dx12,
             asBytecode,
             msBytecode,
-            psAlphaMaskBytecode,
-            D3D12_CULL_MODE_NONE,
-            false,
-            L"MeshletAlphaMaskDoubleSidedPSO",
-            m_alphaMaskDoubleSidedPipelineState)) {
-        return false;
-    }
-
-    if (!CreateMeshletPipelineState(
-            dx12,
-            asBytecode,
-            msBytecode,
             psAlphaBlendBytecode,
-            D3D12_CULL_MODE_BACK,
             true,
             L"MeshletAlphaBlendPSO",
             m_alphaBlendPipelineState)) {
-        return false;
-    }
-
-    if (!CreateMeshletPipelineState(
-            dx12,
-            asBytecode,
-            msBytecode,
-            psAlphaBlendBytecode,
-            D3D12_CULL_MODE_NONE,
-            true,
-            L"MeshletAlphaBlendDoubleSidedPSO",
-            m_alphaBlendDoubleSidedPipelineState)) {
         return false;
     }
 

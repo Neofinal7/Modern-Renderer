@@ -1,0 +1,73 @@
+#pragma once
+
+#include <D3D12MemAlloc.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+
+class Dx12Context;
+
+struct TonemapRootConstants {
+    uint32_t hdrSrvIndex;
+    uint32_t ldrUavIndex;
+    uint32_t width;
+    uint32_t height;
+    float exposure;
+    uint32_t bypassTonemap;
+    uint32_t reserved[10];
+};
+static_assert(sizeof(TonemapRootConstants) == 16 * sizeof(uint32_t), "TonemapRootConstants must match 16 DWORDs.");
+
+class HdrPipeline final {
+public:
+    static constexpr DXGI_FORMAT kHdrFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    static constexpr DXGI_FORMAT kLdrFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    static constexpr float kClearColor[4] = { 0.04f, 0.09f, 0.16f, 1.0f };
+
+    HdrPipeline() = default;
+    ~HdrPipeline();
+
+    HdrPipeline(const HdrPipeline&) = delete;
+    HdrPipeline& operator=(const HdrPipeline&) = delete;
+    HdrPipeline(HdrPipeline&&) = delete;
+    HdrPipeline& operator=(HdrPipeline&&) = delete;
+
+    [[nodiscard]] bool Initialize(Dx12Context& dx12, uint32_t width, uint32_t height);
+    [[nodiscard]] bool Resize(Dx12Context& dx12, uint32_t width, uint32_t height);
+    void Shutdown(Dx12Context& dx12);
+
+    void BeginScenePass(
+        ID3D12GraphicsCommandList10* commandList,
+        D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle);
+
+    void ExecuteTonemapAndCopyToBackBuffer(
+        ID3D12GraphicsCommandList10* commandList,
+        ID3D12RootSignature* rootSignature,
+        ID3D12Resource* backBuffer,
+        bool bypassTonemap,
+        float exposure = 1.0f);
+
+    [[nodiscard]] static constexpr uint32_t ComputeThreadGroups(uint32_t dimension) noexcept {
+        return (dimension + 7u) / 8u;
+    }
+
+private:
+    [[nodiscard]] bool CreateTargets(Dx12Context& dx12, uint32_t width, uint32_t height);
+    void ReleaseTargets(Dx12Context& dx12);
+    [[nodiscard]] bool CreatePipeline(Dx12Context& dx12);
+
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_hdrRtvHeap;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_tonemapPipelineState;
+
+    Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_hdrAllocation;
+    Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_ldrAllocation;
+    uint32_t m_hdrSrvIndex = UINT32_MAX;
+    uint32_t m_ldrUavIndex = UINT32_MAX;
+
+    D3D12_BARRIER_LAYOUT m_hdrLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+    D3D12_BARRIER_LAYOUT m_ldrLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+    uint32_t m_width = 0;
+    uint32_t m_height = 0;
+    bool m_initialized = false;
+};

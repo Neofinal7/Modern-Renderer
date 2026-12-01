@@ -134,6 +134,117 @@ D3D12_BARRIER_LAYOUT AdaptLayoutForQueueType(D3D12_COMMAND_LIST_TYPE queueType, 
 
 } // namespace
 
+void GpuUploader::StagingRing::Reset(uint64_t newCapacity) noexcept {
+    capacity = newCapacity;
+    head = 0;
+    tail = 0;
+    usedBytes = 0;
+    activeBatchBytes = 0;
+    batchStartTail = 0;
+}
+
+bool GpuUploader::StagingRing::TryReserve(uint64_t size, uint64_t alignment, uint64_t& outOffset) noexcept {
+    if (size == 0) {
+        outOffset = tail;
+        return true;
+    }
+    if (size > capacity || usedBytes >= capacity) {
+        return false;
+    }
+
+    if (usedBytes == 0) {
+        head = 0;
+        tail = size;
+        batchStartTail = 0;
+        outOffset = 0;
+        usedBytes = size;
+        activeBatchBytes += size;
+        return true;
+    }
+
+    if (tail >= head) {
+        const uint64_t alignedTail = AlignUp(tail, alignment);
+        if (alignedTail <= capacity && (capacity - alignedTail) >= size) {
+            if (activeBatchBytes == 0) {
+                batchStartTail = tail;
+            }
+            const uint64_t padding = alignedTail - tail;
+            outOffset = alignedTail;
+            tail = alignedTail + size;
+            usedBytes += padding + size;
+            activeBatchBytes += padding + size;
+            return true;
+        }
+
+        // Wrap to offset 0 if there is enough room before head.
+        if (head >= size) {
+            if (activeBatchBytes == 0) {
+                batchStartTail = tail;
+            }
+            const uint64_t tailWaste = capacity - tail;
+            outOffset = 0;
+            tail = size;
+            usedBytes += tailWaste + size;
+            activeBatchBytes += tailWaste + size;
+            return true;
+        }
+        return false;
+    }
+
+    // tail < head: available space is [tail, head).
+    const uint64_t alignedTail = AlignUp(tail, alignment);
+    if (alignedTail <= head && (head - alignedTail) >= size) {
+        if (activeBatchBytes == 0) {
+            batchStartTail = tail;
+        }
+        const uint64_t padding = alignedTail - tail;
+        outOffset = alignedTail;
+        tail = alignedTail + size;
+        usedBytes += padding + size;
+        activeBatchBytes += padding + size;
+        return true;
+    }
+
+    return false;
+}
+
+void GpuUploader::StagingRing::CommitBatch(uint64_t& outRingEnd, uint64_t& outBytesUsed) noexcept {
+    outRingEnd = tail;
+    outBytesUsed = activeBatchBytes;
+    activeBatchBytes = 0;
+}
+
+void GpuUploader::StagingRing::ReclaimBatch(uint64_t ringEnd, uint64_t bytesUsed) noexcept {
+    if (bytesUsed > 0) {
+        head = ringEnd;
+        usedBytes -= std::min(usedBytes, bytesUsed);
+        if (usedBytes == 0) {
+            head = tail;
+        }
+    }
+}
+
+void GpuUploader::StagingRing::ResetIfIdle(bool batchHasCommands) noexcept {
+    if (!batchHasCommands && usedBytes == 0) {
+        head = 0;
+        tail = 0;
+    }
+}
+
+void GpuUploader::StagingRing::RollbackActiveBatch() noexcept {
+    if (activeBatchBytes > 0) {
+        usedBytes -= std::min(usedBytes, activeBatchBytes);
+        if (usedBytes == 0) {
+            head = 0;
+            tail = 0;
+        } else {
+            tail = batchStartTail;
+        }
+        activeBatchBytes = 0;
+    }
+    batchStartTail = tail;
+}
+
 GpuUploader::~GpuUploader() {
     Shutdown();
 }
@@ -151,10 +262,7 @@ bool GpuUploader::Initialize(
 
     m_device = device;
     m_allocator = allocator;
-    m_capacity = AlignUp(ringCapacity, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-    m_head = 0;
-    m_tail = 0;
-    m_usedBytes = 0;
+    m_ring.Reset(AlignUp(ringCapacity, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
 
     const D3D12_COMMAND_QUEUE_DESC copyQueueDesc{
         .Type = D3D12_COMMAND_LIST_TYPE_COPY,
@@ -181,7 +289,7 @@ bool GpuUploader::Initialize(
     const D3D12_RESOURCE_DESC1 bufferDesc{
         .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
         .Alignment = 0,
-        .Width = m_capacity,
+        .Width = m_ring.capacity,
         .Height = 1,
         .DepthOrArraySize = 1,
         .MipLevels = 1,
@@ -250,12 +358,13 @@ void GpuUploader::Shutdown() {
 
     m_pendingAcquireBuffers.clear();
     m_pendingAcquireTextures.clear();
-    m_pendingAcquireResources.clear();
     m_syncedQueueFences.clear();
 
     m_pendingCopyTextureBarriers.clear();
     m_batchCopyDestBuffers.clear();
     m_inFlightCopyBufferFences.clear();
+    m_batchCopyDestTextures.clear();
+    m_inFlightCopyTextureFences.clear();
     m_activePinnedResources.clear();
     m_activeTempAllocations.clear();
     m_pendingBatches.clear();
@@ -278,12 +387,7 @@ void GpuUploader::Shutdown() {
 
     m_device = nullptr;
     m_allocator = nullptr;
-    m_capacity = 0;
-    m_head = 0;
-    m_tail = 0;
-    m_usedBytes = 0;
-    m_activeBatchBytes = 0;
-    m_batchStartTail = 0;
+    m_ring.Reset(0);
     m_batchHasCommands = false;
     m_nextFenceValue = 0;
     m_initialized = false;
@@ -340,8 +444,8 @@ bool GpuUploader::EnsureCommandListOpen() {
 
     m_commandListOpen = true;
     m_batchHasCommands = false;
-    m_activeBatchBytes = 0;
-    m_batchStartTail = m_tail;
+    m_ring.activeBatchBytes = 0;
+    m_ring.batchStartTail = m_ring.tail;
     return true;
 }
 
@@ -357,21 +461,12 @@ void GpuUploader::ReclaimCompletedBatches() {
 
     while (!m_pendingBatches.empty() && m_pendingBatches.front().fenceValue <= completed) {
         PendingBatch& front = m_pendingBatches.front();
-        if (front.bytesUsed > 0) {
-            m_head = front.ringEnd;
-            m_usedBytes -= std::min(m_usedBytes, front.bytesUsed);
-            if (m_usedBytes == 0) {
-                m_head = m_tail;
-            }
-        }
+        m_ring.ReclaimBatch(front.ringEnd, front.bytesUsed);
         m_freeAllocators.push_back(std::move(front.allocator));
         m_pendingBatches.erase(m_pendingBatches.begin());
     }
 
-    if (!m_batchHasCommands && m_usedBytes == 0) {
-        m_head = 0;
-        m_tail = 0;
-    }
+    m_ring.ResetIfIdle(m_batchHasCommands);
     for (auto it = m_inFlightCopyBufferFences.begin(); it != m_inFlightCopyBufferFences.end();) {
         if (it->second <= completed) {
             it = m_inFlightCopyBufferFences.erase(it);
@@ -379,8 +474,16 @@ void GpuUploader::ReclaimCompletedBatches() {
             ++it;
         }
     }
+    for (auto it = m_inFlightCopyTextureFences.begin(); it != m_inFlightCopyTextureFences.end();) {
+        if (it->second <= completed) {
+            it = m_inFlightCopyTextureFences.erase(it);
+        } else {
+            ++it;
+        }
+    }
     if (m_pendingBatches.empty()) {
         m_inFlightCopyBufferFences.clear();
+        m_inFlightCopyTextureFences.clear();
     }
 }
 
@@ -412,102 +515,35 @@ bool GpuUploader::WaitForFenceValue(uint64_t fenceValue) {
 }
 
 bool GpuUploader::TryReserveFromRing(uint64_t size, uint64_t alignment, uint64_t& outOffset) noexcept {
-    if (size == 0) {
-        outOffset = m_tail;
-        return true;
-    }
-    if (size > m_capacity) {
-        return false;
-    }
-
-    if (m_usedBytes == 0) {
-        m_head = 0;
-        m_tail = 0;
-        m_batchStartTail = 0;
-        outOffset = 0;
-        m_tail = size;
-        m_usedBytes = size;
-        m_activeBatchBytes += size;
-        return true;
-    }
-
-    if (m_tail >= m_head) {
-        const uint64_t alignedTail = AlignUp(m_tail, alignment);
-        if (alignedTail <= m_capacity && m_capacity - alignedTail >= size) {
-            if (m_activeBatchBytes == 0) {
-                m_batchStartTail = m_tail;
-            }
-            const uint64_t padding = alignedTail - m_tail;
-            outOffset = alignedTail;
-            m_tail = alignedTail + size;
-            m_usedBytes += padding + size;
-            m_activeBatchBytes += padding + size;
-            return true;
-        }
-
-        // Wrap to offset 0 if there is enough room before m_head.
-        if (m_head > size) {
-            if (m_activeBatchBytes == 0) {
-                m_batchStartTail = m_tail;
-            }
-            const uint64_t tailWaste = m_capacity - m_tail;
-            outOffset = 0;
-            m_tail = size;
-            m_usedBytes += tailWaste + size;
-            m_activeBatchBytes += tailWaste + size;
-            return true;
-        }
-        return false;
-    }
-
-    // m_tail < m_head: available space is strictly [m_tail, m_head).
-    const uint64_t alignedTail = AlignUp(m_tail, alignment);
-    if (alignedTail < m_head && (m_head - alignedTail) > size) {
-        if (m_activeBatchBytes == 0) {
-            m_batchStartTail = m_tail;
-        }
-        const uint64_t padding = alignedTail - m_tail;
-        outOffset = alignedTail;
-        m_tail = alignedTail + size;
-        m_usedBytes += padding + size;
-        m_activeBatchBytes += padding + size;
-        return true;
-    }
-
-    return false;
+    return m_ring.TryReserve(size, alignment, outOffset);
 }
 
 bool GpuUploader::AllocateRingSpace(uint64_t size, uint64_t alignment, uint64_t& outOffset) {
-    if (size > m_capacity) {
+    if (size > m_ring.capacity) {
         return false;
     }
 
-    for (;;) {
+    ReclaimCompletedBatches();
+    if (TryReserveFromRing(size, alignment, outOffset)) {
+        return true;
+    }
+
+    // Submit the open batch and try once more without blocking the CPU on a fence wait;
+    // if the ring is still full, callers fall back to a temporary upload buffer.
+    if (m_batchHasCommands) {
+        if (!SubmitCurrentBatch()) {
+            return false;
+        }
+        if (!EnsureCommandListOpen()) {
+            return false;
+        }
         ReclaimCompletedBatches();
         if (TryReserveFromRing(size, alignment, outOffset)) {
             return true;
         }
-
-        if (m_batchHasCommands) {
-            if (!SubmitCurrentBatch()) {
-                return false;
-            }
-            if (!EnsureCommandListOpen()) {
-                return false;
-            }
-            continue;
-        }
-
-        if (!m_pendingBatches.empty()) {
-            const uint64_t waitFence = m_pendingBatches.front().fenceValue;
-            if (!WaitForFenceValue(waitFence)) {
-                return false;
-            }
-            continue;
-        }
-
-        return false;
     }
+
+    return false;
 }
 
 bool GpuUploader::CreateTemporaryUploadBuffer(
@@ -570,7 +606,7 @@ void GpuUploader::QueueAcquireBufferBarrier(
         return;
     }
     for (PendingAcquireBuffer& pending : m_pendingAcquireBuffers) {
-        if (pending.resource == resource) {
+        if (pending.resource.Get() == resource && pending.batchFenceValue == 0) {
             pending.syncAfter |= syncAfter;
             if (pending.accessAfter == D3D12_BARRIER_ACCESS_NO_ACCESS) {
                 pending.accessAfter = accessAfter;
@@ -584,8 +620,8 @@ void GpuUploader::QueueAcquireBufferBarrier(
         .resource = resource,
         .syncAfter = syncAfter,
         .accessAfter = accessAfter,
+        .batchFenceValue = 0,
     });
-    m_pendingAcquireResources.emplace_back(resource);
 }
 
 void GpuUploader::QueueAcquireTextureBarrier(
@@ -596,13 +632,25 @@ void GpuUploader::QueueAcquireTextureBarrier(
     if (finalLayout == D3D12_BARRIER_LAYOUT_COMMON) {
         return;
     }
+    for (PendingAcquireTexture& pending : m_pendingAcquireTextures) {
+        if (pending.resource.Get() == resource && pending.batchFenceValue == 0) {
+            pending.layoutAfter = finalLayout;
+            pending.syncAfter |= syncAfter;
+            if (pending.accessAfter == D3D12_BARRIER_ACCESS_NO_ACCESS) {
+                pending.accessAfter = accessAfter;
+            } else if (accessAfter != D3D12_BARRIER_ACCESS_NO_ACCESS) {
+                pending.accessAfter |= accessAfter;
+            }
+            return;
+        }
+    }
     m_pendingAcquireTextures.push_back(PendingAcquireTexture{
         .resource = resource,
         .layoutAfter = finalLayout,
         .syncAfter = syncAfter,
         .accessAfter = accessAfter,
+        .batchFenceValue = 0,
     });
-    m_pendingAcquireResources.emplace_back(resource);
 }
 
 bool GpuUploader::UploadBuffer(
@@ -622,12 +670,12 @@ bool GpuUploader::UploadBuffer(
     ID3D12Resource* srcResource = m_ringAllocation->GetResource();
     uint64_t srcOffset = 0;
 
-    if (byteSize <= m_capacity) {
-        if (!AllocateRingSpace(byteSize, 16, srcOffset)) {
-            return false;
-        }
+    if (byteSize <= m_ring.capacity && AllocateRingSpace(byteSize, 16, srcOffset)) {
         std::memcpy(m_mapped + srcOffset, srcData, static_cast<size_t>(byteSize));
     } else {
+        if (!m_commandListOpen) {
+            return false;
+        }
         Microsoft::WRL::ComPtr<D3D12MA::Allocation> tempAlloc;
         uint8_t* tempMapped = nullptr;
         if (!CreateTemporaryUploadBuffer(byteSize, tempAlloc, tempMapped)) {
@@ -714,11 +762,12 @@ bool GpuUploader::UploadTexture(
     uint8_t* dstMappedBase = m_mapped;
     uint64_t baseOffset = 0;
 
-    if (totalBytes <= m_capacity) {
-        if (!AllocateRingSpace(totalBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, baseOffset)) {
+    if (totalBytes <= m_ring.capacity && AllocateRingSpace(totalBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, baseOffset)) {
+        // Placed in staging ring.
+    } else {
+        if (!m_commandListOpen) {
             return false;
         }
-    } else {
         Microsoft::WRL::ComPtr<D3D12MA::Allocation> tempAlloc;
         uint8_t* tempMapped = nullptr;
         if (!CreateTemporaryUploadBuffer(totalBytes, tempAlloc, tempMapped)) {
@@ -755,12 +804,16 @@ bool GpuUploader::UploadTexture(
         srcResource->Unmap(0, nullptr);
     }
 
+    const bool isFirstInBatch = m_batchCopyDestTextures.insert(dstTexture).second;
+    const bool wasInFlightCopyDest = m_inFlightCopyTextureFences.erase(dstTexture) > 0;
+    const bool hasPriorCopy = !isFirstInBatch || wasInFlightCopyDest;
+
     const D3D12_TEXTURE_BARRIER preCopyBarrier{
-        .SyncBefore = D3D12_BARRIER_SYNC_NONE,
+        .SyncBefore = hasPriorCopy ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_NONE,
         .SyncAfter = D3D12_BARRIER_SYNC_COPY,
-        .AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS,
+        .AccessBefore = hasPriorCopy ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_NO_ACCESS,
         .AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST,
-        .LayoutBefore = initialLayout,
+        .LayoutBefore = hasPriorCopy ? D3D12_BARRIER_LAYOUT_COMMON : initialLayout,
         .LayoutAfter = D3D12_BARRIER_LAYOUT_COMMON,
         .pResource = dstTexture,
         .Subresources = {
@@ -797,29 +850,31 @@ bool GpuUploader::UploadTexture(
         m_commandList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
     }
 
-    // COPY queue only allows UNDEFINED and COMMON layouts; finalize COPY_DEST access in COMMON here,
-    // and transition COMMON -> finalLayout on the consuming Direct/Compute queue after fence Wait().
-    m_pendingCopyTextureBarriers.push_back(D3D12_TEXTURE_BARRIER{
-        .SyncBefore = D3D12_BARRIER_SYNC_COPY,
-        .SyncAfter = D3D12_BARRIER_SYNC_NONE,
-        .AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST,
-        .AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS,
-        .LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON,
-        .LayoutAfter = D3D12_BARRIER_LAYOUT_COMMON,
-        .pResource = dstTexture,
-        .Subresources = {
-            .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            .NumMipLevels = 0,
-            .FirstArraySlice = 0,
-            .NumArraySlices = 0,
-            .FirstPlane = 0,
-            .NumPlanes = 0,
-        },
-        .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
-    });
+    if (isFirstInBatch) {
+        // COPY queue only allows UNDEFINED and COMMON layouts; finalize COPY_DEST access in COMMON here,
+        // and transition COMMON -> finalLayout on the consuming Direct/Compute queue after fence Wait().
+        m_pendingCopyTextureBarriers.push_back(D3D12_TEXTURE_BARRIER{
+            .SyncBefore = D3D12_BARRIER_SYNC_COPY,
+            .SyncAfter = D3D12_BARRIER_SYNC_NONE,
+            .AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST,
+            .AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS,
+            .LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON,
+            .LayoutAfter = D3D12_BARRIER_LAYOUT_COMMON,
+            .pResource = dstTexture,
+            .Subresources = {
+                .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                .NumMipLevels = 0,
+                .FirstArraySlice = 0,
+                .NumArraySlices = 0,
+                .FirstPlane = 0,
+                .NumPlanes = 0,
+            },
+            .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        });
+        m_activePinnedResources.emplace_back(dstTexture);
+    }
 
     QueueAcquireTextureBarrier(dstTexture, finalLayout, postSyncAfter, postAccessAfter);
-    m_activePinnedResources.emplace_back(dstTexture);
     m_batchHasCommands = true;
     return true;
 }
@@ -833,7 +888,7 @@ bool GpuUploader::SubmitCurrentBatch() {
         m_commandList->Close();
         m_commandListOpen = false;
         m_freeAllocators.push_back(std::move(m_activeAllocator));
-        m_activeBatchBytes = 0;
+        m_ring.activeBatchBytes = 0;
         return true;
     }
 
@@ -847,24 +902,25 @@ bool GpuUploader::SubmitCurrentBatch() {
         m_pendingCopyTextureBarriers.clear();
     }
 
+    auto dropUnstampedAcquires = [&]() {
+        std::erase_if(m_pendingAcquireBuffers, [](const PendingAcquireBuffer& b) {
+            return b.batchFenceValue == 0;
+        });
+        std::erase_if(m_pendingAcquireTextures, [](const PendingAcquireTexture& t) {
+            return t.batchFenceValue == 0;
+        });
+    };
+
     const HRESULT closeHr = m_commandList->Close();
     if (FAILED(closeHr)) {
         LogHrError("CommandList::Close(GpuUploaderCopy)", closeHr);
         m_commandListOpen = false;
         m_batchHasCommands = false;
-        if (m_activeBatchBytes > 0) {
-            m_usedBytes -= std::min(m_usedBytes, m_activeBatchBytes);
-            if (m_usedBytes == 0 && m_pendingBatches.empty()) {
-                m_head = 0;
-                m_tail = 0;
-            } else {
-                m_tail = m_batchStartTail;
-            }
-            m_activeBatchBytes = 0;
-        }
-        m_batchStartTail = m_tail;
+        m_ring.RollbackActiveBatch();
+        dropUnstampedAcquires();
         m_pendingCopyTextureBarriers.clear();
         m_batchCopyDestBuffers.clear();
+        m_batchCopyDestTextures.clear();
         m_activePinnedResources.clear();
         m_activeTempAllocations.clear();
         m_freeAllocators.push_back(std::move(m_activeAllocator));
@@ -874,6 +930,8 @@ bool GpuUploader::SubmitCurrentBatch() {
 
     std::vector<ID3D12Resource*> copyDestBuffers(m_batchCopyDestBuffers.begin(), m_batchCopyDestBuffers.end());
     m_batchCopyDestBuffers.clear();
+    std::vector<ID3D12Resource*> copyDestTextures(m_batchCopyDestTextures.begin(), m_batchCopyDestTextures.end());
+    m_batchCopyDestTextures.clear();
 
     ID3D12CommandList* const lists[] = { m_commandList.Get() };
     m_copyQueue->ExecuteCommandLists(1, lists);
@@ -883,7 +941,8 @@ bool GpuUploader::SubmitCurrentBatch() {
     if (FAILED(sigHr)) {
         LogHrError("CommandQueue::Signal(GpuUploaderCopy)", sigHr);
         m_batchHasCommands = false;
-        m_activeBatchBytes = 0;
+        m_ring.RollbackActiveBatch();
+        dropUnstampedAcquires();
         m_activePinnedResources.clear();
         m_activeTempAllocations.clear();
         m_activeAllocator.Reset();
@@ -893,18 +952,29 @@ bool GpuUploader::SubmitCurrentBatch() {
     for (ID3D12Resource* res : copyDestBuffers) {
         m_inFlightCopyBufferFences[res] = fenceValue;
     }
+    for (ID3D12Resource* res : copyDestTextures) {
+        m_inFlightCopyTextureFences[res] = fenceValue;
+    }
+    for (PendingAcquireBuffer& b : m_pendingAcquireBuffers) {
+        if (b.batchFenceValue == 0) {
+            b.batchFenceValue = fenceValue;
+        }
+    }
+    for (PendingAcquireTexture& t : m_pendingAcquireTextures) {
+        if (t.batchFenceValue == 0) {
+            t.batchFenceValue = fenceValue;
+        }
+    }
 
     PendingBatch batch{};
     batch.allocator = std::move(m_activeAllocator);
     batch.fenceValue = fenceValue;
-    batch.ringEnd = m_tail;
-    batch.bytesUsed = m_activeBatchBytes;
+    m_ring.CommitBatch(batch.ringEnd, batch.bytesUsed);
     batch.pinnedResources = std::move(m_activePinnedResources);
     batch.tempUploadAllocations = std::move(m_activeTempAllocations);
 
     m_pendingBatches.push_back(std::move(batch));
     m_batchHasCommands = false;
-    m_activeBatchBytes = 0;
     return true;
 }
 
@@ -944,62 +1014,69 @@ bool GpuUploader::SyncToQueue(
         std::vector<D3D12_BUFFER_BARRIER> bufBarriers;
         std::vector<D3D12_TEXTURE_BARRIER> texBarriers;
 
-        bufBarriers.reserve(m_pendingAcquireBuffers.size());
         for (const PendingAcquireBuffer& b : m_pendingAcquireBuffers) {
-            bufBarriers.push_back(D3D12_BUFFER_BARRIER{
-                .SyncBefore = D3D12_BARRIER_SYNC_NONE,
-                .SyncAfter = AdaptSyncForQueueType(cmdType, b.syncAfter),
-                .AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS,
-                .AccessAfter = b.accessAfter,
-                .pResource = b.resource,
-                .Offset = 0,
-                .Size = UINT64_MAX,
-            });
+            if (b.batchFenceValue > 0 && b.batchFenceValue <= m_nextFenceValue) {
+                bufBarriers.push_back(D3D12_BUFFER_BARRIER{
+                    .SyncBefore = D3D12_BARRIER_SYNC_NONE,
+                    .SyncAfter = AdaptSyncForQueueType(cmdType, b.syncAfter),
+                    .AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    .AccessAfter = b.accessAfter,
+                    .pResource = b.resource.Get(),
+                    .Offset = 0,
+                    .Size = UINT64_MAX,
+                });
+            }
         }
 
-        texBarriers.reserve(m_pendingAcquireTextures.size());
         for (const PendingAcquireTexture& t : m_pendingAcquireTextures) {
-            texBarriers.push_back(D3D12_TEXTURE_BARRIER{
-                .SyncBefore = D3D12_BARRIER_SYNC_NONE,
-                .SyncAfter = AdaptSyncForQueueType(cmdType, t.syncAfter),
-                .AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS,
-                .AccessAfter = t.accessAfter,
-                .LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON,
-                .LayoutAfter = AdaptLayoutForQueueType(cmdType, t.layoutAfter),
-                .pResource = t.resource,
-                .Subresources = {
-                    .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    .NumMipLevels = 0,
-                    .FirstArraySlice = 0,
-                    .NumArraySlices = 0,
-                    .FirstPlane = 0,
-                    .NumPlanes = 0,
-                },
-                .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
-            });
+            if (t.batchFenceValue > 0 && t.batchFenceValue <= m_nextFenceValue) {
+                texBarriers.push_back(D3D12_TEXTURE_BARRIER{
+                    .SyncBefore = D3D12_BARRIER_SYNC_NONE,
+                    .SyncAfter = AdaptSyncForQueueType(cmdType, t.syncAfter),
+                    .AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    .AccessAfter = t.accessAfter,
+                    .LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON,
+                    .LayoutAfter = AdaptLayoutForQueueType(cmdType, t.layoutAfter),
+                    .pResource = t.resource.Get(),
+                    .Subresources = {
+                        .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        .NumMipLevels = 0,
+                        .FirstArraySlice = 0,
+                        .NumArraySlices = 0,
+                        .FirstPlane = 0,
+                        .NumPlanes = 0,
+                    },
+                    .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                });
+            }
         }
 
-        D3D12_BARRIER_GROUP groups[2]{};
-        UINT32 groupCount = 0;
-        if (!bufBarriers.empty()) {
-            groups[groupCount++] = D3D12_BARRIER_GROUP{
-                .Type = D3D12_BARRIER_TYPE_BUFFER,
-                .NumBarriers = static_cast<UINT32>(bufBarriers.size()),
-                .pBufferBarriers = bufBarriers.data(),
-            };
+        if (!bufBarriers.empty() || !texBarriers.empty()) {
+            D3D12_BARRIER_GROUP groups[2]{};
+            UINT32 groupCount = 0;
+            if (!bufBarriers.empty()) {
+                groups[groupCount++] = D3D12_BARRIER_GROUP{
+                    .Type = D3D12_BARRIER_TYPE_BUFFER,
+                    .NumBarriers = static_cast<UINT32>(bufBarriers.size()),
+                    .pBufferBarriers = bufBarriers.data(),
+                };
+            }
+            if (!texBarriers.empty()) {
+                groups[groupCount++] = D3D12_BARRIER_GROUP{
+                    .Type = D3D12_BARRIER_TYPE_TEXTURE,
+                    .NumBarriers = static_cast<UINT32>(texBarriers.size()),
+                    .pTextureBarriers = texBarriers.data(),
+                };
+            }
+            consumerCommandList->Barrier(groupCount, groups);
         }
-        if (!texBarriers.empty()) {
-            groups[groupCount++] = D3D12_BARRIER_GROUP{
-                .Type = D3D12_BARRIER_TYPE_TEXTURE,
-                .NumBarriers = static_cast<UINT32>(texBarriers.size()),
-                .pTextureBarriers = texBarriers.data(),
-            };
-        }
-        consumerCommandList->Barrier(groupCount, groups);
 
-        m_pendingAcquireBuffers.clear();
-        m_pendingAcquireTextures.clear();
-        m_pendingAcquireResources.clear();
+        std::erase_if(m_pendingAcquireBuffers, [maxFence = m_nextFenceValue](const PendingAcquireBuffer& b) {
+            return b.batchFenceValue > 0 && b.batchFenceValue <= maxFence;
+        });
+        std::erase_if(m_pendingAcquireTextures, [maxFence = m_nextFenceValue](const PendingAcquireTexture& t) {
+            return t.batchFenceValue > 0 && t.batchFenceValue <= maxFence;
+        });
     }
 
     ReclaimCompletedBatches();

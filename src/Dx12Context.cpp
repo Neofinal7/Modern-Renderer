@@ -209,6 +209,10 @@ bool Dx12Context::Initialize(
         Shutdown();
         return false;
     }
+    if (!m_hdrPipeline.Initialize(*this, width, height)) {
+        Shutdown();
+        return false;
+    }
     if (!m_gpuUploader.Initialize(m_device.Get(), m_allocator.Get())) {
         Shutdown();
         return false;
@@ -246,6 +250,7 @@ void Dx12Context::Shutdown() {
     m_meshletScene.Shutdown(*this);
     m_sceneConstants.Shutdown(*this);
     m_textureManager.Shutdown(*this);
+    m_hdrPipeline.Shutdown(*this);
     m_depthBuffer.Shutdown();
     m_universalRootSignature.Reset();
     m_commandList.Reset();
@@ -814,6 +819,10 @@ bool Dx12Context::Resize(uint32_t width, uint32_t height) {
         m_initialized = false;
         return false;
     }
+    if (!m_hdrPipeline.Resize(*this, width, height)) {
+        m_initialized = false;
+        return false;
+    }
 
     return true;
 }
@@ -865,40 +874,12 @@ bool Dx12Context::RenderFrame(const Camera& camera, bool* outRendered, uint32_t 
         return false;
     }
 
-    // Enhanced Barrier: PRESENT -> RENDER_TARGET
-    const D3D12_TEXTURE_BARRIER toRenderTargetBarrier{
-        .SyncBefore = D3D12_BARRIER_SYNC_NONE,
-        .SyncAfter = D3D12_BARRIER_SYNC_RENDER_TARGET,
-        .AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS,
-        .AccessAfter = D3D12_BARRIER_ACCESS_RENDER_TARGET,
-        .LayoutBefore = D3D12_BARRIER_LAYOUT_PRESENT,
-        .LayoutAfter = D3D12_BARRIER_LAYOUT_RENDER_TARGET,
-        .pResource = m_backBuffers[backBufferIndex].Get(),
-        .Subresources = {
-            .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            .NumMipLevels = 0,
-            .FirstArraySlice = 0,
-            .NumArraySlices = 0,
-            .FirstPlane = 0,
-            .NumPlanes = 0,
-        },
-        .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
-    };
-    const D3D12_BARRIER_GROUP toRenderTargetGroup{
-        .Type = D3D12_BARRIER_TYPE_TEXTURE,
-        .NumBarriers = 1,
-        .pTextureBarriers = &toRenderTargetBarrier,
-    };
-    m_commandList->Barrier(1, &toRenderTargetGroup);
-
-    // Clear the swapchain backbuffer and Infinite Reverse-Z depth buffer.
-    constexpr float kClearColor[4] = { 0.04f, 0.09f, 0.16f, 1.0f };
-    const D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = GetRtvHandle(backBufferIndex);
+    // Clear the Infinite Reverse-Z depth buffer and offscreen HDR color target.
     const D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle = m_depthBuffer.GetDsvHandle();
-    m_commandList->ClearRenderTargetView(rtvHandle, kClearColor, 0, nullptr);
     m_depthBuffer.TransitionToWriteAndClear(m_commandList.Get());
+    m_hdrPipeline.BeginScenePass(m_commandList.Get(), dsvHandle);
 
-    // Draw GPU-culled meshlets using AS + MS + PS PSO and bindless ResourceDescriptorHeap.
+    // Draw GPU-culled meshlets into the HDR target using AS + MS + PS PSO and bindless ResourceDescriptorHeap.
     const D3D12_VIEWPORT viewport{
         .TopLeftX = 0.0f,
         .TopLeftY = 0.0f,
@@ -919,37 +900,17 @@ bool Dx12Context::RenderFrame(const Camera& camera, bool* outRendered, uint32_t 
         m_samplerManager.GetHeap(),
     };
     m_commandList->SetDescriptorHeaps(2, descriptorHeaps);
-    m_commandList->OMSetRenderTargets(1, &rtvHandle, FALSE, &dsvHandle);
     m_commandList->RSSetViewports(1, &viewport);
     m_commandList->RSSetScissorRects(1, &scissorRect);
     m_commandList->SetGraphicsRootSignature(m_universalRootSignature.Get());
     m_meshletScene.Render(m_commandList.Get(), m_sceneConstants.GetBindlessCbvIndex(backBufferIndex), shadingMode, cullingEnabled);
 
-    // Enhanced Barrier: RENDER_TARGET -> PRESENT
-    const D3D12_TEXTURE_BARRIER toPresentBarrier{
-        .SyncBefore = D3D12_BARRIER_SYNC_RENDER_TARGET,
-        .SyncAfter = D3D12_BARRIER_SYNC_NONE,
-        .AccessBefore = D3D12_BARRIER_ACCESS_RENDER_TARGET,
-        .AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS,
-        .LayoutBefore = D3D12_BARRIER_LAYOUT_RENDER_TARGET,
-        .LayoutAfter = D3D12_BARRIER_LAYOUT_PRESENT,
-        .pResource = m_backBuffers[backBufferIndex].Get(),
-        .Subresources = {
-            .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            .NumMipLevels = 0,
-            .FirstArraySlice = 0,
-            .NumArraySlices = 0,
-            .FirstPlane = 0,
-            .NumPlanes = 0,
-        },
-        .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
-    };
-    const D3D12_BARRIER_GROUP toPresentGroup{
-        .Type = D3D12_BARRIER_TYPE_TEXTURE,
-        .NumBarriers = 1,
-        .pTextureBarriers = &toPresentBarrier,
-    };
-    m_commandList->Barrier(1, &toPresentGroup);
+    // Tonemap HDR target via cs_6_9 compute pass and copy to swapchain backbuffer (backbuffer ends in PRESENT layout).
+    m_hdrPipeline.ExecuteTonemapAndCopyToBackBuffer(
+        m_commandList.Get(),
+        m_universalRootSignature.Get(),
+        m_backBuffers[backBufferIndex].Get(),
+        shadingMode == 1u);
 
     hr = m_commandList->Close();
     if (FAILED(hr)) {

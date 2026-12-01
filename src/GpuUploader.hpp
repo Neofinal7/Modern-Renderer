@@ -58,7 +58,23 @@ public:
 
     [[nodiscard]] ID3D12CommandQueue* GetCopyQueue() const noexcept { return m_copyQueue.Get(); }
     [[nodiscard]] ID3D12Fence* GetCopyFence() const noexcept { return m_fence.Get(); }
-    [[nodiscard]] uint64_t GetCapacity() const noexcept { return m_capacity; }
+    [[nodiscard]] uint64_t GetCapacity() const noexcept { return m_ring.capacity; }
+
+    struct StagingRing {
+        uint64_t capacity = 0;
+        uint64_t head = 0;
+        uint64_t tail = 0;
+        uint64_t usedBytes = 0;
+        uint64_t activeBatchBytes = 0;
+        uint64_t batchStartTail = 0;
+
+        void Reset(uint64_t newCapacity = 0) noexcept;
+        [[nodiscard]] bool TryReserve(uint64_t size, uint64_t alignment, uint64_t& outOffset) noexcept;
+        void CommitBatch(uint64_t& outRingEnd, uint64_t& outBytesUsed) noexcept;
+        void ReclaimBatch(uint64_t ringEnd, uint64_t bytesUsed) noexcept;
+        void ResetIfIdle(bool batchHasCommands) noexcept;
+        void RollbackActiveBatch() noexcept;
+    };
 
 private:
     struct PendingBatch {
@@ -71,16 +87,18 @@ private:
     };
 
     struct PendingAcquireBuffer {
-        ID3D12Resource* resource = nullptr;
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         D3D12_BARRIER_SYNC syncAfter = D3D12_BARRIER_SYNC_NONE;
         D3D12_BARRIER_ACCESS accessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
+        uint64_t batchFenceValue = 0;
     };
 
     struct PendingAcquireTexture {
-        ID3D12Resource* resource = nullptr;
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         D3D12_BARRIER_LAYOUT layoutAfter = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
         D3D12_BARRIER_SYNC syncAfter = D3D12_BARRIER_SYNC_ALL_SHADING;
         D3D12_BARRIER_ACCESS accessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        uint64_t batchFenceValue = 0;
     };
 
     [[nodiscard]] bool EnsureCommandListOpen();
@@ -112,17 +130,12 @@ private:
 
     Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_ringAllocation;
     uint8_t* m_mapped = nullptr;
-    uint64_t m_capacity = 0;
-    uint64_t m_head = 0;
-    uint64_t m_tail = 0;
-    uint64_t m_usedBytes = 0;
+    StagingRing m_ring{};
 
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> m_activeAllocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList10> m_commandList;
     bool m_commandListOpen = false;
     bool m_batchHasCommands = false;
-    uint64_t m_activeBatchBytes = 0;
-    uint64_t m_batchStartTail = 0;
 
     std::vector<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>> m_freeAllocators;
     std::vector<PendingBatch> m_pendingBatches;
@@ -131,10 +144,11 @@ private:
     std::vector<D3D12_TEXTURE_BARRIER> m_pendingCopyTextureBarriers;
     std::unordered_set<ID3D12Resource*> m_batchCopyDestBuffers;
     std::unordered_map<ID3D12Resource*, uint64_t> m_inFlightCopyBufferFences;
+    std::unordered_set<ID3D12Resource*> m_batchCopyDestTextures;
+    std::unordered_map<ID3D12Resource*, uint64_t> m_inFlightCopyTextureFences;
 
     std::vector<PendingAcquireBuffer> m_pendingAcquireBuffers;
     std::vector<PendingAcquireTexture> m_pendingAcquireTextures;
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> m_pendingAcquireResources;
     std::unordered_map<ID3D12CommandQueue*, uint64_t> m_syncedQueueFences;
 
     Microsoft::WRL::ComPtr<ID3D12Fence> m_fence;
