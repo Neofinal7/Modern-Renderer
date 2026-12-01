@@ -2,22 +2,34 @@
 
 #include "DepthBuffer.hpp"
 #include "Dx12Context.hpp"
+#include "GpuUploader.hpp"
+#include "SamplerManager.hpp"
+#include "TextureManager.hpp"
 
+#include <DirectXTex.h>
 #include <d3dx12.h>
 #include <fastgltf/core.hpp>
 #include <fastgltf/dxmath_element_traits.hpp>
 #include <fastgltf/tools.hpp>
 #include <fastgltf/types.hpp>
 #include <meshoptimizer.h>
+#include <objbase.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <optional>
+#include <span>
+#include <string>
+#include <thread>
 #include <unordered_map>
+#include <variant>
 
 namespace {
 
@@ -54,10 +66,6 @@ bool ReadShaderBytecode(const std::filesystem::path& filePath, std::vector<uint8
         return false;
     }
     return true;
-}
-
-uint64_t AlignUp(uint64_t value, uint64_t alignment) noexcept {
-    return (value + alignment - 1) & ~(alignment - 1);
 }
 
 void ComputeSceneBounds(
@@ -106,62 +114,1132 @@ void ComputeSceneBounds(
     outRadius = std::max(std::sqrt(maxDistSq), 0.01f);
 }
 
+DirectX::XMFLOAT4 MakeOrthogonalFallbackTangent(const DirectX::XMFLOAT3& normal) noexcept {
+    const DirectX::XMVECTOR n = DirectX::XMVector3Normalize(DirectX::XMLoadFloat3(&normal));
+    const DirectX::XMVECTOR ref = (std::abs(normal.x) < 0.9f)
+        ? DirectX::XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f)
+        : DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+    DirectX::XMVECTOR t = DirectX::XMVector3Cross(ref, n);
+    if (DirectX::XMVectorGetX(DirectX::XMVector3LengthSq(t)) <= 1e-12f) {
+        t = DirectX::XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        t = DirectX::XMVector3Normalize(t);
+    }
+    DirectX::XMFLOAT3 tf{};
+    DirectX::XMStoreFloat3(&tf, t);
+    return DirectX::XMFLOAT4{ tf.x, tf.y, tf.z, 1.0f };
+}
+
+DirectX::XMFLOAT4 OrthogonalizeTangent(
+    const DirectX::XMFLOAT3& normal,
+    const DirectX::XMVECTOR& rawTangent,
+    float handedness) noexcept {
+    const DirectX::XMVECTOR n = DirectX::XMVector3Normalize(DirectX::XMLoadFloat3(&normal));
+    const DirectX::XMVECTOR projected = DirectX::XMVectorSubtract(
+        rawTangent,
+        DirectX::XMVectorScale(n, DirectX::XMVectorGetX(DirectX::XMVector3Dot(n, rawTangent))));
+    if (DirectX::XMVectorGetX(DirectX::XMVector3LengthSq(projected)) <= 1e-12f) {
+        return MakeOrthogonalFallbackTangent(normal);
+    }
+    const DirectX::XMVECTOR t = DirectX::XMVector3Normalize(projected);
+    DirectX::XMFLOAT3 tf{};
+    DirectX::XMStoreFloat3(&tf, t);
+    return DirectX::XMFLOAT4{ tf.x, tf.y, tf.z, (handedness < 0.0f) ? -1.0f : 1.0f };
+}
+
+void GeneratePrimitiveTangents(
+    std::vector<MeshletVertex>& vertices,
+    const std::vector<uint32_t>& indices) {
+    std::vector<DirectX::XMFLOAT3> tan1(vertices.size(), DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+    std::vector<DirectX::XMFLOAT3> tan2(vertices.size(), DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+
+    const size_t triCount = indices.size() / 3;
+    for (size_t t = 0; t < triCount; ++t) {
+        const uint32_t i0 = indices[t * 3 + 0];
+        const uint32_t i1 = indices[t * 3 + 1];
+        const uint32_t i2 = indices[t * 3 + 2];
+
+        const MeshletVertex& v0 = vertices[i0];
+        const MeshletVertex& v1 = vertices[i1];
+        const MeshletVertex& v2 = vertices[i2];
+
+        const float x1 = v1.position.x - v0.position.x;
+        const float y1 = v1.position.y - v0.position.y;
+        const float z1 = v1.position.z - v0.position.z;
+        const float x2 = v2.position.x - v0.position.x;
+        const float y2 = v2.position.y - v0.position.y;
+        const float z2 = v2.position.z - v0.position.z;
+
+        const float s1 = v1.uv.x - v0.uv.x;
+        const float t1 = v1.uv.y - v0.uv.y;
+        const float s2 = v2.uv.x - v0.uv.x;
+        const float t2 = v2.uv.y - v0.uv.y;
+
+        const float denom = s1 * t2 - s2 * t1;
+        if (std::abs(denom) <= 1e-12f) {
+            continue;
+        }
+        const float r = 1.0f / denom;
+        const DirectX::XMFLOAT3 sdir{
+            (t2 * x1 - t1 * x2) * r,
+            (t2 * y1 - t1 * y2) * r,
+            (t2 * z1 - t1 * z2) * r,
+        };
+        const DirectX::XMFLOAT3 tdir{
+            (s1 * x2 - s2 * x1) * r,
+            (s1 * y2 - s2 * y1) * r,
+            (s1 * z2 - s2 * z1) * r,
+        };
+
+        for (uint32_t vi : { i0, i1, i2 }) {
+            tan1[vi].x += sdir.x;
+            tan1[vi].y += sdir.y;
+            tan1[vi].z += sdir.z;
+            tan2[vi].x += tdir.x;
+            tan2[vi].y += tdir.y;
+            tan2[vi].z += tdir.z;
+        }
+    }
+
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        const DirectX::XMVECTOR n = DirectX::XMLoadFloat3(&vertices[i].normal);
+        const DirectX::XMVECTOR t = DirectX::XMLoadFloat3(&tan1[i]);
+        const DirectX::XMVECTOR b = DirectX::XMLoadFloat3(&tan2[i]);
+        const float detSign = DirectX::XMVectorGetX(DirectX::XMVector3Dot(DirectX::XMVector3Cross(n, t), b));
+        vertices[i].tangent = OrthogonalizeTangent(vertices[i].normal, t, (detSign < 0.0f) ? -1.0f : 1.0f);
+    }
+}
+
+MaterialData MakeDefaultMaterial(const TextureManager& texMgr, const SamplerManager& samplerMgr) noexcept {
+    const uint32_t defaultSampler = samplerMgr.GetDefaultAnisoWrapIndex();
+    return MaterialData{
+        .baseColorFactor = DirectX::XMFLOAT4{ 1.0f, 1.0f, 1.0f, 1.0f },
+        .specularColorAndFactor = DirectX::XMFLOAT4{ 1.0f, 1.0f, 1.0f, 1.0f },
+        .emissiveFactor = DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f },
+        .alphaCutoff = 0.0f,
+        .normalScale = 1.0f,
+        .metallicFactor = 0.0f,
+        .roughnessFactor = 0.5f,
+        .dielectricBaseF0 = 0.04f,
+        .albedoTexIdx = texMgr.GetDefaultWhiteSrgbIndex(),
+        .albedoSamplerIdx = defaultSampler,
+        .normalTexIdx = texMgr.GetDefaultFlatNormalIndex(),
+        .normalSamplerIdx = defaultSampler,
+        .roughnessMetalTexIdx = texMgr.GetDefaultWhiteLinearIndex(),
+        .roughnessMetalSamplerIdx = defaultSampler,
+        .emissiveTexIdx = texMgr.GetDefaultBlackSrgbIndex(),
+        .emissiveSamplerIdx = defaultSampler,
+        .specularTexIdx = texMgr.GetDefaultWhiteLinearIndex(),
+        .specularSamplerIdx = defaultSampler,
+        .specularColorTexIdx = texMgr.GetDefaultWhiteSrgbIndex(),
+        .specularColorSamplerIdx = defaultSampler,
+        .flags = kMaterialFlagNone,
+        .pad = {},
+    };
+}
+
+uint32_t ResolveGltfSampler(
+    Dx12Context& dx12,
+    const fastgltf::Asset& asset,
+    size_t textureIndex) {
+    SamplerManager& samplerMgr = dx12.GetSamplerManager();
+    if (textureIndex >= asset.textures.size()) {
+        return samplerMgr.GetDefaultAnisoWrapIndex();
+    }
+    const fastgltf::Texture& tex = asset.textures[textureIndex];
+    if (!tex.samplerIndex.has_value() || *tex.samplerIndex >= asset.samplers.size()) {
+        return samplerMgr.GetDefaultAnisoWrapIndex();
+    }
+    return samplerMgr.GetOrCreateGltfSampler(asset.samplers[*tex.samplerIndex]);
+}
+
+std::span<const std::byte> GetBufferSpan(const fastgltf::DataSource& source) noexcept {
+    return std::visit(
+        [](const auto& arg) -> std::span<const std::byte> {
+            using T = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_same_v<T, fastgltf::sources::Array>) {
+                return std::span<const std::byte>(arg.bytes.data(), arg.bytes.size_bytes());
+            } else if constexpr (std::is_same_v<T, fastgltf::sources::Vector>) {
+                return std::span<const std::byte>(arg.bytes.data(), arg.bytes.size());
+            } else if constexpr (std::is_same_v<T, fastgltf::sources::ByteView>) {
+                return arg.bytes;
+            } else {
+                return {};
+            }
+        },
+        source);
+}
+
+uint32_t ResolveGltfTexture(
+    Dx12Context& dx12,
+    const fastgltf::Asset& asset,
+    const std::filesystem::path& sceneDir,
+    std::string_view sceneKey,
+    size_t textureIndex,
+    TextureColorSpace colorSpace,
+    uint32_t fallbackIdx) {
+    TextureManager& texMgr = dx12.GetTextureManager();
+
+    if (textureIndex >= asset.textures.size()) {
+        return fallbackIdx;
+    }
+
+    const fastgltf::Texture& tex = asset.textures[textureIndex];
+    const std::optional<size_t> imgOpt = tex.ddsImageIndex.has_value() ? tex.ddsImageIndex : tex.imageIndex;
+    if (!imgOpt.has_value() || *imgOpt >= asset.images.size()) {
+        return fallbackIdx;
+    }
+
+    const size_t imageIndex = *imgOpt;
+    const fastgltf::Image& image = asset.images[imageIndex];
+    std::string memCacheKey(sceneKey);
+    memCacheKey.append("#img_");
+    memCacheKey.append(std::to_string(imageIndex));
+
+    return std::visit(
+        [&](const auto& src) -> uint32_t {
+            using T = std::decay_t<decltype(src)>;
+            if constexpr (std::is_same_v<T, fastgltf::sources::URI>) {
+                if (!src.uri->valid() || !src.uri->isLocalPath()) {
+                    return fallbackIdx;
+                }
+                const std::filesystem::path resolved = sceneDir / src.uri->fspath();
+                return texMgr.LoadFromFile(dx12, resolved, colorSpace, fallbackIdx);
+            } else if constexpr (std::is_same_v<T, fastgltf::sources::BufferView>) {
+                if (src.bufferViewIndex >= asset.bufferViews.size()) {
+                    return fallbackIdx;
+                }
+                const fastgltf::BufferView& bv = asset.bufferViews[src.bufferViewIndex];
+                if (bv.bufferIndex >= asset.buffers.size()) {
+                    return fallbackIdx;
+                }
+                const std::span<const std::byte> bufferBytes = GetBufferSpan(asset.buffers[bv.bufferIndex].data);
+                if (bv.byteOffset > bufferBytes.size() || bv.byteLength > (bufferBytes.size() - bv.byteOffset)) {
+                    return fallbackIdx;
+                }
+                return texMgr.LoadFromMemory(
+                    dx12,
+                    bufferBytes.subspan(bv.byteOffset, bv.byteLength),
+                    memCacheKey,
+                    colorSpace,
+                    fallbackIdx);
+            } else if constexpr (std::is_same_v<T, fastgltf::sources::Array>) {
+                return texMgr.LoadFromMemory(
+                    dx12,
+                    std::span<const std::byte>(src.bytes.data(), src.bytes.size_bytes()),
+                    memCacheKey,
+                    colorSpace,
+                    fallbackIdx);
+            } else if constexpr (std::is_same_v<T, fastgltf::sources::Vector>) {
+                return texMgr.LoadFromMemory(
+                    dx12,
+                    std::span<const std::byte>(src.bytes.data(), src.bytes.size()),
+                    memCacheKey,
+                    colorSpace,
+                    fallbackIdx);
+            } else if constexpr (std::is_same_v<T, fastgltf::sources::ByteView>) {
+                return texMgr.LoadFromMemory(dx12, src.bytes, memCacheKey, colorSpace, fallbackIdx);
+            } else {
+                return fallbackIdx;
+            }
+        },
+        image.data);
+}
+
+void ApplyGltfTextureInfo(
+    Dx12Context& dx12,
+    const fastgltf::Asset& asset,
+    const std::filesystem::path& sceneDir,
+    std::string_view sceneKey,
+    const fastgltf::TextureInfo& texInfo,
+    TextureColorSpace colorSpace,
+    uint32_t fallbackIdx,
+    uint32_t hasMapFlag,
+    uint32_t uv1Flag,
+    uint32_t& outTexIdx,
+    uint32_t& outSamplerIdx,
+    uint32_t& inOutFlags) {
+    outTexIdx = ResolveGltfTexture(
+        dx12, asset, sceneDir, sceneKey, texInfo.textureIndex, colorSpace, fallbackIdx);
+    outSamplerIdx = ResolveGltfSampler(dx12, asset, texInfo.textureIndex);
+    if (outTexIdx != fallbackIdx) {
+        inOutFlags |= hasMapFlag;
+    }
+    if (texInfo.texCoordIndex == 1u) {
+        inOutFlags |= uv1Flag;
+    }
+}
+
+struct ConvertedMaterialSample {
+    DirectX::XMFLOAT3 baseColor;
+    float metallic;
+    float roughness;
+    DirectX::XMFLOAT3 specularColor;
+    float specularWeight;
+};
+
+ConvertedMaterialSample ConvertSpecGlossSample(
+    const DirectX::XMFLOAT3& diffRgb,
+    const DirectX::XMFLOAT3& specRgb,
+    float glossiness) noexcept {
+    constexpr float kDielectricF0 = 0.04f;
+    const float roughness = std::clamp(1.0f - glossiness, 0.0f, 1.0f);
+    const float sr = std::max(0.0f, specRgb.x);
+    const float sg = std::max(0.0f, specRgb.y);
+    const float sb = std::max(0.0f, specRgb.z);
+    const float sMax = std::max({ sr, sg, sb });
+
+    if (sMax <= kDielectricF0) {
+        const float specWeight = std::clamp(sMax / kDielectricF0, 0.0f, 1.0f);
+        const DirectX::XMFLOAT3 specColor = (sMax > 1e-6f)
+            ? DirectX::XMFLOAT3{ sr / sMax, sg / sMax, sb / sMax }
+            : DirectX::XMFLOAT3{ 1.0f, 1.0f, 1.0f };
+        return ConvertedMaterialSample{
+            .baseColor = DirectX::XMFLOAT3{
+                std::clamp(diffRgb.x, 0.0f, 1.0f),
+                std::clamp(diffRgb.y, 0.0f, 1.0f),
+                std::clamp(diffRgb.z, 0.0f, 1.0f),
+            },
+            .metallic = 0.0f,
+            .roughness = roughness,
+            .specularColor = specColor,
+            .specularWeight = specWeight,
+        };
+    }
+
+    const float dr = std::max(0.0f, diffRgb.x);
+    const float dg = std::max(0.0f, diffRgb.y);
+    const float db = std::max(0.0f, diffRgb.z);
+    const float d = std::sqrt(0.299f * dr * dr + 0.587f * dg * dg + 0.114f * db * db);
+    const float s = std::sqrt(0.299f * sr * sr + 0.587f * sg * sg + 0.114f * sb * sb);
+
+    if (d < 1e-6f) {
+        return ConvertedMaterialSample{
+            .baseColor = DirectX::XMFLOAT3{
+                std::clamp(sr, 0.0f, 1.0f),
+                std::clamp(sg, 0.0f, 1.0f),
+                std::clamp(sb, 0.0f, 1.0f),
+            },
+            .metallic = 1.0f,
+            .roughness = roughness,
+            .specularColor = DirectX::XMFLOAT3{ 1.0f, 1.0f, 1.0f },
+            .specularWeight = 1.0f,
+        };
+    }
+
+    if (s <= kDielectricF0) {
+        return ConvertedMaterialSample{
+            .baseColor = DirectX::XMFLOAT3{
+                std::clamp(dr, 0.0f, 1.0f),
+                std::clamp(dg, 0.0f, 1.0f),
+                std::clamp(db, 0.0f, 1.0f),
+            },
+            .metallic = 0.0f,
+            .roughness = roughness,
+            .specularColor = DirectX::XMFLOAT3{
+                std::clamp(sr / kDielectricF0, 0.0f, 1.0f),
+                std::clamp(sg / kDielectricF0, 0.0f, 1.0f),
+                std::clamp(sb / kDielectricF0, 0.0f, 1.0f),
+            },
+            .specularWeight = 1.0f,
+        };
+    }
+
+    const float oneMinusSpec = 1.0f - std::min(sMax, 1.0f);
+    const float a = kDielectricF0;
+    const float b = d * (oneMinusSpec / (1.0f - kDielectricF0)) + s - 2.0f * kDielectricF0;
+    const float c = kDielectricF0 - s;
+    const float disc = std::max(0.0f, b * b - 4.0f * a * c);
+    const float metallic = std::clamp((-b + std::sqrt(disc)) / (2.0f * a), 0.0f, 1.0f);
+
+    DirectX::XMFLOAT3 baseColor{};
+    if (metallic >= 1.0f - 1e-5f) {
+        baseColor = DirectX::XMFLOAT3{ sr, sg, sb };
+    } else if (metallic <= 1e-5f) {
+        const float scale = oneMinusSpec / (1.0f - kDielectricF0);
+        baseColor = DirectX::XMFLOAT3{ dr * scale, dg * scale, db * scale };
+    } else {
+        const float scaleD = oneMinusSpec / ((1.0f - kDielectricF0) * (1.0f - metallic));
+        const float invM = 1.0f / metallic;
+        const float bdr = dr * scaleD;
+        const float bdg = dg * scaleD;
+        const float bdb = db * scaleD;
+        const float bsr = (sr - kDielectricF0 * (1.0f - metallic)) * invM;
+        const float bsg = (sg - kDielectricF0 * (1.0f - metallic)) * invM;
+        const float bsb = (sb - kDielectricF0 * (1.0f - metallic)) * invM;
+        const float t = metallic * metallic;
+        baseColor = DirectX::XMFLOAT3{
+            bdr + (bsr - bdr) * t,
+            bdg + (bsg - bdg) * t,
+            bdb + (bsb - bdb) * t,
+        };
+    }
+
+    baseColor.x = std::clamp(baseColor.x, 0.0f, 1.0f);
+    baseColor.y = std::clamp(baseColor.y, 0.0f, 1.0f);
+    baseColor.z = std::clamp(baseColor.z, 0.0f, 1.0f);
+
+    return ConvertedMaterialSample{
+        .baseColor = baseColor,
+        .metallic = metallic,
+        .roughness = roughness,
+        .specularColor = DirectX::XMFLOAT3{ 1.0f, 1.0f, 1.0f },
+        .specularWeight = 1.0f,
+    };
+}
+
+const std::array<float, 256>& GetSrgbToLinearTable() noexcept {
+    static const std::array<float, 256> kTable = []() {
+        std::array<float, 256> t{};
+        for (size_t i = 0; i < 256; ++i) {
+            const float c = static_cast<float>(i) / 255.0f;
+            t[i] = (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+        return t;
+    }();
+    return kTable;
+}
+
+const std::array<uint8_t, 4096>& GetLinearToSrgbTable() noexcept {
+    static const std::array<uint8_t, 4096> kTable = []() {
+        std::array<uint8_t, 4096> t{};
+        for (size_t i = 0; i < 4096; ++i) {
+            const float c = static_cast<float>(i) / 4095.0f;
+            const float s = (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+            t[i] = static_cast<uint8_t>(std::clamp(s * 255.0f + 0.5f, 0.0f, 255.0f));
+        }
+        return t;
+    }();
+    return kTable;
+}
+
+uint8_t LinearToSrgbByte(float v) noexcept {
+    const float c = std::clamp(v, 0.0f, 1.0f);
+    if (c <= 0.0031308f) {
+        return static_cast<uint8_t>(c * (12.92f * 255.0f) + 0.5f);
+    }
+    const auto& table = GetLinearToSrgbTable();
+    const size_t idx = static_cast<size_t>(c * 4095.0f + 0.5f);
+    return table[std::min<size_t>(idx, 4095)];
+}
+
+uint8_t LinearToUnormByte(float v) noexcept {
+    return static_cast<uint8_t>(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+std::optional<size_t> GetGltfImageIndexForCpuDecode(const fastgltf::Asset& asset, size_t textureIndex) noexcept {
+    if (textureIndex >= asset.textures.size()) {
+        return std::nullopt;
+    }
+    const fastgltf::Texture& tex = asset.textures[textureIndex];
+    // Prefer lossless/WIC source (imageIndex) over block-compressed DDS when CPU-decoding for conversion.
+    const std::optional<size_t> imgOpt = tex.imageIndex.has_value() ? tex.imageIndex : tex.ddsImageIndex;
+    if (!imgOpt.has_value() || *imgOpt >= asset.images.size()) {
+        return std::nullopt;
+    }
+    return imgOpt;
+}
+
+bool DecodeGltfImageToRgba8Mip0(
+    const fastgltf::Asset& asset,
+    const std::filesystem::path& sceneDir,
+    size_t imageIndex,
+    DirectX::ScratchImage& outDecoded) {
+    if (imageIndex >= asset.images.size()) {
+        return false;
+    }
+    const fastgltf::Image& image = asset.images[imageIndex];
+    return std::visit(
+        [&](const auto& src) -> bool {
+            using T = std::decay_t<decltype(src)>;
+            if constexpr (std::is_same_v<T, fastgltf::sources::URI>) {
+                if (!src.uri->valid() || !src.uri->isLocalPath()) {
+                    return false;
+                }
+                return TextureManager::LoadRgba8Mip0FromFile(sceneDir / src.uri->fspath(), outDecoded);
+            } else if constexpr (std::is_same_v<T, fastgltf::sources::BufferView>) {
+                if (src.bufferViewIndex >= asset.bufferViews.size()) {
+                    return false;
+                }
+                const fastgltf::BufferView& bv = asset.bufferViews[src.bufferViewIndex];
+                if (bv.bufferIndex >= asset.buffers.size()) {
+                    return false;
+                }
+                const std::span<const std::byte> bufferBytes = GetBufferSpan(asset.buffers[bv.bufferIndex].data);
+                if (bv.byteOffset > bufferBytes.size() || bv.byteLength > (bufferBytes.size() - bv.byteOffset)) {
+                    return false;
+                }
+                return TextureManager::LoadRgba8Mip0FromMemory(
+                    bufferBytes.subspan(bv.byteOffset, bv.byteLength), outDecoded);
+            } else if constexpr (std::is_same_v<T, fastgltf::sources::Array>) {
+                return TextureManager::LoadRgba8Mip0FromMemory(
+                    std::span<const std::byte>(src.bytes.data(), src.bytes.size_bytes()), outDecoded);
+            } else if constexpr (std::is_same_v<T, fastgltf::sources::Vector>) {
+                return TextureManager::LoadRgba8Mip0FromMemory(
+                    std::span<const std::byte>(src.bytes.data(), src.bytes.size()), outDecoded);
+            } else if constexpr (std::is_same_v<T, fastgltf::sources::ByteView>) {
+                return TextureManager::LoadRgba8Mip0FromMemory(src.bytes, outDecoded);
+            } else {
+                return false;
+            }
+        },
+        image.data);
+}
+
+struct SpecGlossConversionCacheEntry {
+    uint32_t albedoTexIdx = UINT32_MAX;
+    uint32_t roughMetalTexIdx = UINT32_MAX;
+    uint32_t specularTexIdx = UINT32_MAX;
+    bool reusedOriginalAlbedo = false;
+};
+
+struct SpecGlossJob {
+    std::string cacheKey;
+    size_t diffImgIdx = SIZE_MAX;
+    size_t sgImgIdx = SIZE_MAX;
+    std::optional<size_t> diffTexIdx;
+    DirectX::XMFLOAT4 diffFactor{ 1.0f, 1.0f, 1.0f, 1.0f };
+    DirectX::XMFLOAT3 specFactor{ 1.0f, 1.0f, 1.0f };
+    float glossFactor = 1.0f;
+};
+
+struct SpecGlossPreparedImages {
+    DirectX::ScratchImage baseColorPrepared;
+    DirectX::ScratchImage roughMetalPrepared;
+    DirectX::ScratchImage specularPrepared;
+    bool allMetallicZero = true;
+    bool ok = false;
+};
+
+std::string MakeSpecGlossConversionKey(
+    size_t diffImgIdx,
+    size_t sgImgIdx,
+    const fastgltf::MaterialSpecularGlossiness& sg) {
+    char buf[256];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "sg:%zu:%zu:%.5f,%.5f,%.5f,%.5f:%.5f,%.5f,%.5f:%.5f",
+        diffImgIdx,
+        sgImgIdx,
+        sg.diffuseFactor[0],
+        sg.diffuseFactor[1],
+        sg.diffuseFactor[2],
+        sg.diffuseFactor[3],
+        sg.specularFactor[0],
+        sg.specularFactor[1],
+        sg.specularFactor[2],
+        sg.glossinessFactor);
+    return std::string(buf);
+}
+
+void RunParallel(size_t itemCount, const std::function<void(size_t)>& fn) {
+    if (itemCount == 0) {
+        return;
+    }
+    const uint32_t hw = std::thread::hardware_concurrency();
+    const size_t threadCount = std::min(itemCount, static_cast<size_t>(std::clamp(hw == 0 ? 4u : hw, 2u, 12u)));
+    if (threadCount <= 1) {
+        for (size_t i = 0; i < itemCount; ++i) {
+            fn(i);
+        }
+        return;
+    }
+
+    std::atomic<size_t> nextIndex{ 0 };
+    std::vector<std::thread> workers;
+    workers.reserve(threadCount);
+    for (size_t t = 0; t < threadCount; ++t) {
+        workers.emplace_back([&]() {
+            const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            const bool comInit = (comHr == S_OK || comHr == S_FALSE);
+            for (;;) {
+                const size_t idx = nextIndex.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= itemCount) {
+                    break;
+                }
+                fn(idx);
+            }
+            if (comInit) {
+                CoUninitialize();
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+}
+
+SpecGlossPreparedImages BuildSpecGlossConvertedImages(
+    const SpecGlossJob& job,
+    const DirectX::ScratchImage* diffScratch,
+    const DirectX::ScratchImage* sgScratch) {
+    SpecGlossPreparedImages out{};
+    const DirectX::Image* diffImg = diffScratch ? diffScratch->GetImage(0, 0, 0) : nullptr;
+    const DirectX::Image* sgImg = sgScratch ? sgScratch->GetImage(0, 0, 0) : nullptr;
+    if (!diffImg && !sgImg) {
+        return out;
+    }
+
+    const size_t outWidth = std::max(diffImg ? diffImg->width : 1, sgImg ? sgImg->width : 1);
+    const size_t outHeight = std::max(diffImg ? diffImg->height : 1, sgImg ? sgImg->height : 1);
+
+    DirectX::ScratchImage baseColorScratch;
+    DirectX::ScratchImage roughMetalScratch;
+    DirectX::ScratchImage specularScratch;
+    if (FAILED(baseColorScratch.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, outWidth, outHeight, 1, 1)) ||
+        FAILED(roughMetalScratch.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, outWidth, outHeight, 1, 1)) ||
+        FAILED(specularScratch.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, outWidth, outHeight, 1, 1))) {
+        return out;
+    }
+
+    const DirectX::Image* dstBase = baseColorScratch.GetImage(0, 0, 0);
+    const DirectX::Image* dstRm = roughMetalScratch.GetImage(0, 0, 0);
+    const DirectX::Image* dstSpec = specularScratch.GetImage(0, 0, 0);
+    const auto& srgbLut = GetSrgbToLinearTable();
+
+    const bool sameDiffDims = diffImg && diffImg->width == outWidth && diffImg->height == outHeight;
+    const bool sameSgDims = sgImg && sgImg->width == outWidth && sgImg->height == outHeight;
+
+    bool allMetallicZero = true;
+    bool baseHasAlpha = false;
+    bool specHasWeightAlpha = false;
+
+    for (size_t y = 0; y < outHeight; ++y) {
+        const size_t diffY = diffImg ? (sameDiffDims ? y : (y * diffImg->height) / outHeight) : 0;
+        const size_t sgY = sgImg ? (sameSgDims ? y : (y * sgImg->height) / outHeight) : 0;
+        const uint8_t* diffRow = diffImg ? (diffImg->pixels + diffY * diffImg->rowPitch) : nullptr;
+        const uint8_t* sgRow = sgImg ? (sgImg->pixels + sgY * sgImg->rowPitch) : nullptr;
+
+        uint8_t* outBaseRow = dstBase->pixels + y * dstBase->rowPitch;
+        uint8_t* outRmRow = dstRm->pixels + y * dstRm->rowPitch;
+        uint8_t* outSpecRow = dstSpec->pixels + y * dstSpec->rowPitch;
+
+        for (size_t x = 0; x < outWidth; ++x) {
+            DirectX::XMFLOAT3 diffRgb{ job.diffFactor.x, job.diffFactor.y, job.diffFactor.z };
+            float alpha = job.diffFactor.w;
+            if (diffRow) {
+                const size_t dx = sameDiffDims ? x : (x * diffImg->width) / outWidth;
+                const uint8_t* p = diffRow + dx * 4;
+                diffRgb.x *= srgbLut[p[0]];
+                diffRgb.y *= srgbLut[p[1]];
+                diffRgb.z *= srgbLut[p[2]];
+                alpha *= static_cast<float>(p[3]) * (1.0f / 255.0f);
+            }
+
+            DirectX::XMFLOAT3 sgRgb{ job.specFactor.x, job.specFactor.y, job.specFactor.z };
+            float gloss = job.glossFactor;
+            if (sgRow) {
+                const size_t sx = sameSgDims ? x : (x * sgImg->width) / outWidth;
+                const uint8_t* p = sgRow + sx * 4;
+                sgRgb.x *= srgbLut[p[0]];
+                sgRgb.y *= srgbLut[p[1]];
+                sgRgb.z *= srgbLut[p[2]];
+                gloss *= static_cast<float>(p[3]) * (1.0f / 255.0f);
+            }
+
+            const ConvertedMaterialSample sample = ConvertSpecGlossSample(diffRgb, sgRgb, gloss);
+            if (sample.metallic > 1e-4f) {
+                allMetallicZero = false;
+            }
+
+            const uint8_t aByte = LinearToUnormByte(alpha);
+            if (aByte < 255) {
+                baseHasAlpha = true;
+            }
+            outBaseRow[x * 4 + 0] = LinearToSrgbByte(sample.baseColor.x);
+            outBaseRow[x * 4 + 1] = LinearToSrgbByte(sample.baseColor.y);
+            outBaseRow[x * 4 + 2] = LinearToSrgbByte(sample.baseColor.z);
+            outBaseRow[x * 4 + 3] = aByte;
+
+            outRmRow[x * 4 + 0] = 0;
+            outRmRow[x * 4 + 1] = LinearToUnormByte(sample.roughness);
+            outRmRow[x * 4 + 2] = LinearToUnormByte(sample.metallic);
+            outRmRow[x * 4 + 3] = 255;
+
+            const uint8_t wByte = LinearToUnormByte(sample.specularWeight);
+            if (wByte < 255) {
+                specHasWeightAlpha = true;
+            }
+            outSpecRow[x * 4 + 0] = LinearToSrgbByte(sample.specularColor.x);
+            outSpecRow[x * 4 + 1] = LinearToSrgbByte(sample.specularColor.y);
+            outSpecRow[x * 4 + 2] = LinearToSrgbByte(sample.specularColor.z);
+            outSpecRow[x * 4 + 3] = wByte;
+        }
+    }
+
+    const bool needConvertedBase = !(allMetallicZero && job.diffTexIdx.has_value());
+    if (needConvertedBase) {
+        if (!TextureManager::PrepareConvertedImage(
+                baseColorScratch, TextureColorSpace::Srgb, true, baseHasAlpha, out.baseColorPrepared)) {
+            return out;
+        }
+    }
+    if (!TextureManager::PrepareConvertedImage(
+            roughMetalScratch, TextureColorSpace::Linear, true, false, out.roughMetalPrepared) ||
+        !TextureManager::PrepareConvertedImage(
+            specularScratch, TextureColorSpace::Srgb, true, specHasWeightAlpha, out.specularPrepared)) {
+        return out;
+    }
+
+    out.allMetallicZero = allMetallicZero;
+    out.ok = true;
+    return out;
+}
+
+void PreconvertSpecGlossTextures(
+    Dx12Context& dx12,
+    const fastgltf::Asset& asset,
+    const std::filesystem::path& sceneDir,
+    std::string_view sceneKey,
+    std::unordered_map<std::string, SpecGlossConversionCacheEntry>& outCache) {
+    // Initialize LUTs before spawning worker threads.
+    static_cast<void>(GetSrgbToLinearTable());
+    static_cast<void>(GetLinearToSrgbTable());
+
+    std::vector<SpecGlossJob> jobs;
+    std::unordered_map<std::string, size_t> seenJobKeys;
+    std::vector<uint32_t> imgRefCounts(asset.images.size(), 0);
+
+    for (const fastgltf::Material& gltfMat : asset.materials) {
+        if (!gltfMat.specularGlossiness.has_value()) {
+            continue;
+        }
+        const auto& sg = *gltfMat.specularGlossiness;
+        const float specMax = std::max({ sg.specularFactor[0], sg.specularFactor[1], sg.specularFactor[2] });
+        if (!sg.specularGlossinessTexture.has_value() && (specMax <= 0.04f || !sg.diffuseTexture.has_value())) {
+            continue;
+        }
+
+        const size_t diffImgIdx = sg.diffuseTexture.has_value()
+            ? GetGltfImageIndexForCpuDecode(asset, sg.diffuseTexture->textureIndex).value_or(SIZE_MAX)
+            : SIZE_MAX;
+        const size_t sgImgIdx = sg.specularGlossinessTexture.has_value()
+            ? GetGltfImageIndexForCpuDecode(asset, sg.specularGlossinessTexture->textureIndex).value_or(SIZE_MAX)
+            : SIZE_MAX;
+        if (diffImgIdx == SIZE_MAX && sgImgIdx == SIZE_MAX) {
+            continue;
+        }
+
+        const std::string key = MakeSpecGlossConversionKey(diffImgIdx, sgImgIdx, sg);
+        if (seenJobKeys.contains(key)) {
+            continue;
+        }
+        seenJobKeys.emplace(key, jobs.size());
+        if (diffImgIdx != SIZE_MAX) {
+            ++imgRefCounts[diffImgIdx];
+        }
+        if (sgImgIdx != SIZE_MAX) {
+            ++imgRefCounts[sgImgIdx];
+        }
+
+        jobs.push_back(SpecGlossJob{
+            .cacheKey = key,
+            .diffImgIdx = diffImgIdx,
+            .sgImgIdx = sgImgIdx,
+            .diffTexIdx = sg.diffuseTexture.has_value()
+                ? std::optional<size_t>(sg.diffuseTexture->textureIndex)
+                : std::nullopt,
+            .diffFactor = DirectX::XMFLOAT4{ sg.diffuseFactor[0], sg.diffuseFactor[1], sg.diffuseFactor[2], sg.diffuseFactor[3] },
+            .specFactor = DirectX::XMFLOAT3{ sg.specularFactor[0], sg.specularFactor[1], sg.specularFactor[2] },
+            .glossFactor = sg.glossinessFactor,
+        });
+    }
+
+    if (jobs.empty()) {
+        return;
+    }
+
+    std::unordered_map<size_t, DirectX::ScratchImage> decodedImages;
+    TextureManager& texMgr = dx12.GetTextureManager();
+    constexpr size_t kBatchSize = 8;
+
+    for (size_t batchStart = 0; batchStart < jobs.size(); batchStart += kBatchSize) {
+        const size_t batchEnd = std::min(batchStart + kBatchSize, jobs.size());
+
+        std::vector<size_t> imgsToDecode;
+        for (size_t j = batchStart; j < batchEnd; ++j) {
+            const auto& job = jobs[j];
+            if (job.diffImgIdx != SIZE_MAX && !decodedImages.contains(job.diffImgIdx)) {
+                imgsToDecode.push_back(job.diffImgIdx);
+            }
+            if (job.sgImgIdx != SIZE_MAX && !decodedImages.contains(job.sgImgIdx)) {
+                imgsToDecode.push_back(job.sgImgIdx);
+            }
+        }
+        std::sort(imgsToDecode.begin(), imgsToDecode.end());
+        imgsToDecode.erase(std::unique(imgsToDecode.begin(), imgsToDecode.end()), imgsToDecode.end());
+
+        std::vector<DirectX::ScratchImage> newlyDecoded(imgsToDecode.size());
+        std::vector<bool> decodeOk(imgsToDecode.size(), false);
+        RunParallel(imgsToDecode.size(), [&](size_t idx) {
+            decodeOk[idx] = DecodeGltfImageToRgba8Mip0(asset, sceneDir, imgsToDecode[idx], newlyDecoded[idx]);
+        });
+        for (size_t i = 0; i < imgsToDecode.size(); ++i) {
+            if (decodeOk[i]) {
+                decodedImages.emplace(imgsToDecode[i], std::move(newlyDecoded[i]));
+            }
+        }
+
+        const size_t batchCount = batchEnd - batchStart;
+        std::vector<SpecGlossPreparedImages> prepared(batchCount);
+        RunParallel(batchCount, [&](size_t localIdx) {
+            const SpecGlossJob& job = jobs[batchStart + localIdx];
+            const auto diffIt = (job.diffImgIdx != SIZE_MAX) ? decodedImages.find(job.diffImgIdx) : decodedImages.end();
+            const auto sgIt = (job.sgImgIdx != SIZE_MAX) ? decodedImages.find(job.sgImgIdx) : decodedImages.end();
+            const DirectX::ScratchImage* diffPtr = (diffIt != decodedImages.end()) ? &diffIt->second : nullptr;
+            const DirectX::ScratchImage* sgPtr = (sgIt != decodedImages.end()) ? &sgIt->second : nullptr;
+            prepared[localIdx] = BuildSpecGlossConvertedImages(job, diffPtr, sgPtr);
+        });
+
+        for (size_t localIdx = 0; localIdx < batchCount; ++localIdx) {
+            const SpecGlossJob& job = jobs[batchStart + localIdx];
+            const SpecGlossPreparedImages& prep = prepared[localIdx];
+            if (prep.ok) {
+                SpecGlossConversionCacheEntry entry{};
+                if (prep.allMetallicZero && job.diffTexIdx.has_value()) {
+                    entry.reusedOriginalAlbedo = true;
+                    entry.albedoTexIdx = ResolveGltfTexture(
+                        dx12,
+                        asset,
+                        sceneDir,
+                        sceneKey,
+                        *job.diffTexIdx,
+                        TextureColorSpace::Srgb,
+                        texMgr.GetDefaultWhiteSrgbIndex());
+                } else if (prep.baseColorPrepared.GetImageCount() > 0) {
+                    entry.reusedOriginalAlbedo = false;
+                    const std::string baseKey = std::string(sceneKey) + "#" + job.cacheKey + "#bc";
+                    entry.albedoTexIdx = texMgr.RegisterPreparedImage(
+                        dx12,
+                        prep.baseColorPrepared,
+                        TextureColorSpace::Srgb,
+                        baseKey,
+                        L"SpecGlossConvertedBaseColor",
+                        texMgr.GetDefaultWhiteSrgbIndex());
+                }
+
+                const std::string rmKey = std::string(sceneKey) + "#" + job.cacheKey + "#rm";
+                entry.roughMetalTexIdx = texMgr.RegisterPreparedImage(
+                    dx12,
+                    prep.roughMetalPrepared,
+                    TextureColorSpace::Linear,
+                    rmKey,
+                    L"SpecGlossConvertedRoughMetal",
+                    texMgr.GetDefaultWhiteLinearIndex());
+
+                const std::string specKey = std::string(sceneKey) + "#" + job.cacheKey + "#spec";
+                entry.specularTexIdx = texMgr.RegisterPreparedImage(
+                    dx12,
+                    prep.specularPrepared,
+                    TextureColorSpace::Srgb,
+                    specKey,
+                    L"SpecGlossConvertedSpecular",
+                    texMgr.GetDefaultWhiteSrgbIndex());
+
+                outCache.emplace(job.cacheKey, entry);
+            }
+
+            if (job.diffImgIdx != SIZE_MAX && imgRefCounts[job.diffImgIdx] > 0 && --imgRefCounts[job.diffImgIdx] == 0) {
+                decodedImages.erase(job.diffImgIdx);
+            }
+            if (job.sgImgIdx != SIZE_MAX && imgRefCounts[job.sgImgIdx] > 0 && --imgRefCounts[job.sgImgIdx] == 0) {
+                decodedImages.erase(job.sgImgIdx);
+            }
+        }
+    }
+}
+
+void ConvertSpecGlossMaterial(
+    Dx12Context& dx12,
+    const fastgltf::Asset& asset,
+    const std::filesystem::path& sceneDir,
+    std::string_view sceneKey,
+    const fastgltf::MaterialSpecularGlossiness& sg,
+    const std::unordered_map<std::string, SpecGlossConversionCacheEntry>& conversionCache,
+    MaterialData& mat) {
+    TextureManager& texMgr = dx12.GetTextureManager();
+    const DirectX::XMFLOAT4 diffFactor{
+        sg.diffuseFactor[0],
+        sg.diffuseFactor[1],
+        sg.diffuseFactor[2],
+        sg.diffuseFactor[3],
+    };
+    const DirectX::XMFLOAT3 specFactor{
+        sg.specularFactor[0],
+        sg.specularFactor[1],
+        sg.specularFactor[2],
+    };
+
+    const size_t diffImgIdx = sg.diffuseTexture.has_value()
+        ? GetGltfImageIndexForCpuDecode(asset, sg.diffuseTexture->textureIndex).value_or(SIZE_MAX)
+        : SIZE_MAX;
+    const size_t sgImgIdx = sg.specularGlossinessTexture.has_value()
+        ? GetGltfImageIndexForCpuDecode(asset, sg.specularGlossinessTexture->textureIndex).value_or(SIZE_MAX)
+        : SIZE_MAX;
+
+    if (sg.specularGlossinessTexture.has_value() ||
+        (std::max({ specFactor.x, specFactor.y, specFactor.z }) > 0.04f && sg.diffuseTexture.has_value())) {
+        const std::string cacheKey = MakeSpecGlossConversionKey(diffImgIdx, sgImgIdx, sg);
+        if (const auto it = conversionCache.find(cacheKey); it != conversionCache.end()) {
+            const SpecGlossConversionCacheEntry& cached = it->second;
+            if (cached.reusedOriginalAlbedo && sg.diffuseTexture.has_value()) {
+                mat.baseColorFactor = diffFactor;
+                mat.albedoTexIdx = cached.albedoTexIdx;
+                mat.albedoSamplerIdx = ResolveGltfSampler(dx12, asset, sg.diffuseTexture->textureIndex);
+                if (mat.albedoTexIdx != texMgr.GetDefaultWhiteSrgbIndex()) {
+                    mat.flags |= kMaterialFlagHasAlbedoMap;
+                }
+                if (sg.diffuseTexture->texCoordIndex == 1u) {
+                    mat.flags |= kMaterialFlagAlbedoUv1;
+                }
+            } else if (cached.albedoTexIdx != UINT32_MAX) {
+                mat.baseColorFactor = DirectX::XMFLOAT4{ 1.0f, 1.0f, 1.0f, 1.0f };
+                mat.albedoTexIdx = cached.albedoTexIdx;
+                if (sg.diffuseTexture.has_value()) {
+                    mat.albedoSamplerIdx = ResolveGltfSampler(dx12, asset, sg.diffuseTexture->textureIndex);
+                    if (sg.diffuseTexture->texCoordIndex == 1u) {
+                        mat.flags |= kMaterialFlagAlbedoUv1;
+                    }
+                }
+                if (cached.albedoTexIdx != texMgr.GetDefaultWhiteSrgbIndex()) {
+                    mat.flags |= kMaterialFlagHasAlbedoMap;
+                }
+            } else {
+                mat.baseColorFactor = DirectX::XMFLOAT4{ 1.0f, 1.0f, 1.0f, diffFactor.w };
+            }
+
+            const uint32_t sgSampler = sg.specularGlossinessTexture.has_value()
+                ? ResolveGltfSampler(dx12, asset, sg.specularGlossinessTexture->textureIndex)
+                : dx12.GetSamplerManager().GetDefaultAnisoWrapIndex();
+            const bool sgUv1 = sg.specularGlossinessTexture.has_value() && sg.specularGlossinessTexture->texCoordIndex == 1u;
+
+            mat.roughnessMetalTexIdx = cached.roughMetalTexIdx;
+            mat.roughnessMetalSamplerIdx = sgSampler;
+            if (mat.roughnessMetalTexIdx != texMgr.GetDefaultWhiteLinearIndex()) {
+                mat.flags |= kMaterialFlagHasRoughMetalMap;
+            }
+            if (sgUv1) {
+                mat.flags |= kMaterialFlagRoughMetalUv1;
+            }
+
+            mat.specularTexIdx = cached.specularTexIdx;
+            mat.specularColorTexIdx = cached.specularTexIdx;
+            mat.specularSamplerIdx = sgSampler;
+            mat.specularColorSamplerIdx = sgSampler;
+            if (mat.specularTexIdx != texMgr.GetDefaultWhiteSrgbIndex()) {
+                mat.flags |= kMaterialFlagHasSpecularMap | kMaterialFlagHasSpecColorMap;
+            }
+            if (sgUv1) {
+                mat.flags |= kMaterialFlagSpecularUv1 | kMaterialFlagSpecColorUv1;
+            }
+
+            mat.metallicFactor = 1.0f;
+            mat.roughnessFactor = 1.0f;
+            mat.specularColorAndFactor = DirectX::XMFLOAT4{ 1.0f, 1.0f, 1.0f, 1.0f };
+            return;
+        }
+    }
+
+    const ConvertedMaterialSample sample = ConvertSpecGlossSample(
+        DirectX::XMFLOAT3{ diffFactor.x, diffFactor.y, diffFactor.z },
+        specFactor,
+        sg.glossinessFactor);
+
+    if (sg.diffuseTexture.has_value()) {
+        mat.baseColorFactor = diffFactor;
+        ApplyGltfTextureInfo(
+            dx12, asset, sceneDir, sceneKey,
+            *sg.diffuseTexture,
+            TextureColorSpace::Srgb,
+            texMgr.GetDefaultWhiteSrgbIndex(),
+            kMaterialFlagHasAlbedoMap,
+            kMaterialFlagAlbedoUv1,
+            mat.albedoTexIdx,
+            mat.albedoSamplerIdx,
+            mat.flags);
+    } else {
+        mat.baseColorFactor = DirectX::XMFLOAT4{
+            sample.baseColor.x,
+            sample.baseColor.y,
+            sample.baseColor.z,
+            diffFactor.w,
+        };
+    }
+
+    mat.metallicFactor = sample.metallic;
+    mat.roughnessFactor = sample.roughness;
+    mat.specularColorAndFactor = DirectX::XMFLOAT4{
+        sample.specularColor.x,
+        sample.specularColor.y,
+        sample.specularColor.z,
+        sample.specularWeight,
+    };
+}
+
+bool CreateMeshletPipelineState(
+    Dx12Context& dx12,
+    const std::vector<uint8_t>& asBytecode,
+    const std::vector<uint8_t>& msBytecode,
+    const std::vector<uint8_t>& psBytecode,
+    D3D12_CULL_MODE cullMode,
+    bool alphaBlend,
+    const wchar_t* debugName,
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>& outPso) {
+    CD3DX12_DEPTH_STENCIL_DESC depthStencilDesc(CD3DX12_DEFAULT{});
+    depthStencilDesc.DepthEnable = TRUE;
+    depthStencilDesc.DepthWriteMask = alphaBlend ? D3D12_DEPTH_WRITE_MASK_ZERO : D3D12_DEPTH_WRITE_MASK_ALL;
+    depthStencilDesc.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    depthStencilDesc.StencilEnable = FALSE;
+
+    CD3DX12_BLEND_DESC blendDesc(CD3DX12_DEFAULT{});
+    if (alphaBlend) {
+        blendDesc.RenderTarget[0].BlendEnable = TRUE;
+        blendDesc.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        blendDesc.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        blendDesc.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        blendDesc.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+        blendDesc.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        blendDesc.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    }
+
+    CD3DX12_RASTERIZER_DESC rasterizerDesc(CD3DX12_DEFAULT{});
+    rasterizerDesc.CullMode = cullMode;
+
+    D3D12_RT_FORMAT_ARRAY rtFormats{};
+    rtFormats.NumRenderTargets = 1;
+    rtFormats.RTFormats[0] = dx12.GetRtvFormat();
+
+    struct alignas(void*) MeshletPipelineStateStream {
+        CD3DX12_PIPELINE_STATE_STREAM_ROOT_SIGNATURE pRootSignature;
+        CD3DX12_PIPELINE_STATE_STREAM_AS AS;
+        CD3DX12_PIPELINE_STATE_STREAM_MS MS;
+        CD3DX12_PIPELINE_STATE_STREAM_PS PS;
+        CD3DX12_PIPELINE_STATE_STREAM_BLEND_DESC BlendState;
+        CD3DX12_PIPELINE_STATE_STREAM_DEPTH_STENCIL DepthStencilState;
+        CD3DX12_PIPELINE_STATE_STREAM_DEPTH_STENCIL_FORMAT DSVFormat;
+        CD3DX12_PIPELINE_STATE_STREAM_RASTERIZER RasterizerState;
+        CD3DX12_PIPELINE_STATE_STREAM_RENDER_TARGET_FORMATS RTVFormats;
+        CD3DX12_PIPELINE_STATE_STREAM_SAMPLE_DESC SampleDesc;
+        CD3DX12_PIPELINE_STATE_STREAM_SAMPLE_MASK SampleMask;
+    } psoStream{
+        .pRootSignature = dx12.GetUniversalRootSignature(),
+        .AS = D3D12_SHADER_BYTECODE{ asBytecode.data(), asBytecode.size() },
+        .MS = D3D12_SHADER_BYTECODE{ msBytecode.data(), msBytecode.size() },
+        .PS = D3D12_SHADER_BYTECODE{ psBytecode.data(), psBytecode.size() },
+        .BlendState = blendDesc,
+        .DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(depthStencilDesc),
+        .DSVFormat = DepthBuffer::kFormat,
+        .RasterizerState = CD3DX12_RASTERIZER_DESC(rasterizerDesc),
+        .RTVFormats = rtFormats,
+        .SampleDesc = DXGI_SAMPLE_DESC{ 1, 0 },
+        .SampleMask = UINT_MAX,
+    };
+
+    const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc{
+        .SizeInBytes = sizeof(psoStream),
+        .pPipelineStateSubobjectStream = &psoStream,
+    };
+
+    const HRESULT hr = dx12.GetDevice()->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&outPso));
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "[DX12 ERROR] CreatePipelineState failed (0x%08lX)\n", static_cast<unsigned long>(hr));
+        return false;
+    }
+    outPso->SetName(debugName);
+    return true;
+}
+
 } // namespace
 
 MeshletScene::~MeshletScene() {
-    m_pipelineState.Reset();
+    m_opaquePipelineState.Reset();
+    m_opaqueDoubleSidedPipelineState.Reset();
+    m_alphaMaskPipelineState.Reset();
+    m_alphaMaskDoubleSidedPipelineState.Reset();
+    m_alphaBlendPipelineState.Reset();
+    m_alphaBlendDoubleSidedPipelineState.Reset();
     m_verticesBuffer.allocation.Reset();
     m_meshletsBuffer.allocation.Reset();
     m_meshletBoundsBuffer.allocation.Reset();
     m_meshletVerticesBuffer.allocation.Reset();
     m_meshletTrianglesBuffer.allocation.Reset();
+    m_materialsBuffer.allocation.Reset();
 }
 
 bool MeshletScene::Initialize(Dx12Context& dx12, const std::filesystem::path& scenePath) {
-    CpuMeshData cpuMesh{};
+    Shutdown(dx12);
+    dx12.GetTextureManager().ClearSceneTextures(dx12);
+
+    auto cleanupOnFailure = [&]() {
+        static_cast<void>(dx12.GetGpuUploader().Flush());
+        Shutdown(dx12);
+        dx12.GetTextureManager().ClearSceneTextures(dx12);
+    };
+
+    CpuSceneData cpuScene{};
     if (!scenePath.empty()) {
-        if (!LoadGltfMesh(scenePath, cpuMesh)) {
+        if (!LoadGltfScene(dx12, scenePath, cpuScene)) {
+            cleanupOnFailure();
             return false;
         }
         std::fprintf(
             stderr,
-            "[SCENE] Loaded glTF '%s': %zu vertices, %zu triangles.\n",
+            "[SCENE] Loaded glTF '%s': %zu material(s).\n",
             scenePath.string().c_str(),
-            cpuMesh.vertices.size(),
-            cpuMesh.indices.size() / 3);
+            cpuScene.materials.size());
+        std::fflush(stderr);
     } else {
-        cpuMesh = BuildProceduralIcosphere(4);
+        cpuScene = BuildProceduralIcosphere(dx12, 4);
         std::fprintf(
             stderr,
             "[SCENE] Generated procedural icosphere: %zu vertices, %zu triangles.\n",
-            cpuMesh.vertices.size(),
-            cpuMesh.indices.size() / 3);
+            cpuScene.buckets[0].vertices.size(),
+            cpuScene.buckets[0].indices.size() / 3);
+        std::fflush(stderr);
     }
 
-    if (cpuMesh.vertices.empty() || cpuMesh.indices.empty()) {
-        std::fprintf(stderr, "[SCENE ERROR] Scene has no triangle geometry.\n");
+    const BuiltMeshletData built = BuildMeshlets(cpuScene);
+    if (built.vertices.empty() || built.meshlets.empty() || built.materials.empty()) {
+        std::fprintf(stderr, "[SCENE ERROR] Scene has no renderable meshlet geometry.\n");
+        cleanupOnFailure();
         return false;
     }
 
-    ComputeSceneBounds(cpuMesh.vertices, m_boundsCenter, m_boundsRadius);
-
-    const BuiltMeshletData built = BuildMeshlets(cpuMesh);
-    m_meshletCount = static_cast<uint32_t>(built.meshlets.size());
+    ComputeSceneBounds(built.vertices, m_boundsCenter, m_boundsRadius);
+    m_opaqueMeshletCount = built.opaqueMeshletCount;
+    m_opaqueDoubleSidedMeshletCount = built.opaqueDoubleSidedMeshletCount;
+    m_alphaMaskMeshletCount = built.alphaMaskMeshletCount;
+    m_alphaMaskDoubleSidedMeshletCount = built.alphaMaskDoubleSidedMeshletCount;
+    m_alphaBlendMeshletCount = built.alphaBlendMeshletCount;
+    m_alphaBlendDoubleSidedMeshletCount = built.alphaBlendDoubleSidedMeshletCount;
 
     std::fprintf(
         stderr,
-        "[SCENE] Built %u meshlet(s) (max %zu verts, %zu tris per meshlet).\n",
-        m_meshletCount,
+        "[SCENE] Built %u meshlet(s) (%u opaque, %u opaque-2sided, %u alpha-mask, %u alpha-mask-2sided, %u alpha-blend, %u alpha-blend-2sided; max %zu verts, %zu tris).\n",
+        GetMeshletCount(),
+        m_opaqueMeshletCount,
+        m_opaqueDoubleSidedMeshletCount,
+        m_alphaMaskMeshletCount,
+        m_alphaMaskDoubleSidedMeshletCount,
+        m_alphaBlendMeshletCount,
+        m_alphaBlendDoubleSidedMeshletCount,
         kMaxMeshletVertices,
         kMaxMeshletTriangles);
+    std::fflush(stderr);
 
     if (!UploadBuffers(dx12, built)) {
-        Shutdown(dx12);
+        cleanupOnFailure();
         return false;
     }
 
-    if (!CreatePipeline(dx12)) {
-        Shutdown(dx12);
+    if (!dx12.GetGpuUploader().Submit()) {
+        cleanupOnFailure();
+        return false;
+    }
+
+    if (!CreatePipelines(dx12)) {
+        cleanupOnFailure();
         return false;
     }
 
@@ -169,7 +1247,12 @@ bool MeshletScene::Initialize(Dx12Context& dx12, const std::filesystem::path& sc
 }
 
 void MeshletScene::Shutdown(Dx12Context& dx12) {
-    m_pipelineState.Reset();
+    m_opaquePipelineState.Reset();
+    m_opaqueDoubleSidedPipelineState.Reset();
+    m_alphaMaskPipelineState.Reset();
+    m_alphaMaskDoubleSidedPipelineState.Reset();
+    m_alphaBlendPipelineState.Reset();
+    m_alphaBlendDoubleSidedPipelineState.Reset();
 
     auto releaseBuffer = [&dx12](GpuBuffer& buf) {
         if (buf.srvIndex != Dx12Context::kInvalidDescriptorIndex) {
@@ -184,43 +1267,99 @@ void MeshletScene::Shutdown(Dx12Context& dx12) {
     releaseBuffer(m_meshletBoundsBuffer);
     releaseBuffer(m_meshletVerticesBuffer);
     releaseBuffer(m_meshletTrianglesBuffer);
-    m_meshletCount = 0;
+    releaseBuffer(m_materialsBuffer);
+    m_opaqueMeshletCount = 0;
+    m_opaqueDoubleSidedMeshletCount = 0;
+    m_alphaMaskMeshletCount = 0;
+    m_alphaMaskDoubleSidedMeshletCount = 0;
+    m_alphaBlendMeshletCount = 0;
+    m_alphaBlendDoubleSidedMeshletCount = 0;
 }
 
 void MeshletScene::Render(
     ID3D12GraphicsCommandList10* commandList,
     uint32_t sceneCbvIndex,
-    uint32_t shadingMode) const {
-    if (!m_pipelineState || m_meshletCount == 0) {
+    uint32_t shadingMode,
+    bool cullingEnabled) const {
+    if (!m_opaquePipelineState &&
+        !m_opaqueDoubleSidedPipelineState &&
+        !m_alphaMaskPipelineState &&
+        !m_alphaMaskDoubleSidedPipelineState &&
+        !m_alphaBlendPipelineState &&
+        !m_alphaBlendDoubleSidedPipelineState) {
         return;
     }
 
-    const MeshletRootConstants rootConstants{
-        .sceneCbvIndex = sceneCbvIndex,
-        .verticesSrvIndex = m_verticesBuffer.srvIndex,
-        .meshletsSrvIndex = m_meshletsBuffer.srvIndex,
-        .meshletBoundsSrvIndex = m_meshletBoundsBuffer.srvIndex,
-        .meshletVerticesSrvIndex = m_meshletVerticesBuffer.srvIndex,
-        .meshletTrianglesSrvIndex = m_meshletTrianglesBuffer.srvIndex,
-        .meshletCount = m_meshletCount,
-        .shadingMode = shadingMode,
-        .reserved = {},
+    auto dispatchBucket = [&](ID3D12PipelineState* pso, uint32_t offset, uint32_t count) {
+        if (!pso || count == 0) {
+            return;
+        }
+
+        commandList->SetPipelineState(pso);
+
+        constexpr uint32_t kMaxMeshletsPerDispatch = 65535u * 32u;
+        uint32_t remaining = count;
+        uint32_t currentOffset = offset;
+        while (remaining > 0) {
+            const uint32_t chunk = std::min(remaining, kMaxMeshletsPerDispatch);
+            const MeshletRootConstants rootConstants{
+                .sceneCbvIndex = sceneCbvIndex,
+                .verticesSrvIndex = m_verticesBuffer.srvIndex,
+                .meshletsSrvIndex = m_meshletsBuffer.srvIndex,
+                .meshletBoundsSrvIndex = m_meshletBoundsBuffer.srvIndex,
+                .meshletVerticesSrvIndex = m_meshletVerticesBuffer.srvIndex,
+                .meshletTrianglesSrvIndex = m_meshletTrianglesBuffer.srvIndex,
+                .meshletCount = chunk,
+                .shadingMode = shadingMode,
+                .materialsSrvIndex = m_materialsBuffer.srvIndex,
+                .meshletOffset = currentOffset,
+                .cullingEnabled = cullingEnabled ? 1u : 0u,
+                .reserved = {},
+            };
+
+            commandList->SetGraphicsRoot32BitConstants(0, 16, &rootConstants, 0);
+            const uint32_t dispatchGroups = (chunk + 31u) / 32u;
+            commandList->DispatchMesh(dispatchGroups, 1, 1);
+
+            currentOffset += chunk;
+            remaining -= chunk;
+        }
     };
 
-    commandList->SetGraphicsRoot32BitConstants(0, 16, &rootConstants, 0);
-    commandList->SetPipelineState(m_pipelineState.Get());
-
-    const uint32_t dispatchGroups = (m_meshletCount + 31u) / 32u;
-    commandList->DispatchMesh(dispatchGroups, 1, 1);
+    uint32_t offset = 0u;
+    dispatchBucket(m_opaquePipelineState.Get(), offset, m_opaqueMeshletCount);
+    offset += m_opaqueMeshletCount;
+    dispatchBucket(m_opaqueDoubleSidedPipelineState.Get(), offset, m_opaqueDoubleSidedMeshletCount);
+    offset += m_opaqueDoubleSidedMeshletCount;
+    dispatchBucket(m_alphaMaskPipelineState.Get(), offset, m_alphaMaskMeshletCount);
+    offset += m_alphaMaskMeshletCount;
+    dispatchBucket(m_alphaMaskDoubleSidedPipelineState.Get(), offset, m_alphaMaskDoubleSidedMeshletCount);
+    offset += m_alphaMaskDoubleSidedMeshletCount;
+    // Alpha-blended buckets render in static material order without per-meshlet depth sorting.
+    dispatchBucket(m_alphaBlendPipelineState.Get(), offset, m_alphaBlendMeshletCount);
+    offset += m_alphaBlendMeshletCount;
+    dispatchBucket(m_alphaBlendDoubleSidedPipelineState.Get(), offset, m_alphaBlendDoubleSidedMeshletCount);
 }
 
-bool MeshletScene::LoadGltfMesh(const std::filesystem::path& scenePath, CpuMeshData& outMesh) {
+bool MeshletScene::LoadGltfScene(
+    Dx12Context& dx12,
+    const std::filesystem::path& scenePath,
+    CpuSceneData& outScene) {
     if (!std::filesystem::exists(scenePath)) {
         std::fprintf(stderr, "[SCENE ERROR] File not found: %s\n", scenePath.string().c_str());
         return false;
     }
 
-    fastgltf::Parser parser{};
+    constexpr auto extensions =
+        fastgltf::Extensions::MSFT_texture_dds |
+        fastgltf::Extensions::KHR_materials_emissive_strength |
+        fastgltf::Extensions::KHR_materials_ior |
+        fastgltf::Extensions::KHR_materials_pbrSpecularGlossiness |
+        fastgltf::Extensions::KHR_materials_specular |
+        fastgltf::Extensions::KHR_materials_transmission |
+        fastgltf::Extensions::KHR_materials_unlit;
+
+    fastgltf::Parser parser(extensions);
     fastgltf::GltfFileStream dataStream(scenePath);
     if (!dataStream.isOpen()) {
         std::fprintf(stderr, "[SCENE ERROR] Failed to open glTF file: %s\n", scenePath.string().c_str());
@@ -231,7 +1370,8 @@ bool MeshletScene::LoadGltfMesh(const std::filesystem::path& scenePath, CpuMeshD
         fastgltf::Options::LoadExternalBuffers |
         fastgltf::Options::GenerateMeshIndices;
 
-    auto assetResult = parser.loadGltf(dataStream, scenePath.parent_path(), options);
+    const std::filesystem::path sceneDir = scenePath.parent_path();
+    auto assetResult = parser.loadGltf(dataStream, sceneDir, options);
     if (assetResult.error() != fastgltf::Error::None) {
         std::fprintf(
             stderr,
@@ -253,6 +1393,166 @@ bool MeshletScene::LoadGltfMesh(const std::filesystem::path& scenePath, CpuMeshD
         return false;
     }
 
+    TextureManager& texMgr = dx12.GetTextureManager();
+    const SamplerManager& samplerMgr = dx12.GetSamplerManager();
+    const std::u8string sceneU8 = scenePath.u8string();
+    const std::string sceneKey(reinterpret_cast<const char*>(sceneU8.data()), sceneU8.size());
+    outScene.materials.clear();
+    outScene.materials.reserve(asset.materials.size() + 1);
+
+    std::unordered_map<std::string, SpecGlossConversionCacheEntry> specGlossCache;
+    PreconvertSpecGlossTextures(dx12, asset, sceneDir, sceneKey, specGlossCache);
+
+    for (const fastgltf::Material& gltfMat : asset.materials) {
+        MaterialData mat = MakeDefaultMaterial(texMgr, samplerMgr);
+        mat.emissiveFactor = DirectX::XMFLOAT3{
+            gltfMat.emissiveFactor[0] * gltfMat.emissiveStrength,
+            gltfMat.emissiveFactor[1] * gltfMat.emissiveStrength,
+            gltfMat.emissiveFactor[2] * gltfMat.emissiveStrength,
+        };
+
+        if (gltfMat.alphaMode == fastgltf::AlphaMode::Mask) {
+            mat.flags |= kMaterialFlagAlphaMask;
+            mat.alphaCutoff = gltfMat.alphaCutoff;
+        } else if (gltfMat.alphaMode == fastgltf::AlphaMode::Blend) {
+            mat.flags |= kMaterialFlagAlphaBlend;
+        }
+        if (gltfMat.doubleSided) {
+            mat.flags |= kMaterialFlagDoubleSided;
+        }
+        if (gltfMat.unlit) {
+            mat.flags |= kMaterialFlagUnlit;
+        }
+
+        if (gltfMat.specularGlossiness.has_value()) {
+            ConvertSpecGlossMaterial(
+                dx12,
+                asset,
+                sceneDir,
+                sceneKey,
+                *gltfMat.specularGlossiness,
+                specGlossCache,
+                mat);
+        } else {
+            mat.baseColorFactor = DirectX::XMFLOAT4{
+                gltfMat.pbrData.baseColorFactor[0],
+                gltfMat.pbrData.baseColorFactor[1],
+                gltfMat.pbrData.baseColorFactor[2],
+                gltfMat.pbrData.baseColorFactor[3],
+            };
+            mat.metallicFactor = gltfMat.pbrData.metallicFactor;
+            mat.roughnessFactor = gltfMat.pbrData.roughnessFactor;
+
+            if (gltfMat.ior != 1.5f) {
+                const float r = (gltfMat.ior - 1.0f) / std::max(gltfMat.ior + 1.0f, 1e-4f);
+                mat.dielectricBaseF0 = r * r;
+            }
+
+            if (gltfMat.pbrData.baseColorTexture.has_value()) {
+                ApplyGltfTextureInfo(
+                    dx12, asset, sceneDir, sceneKey,
+                    *gltfMat.pbrData.baseColorTexture,
+                    TextureColorSpace::Srgb,
+                    texMgr.GetDefaultWhiteSrgbIndex(),
+                    kMaterialFlagHasAlbedoMap,
+                    kMaterialFlagAlbedoUv1,
+                    mat.albedoTexIdx,
+                    mat.albedoSamplerIdx,
+                    mat.flags);
+            }
+            if (gltfMat.pbrData.metallicRoughnessTexture.has_value()) {
+                ApplyGltfTextureInfo(
+                    dx12, asset, sceneDir, sceneKey,
+                    *gltfMat.pbrData.metallicRoughnessTexture,
+                    TextureColorSpace::Linear,
+                    texMgr.GetDefaultWhiteLinearIndex(),
+                    kMaterialFlagHasRoughMetalMap,
+                    kMaterialFlagRoughMetalUv1,
+                    mat.roughnessMetalTexIdx,
+                    mat.roughnessMetalSamplerIdx,
+                    mat.flags);
+            }
+            if (gltfMat.specular.has_value()) {
+                const auto& spec = *gltfMat.specular;
+                mat.specularColorAndFactor = DirectX::XMFLOAT4{
+                    spec.specularColorFactor[0],
+                    spec.specularColorFactor[1],
+                    spec.specularColorFactor[2],
+                    spec.specularFactor,
+                };
+                if (spec.specularTexture.has_value()) {
+                    ApplyGltfTextureInfo(
+                        dx12, asset, sceneDir, sceneKey,
+                        *spec.specularTexture,
+                        TextureColorSpace::Linear,
+                        texMgr.GetDefaultWhiteLinearIndex(),
+                        kMaterialFlagHasSpecularMap,
+                        kMaterialFlagSpecularUv1,
+                        mat.specularTexIdx,
+                        mat.specularSamplerIdx,
+                        mat.flags);
+                }
+                if (spec.specularColorTexture.has_value()) {
+                    ApplyGltfTextureInfo(
+                        dx12, asset, sceneDir, sceneKey,
+                        *spec.specularColorTexture,
+                        TextureColorSpace::Srgb,
+                        texMgr.GetDefaultWhiteSrgbIndex(),
+                        kMaterialFlagHasSpecColorMap,
+                        kMaterialFlagSpecColorUv1,
+                        mat.specularColorTexIdx,
+                        mat.specularColorSamplerIdx,
+                        mat.flags);
+                }
+            }
+        }
+
+        if (gltfMat.transmission.has_value() &&
+            gltfMat.transmission->transmissionFactor > 0.0f &&
+            gltfMat.alphaMode == fastgltf::AlphaMode::Opaque) {
+            mat.flags |= kMaterialFlagAlphaBlend;
+            mat.baseColorFactor.w *= (1.0f - std::clamp(gltfMat.transmission->transmissionFactor, 0.0f, 0.85f));
+        }
+
+        if (gltfMat.normalTexture.has_value()) {
+            ApplyGltfTextureInfo(
+                dx12, asset, sceneDir, sceneKey,
+                *gltfMat.normalTexture,
+                TextureColorSpace::Linear,
+                texMgr.GetDefaultFlatNormalIndex(),
+                kMaterialFlagHasNormalMap,
+                kMaterialFlagNormalUv1,
+                mat.normalTexIdx,
+                mat.normalSamplerIdx,
+                mat.flags);
+            if ((mat.flags & kMaterialFlagHasNormalMap) != 0u && texMgr.IsSnormTexture(mat.normalTexIdx)) {
+                mat.flags |= kMaterialFlagNormalSnorm;
+            }
+            mat.normalScale = gltfMat.normalTexture->scale;
+        }
+        if (gltfMat.emissiveTexture.has_value()) {
+            ApplyGltfTextureInfo(
+                dx12, asset, sceneDir, sceneKey,
+                *gltfMat.emissiveTexture,
+                TextureColorSpace::Srgb,
+                texMgr.GetDefaultBlackSrgbIndex(),
+                kMaterialFlagHasEmissiveMap,
+                kMaterialFlagEmissiveUv1,
+                mat.emissiveTexIdx,
+                mat.emissiveSamplerIdx,
+                mat.flags);
+            if ((mat.flags & kMaterialFlagHasEmissiveMap) == 0u) {
+                mat.emissiveFactor = DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f };
+            }
+        }
+
+        outScene.materials.push_back(mat);
+    }
+
+    const uint32_t defaultMaterialIndex = static_cast<uint32_t>(outScene.materials.size());
+    outScene.materials.push_back(MakeDefaultMaterial(texMgr, samplerMgr));
+    outScene.buckets.resize(outScene.materials.size());
+
     bool hasInvalidIndex = false;
     fastgltf::iterateSceneNodes(
         asset,
@@ -263,7 +1563,6 @@ bool MeshletScene::LoadGltfMesh(const std::filesystem::path& scenePath, CpuMeshD
                 return;
             }
 
-            // Convert column-major fastgltf matrix to DirectXMath row-major transform.
             const DirectX::XMMATRIX worldMat(
                 worldMatrix[0][0], worldMatrix[0][1], worldMatrix[0][2], worldMatrix[0][3],
                 worldMatrix[1][0], worldMatrix[1][1], worldMatrix[1][2], worldMatrix[1][3],
@@ -278,7 +1577,7 @@ bool MeshletScene::LoadGltfMesh(const std::filesystem::path& scenePath, CpuMeshD
             const DirectX::XMMATRIX normalMat = (std::abs(det) > 1e-8f)
                 ? DirectX::XMMatrixTranspose(invLinear)
                 : DirectX::XMMatrixIdentity();
-            const bool flipWinding = (det >= 0.0f); // RH glTF -> LH renderer conversion
+            const bool flipWinding = (det >= 0.0f);
 
             const fastgltf::Mesh& mesh = asset.meshes[*node.meshIndex];
             for (const fastgltf::Primitive& prim : mesh.primitives) {
@@ -295,7 +1594,12 @@ bool MeshletScene::LoadGltfMesh(const std::filesystem::path& scenePath, CpuMeshD
                     continue;
                 }
 
-                const uint32_t baseVertex = static_cast<uint32_t>(outMesh.vertices.size());
+                const uint32_t matIdx = (prim.materialIndex.has_value() && *prim.materialIndex < defaultMaterialIndex)
+                    ? static_cast<uint32_t>(*prim.materialIndex)
+                    : defaultMaterialIndex;
+                CpuMaterialBucket& bucket = outScene.buckets[matIdx];
+
+                const uint32_t baseVertex = static_cast<uint32_t>(bucket.vertices.size());
                 std::vector<MeshletVertex> primVerts(posAccessor.count);
 
                 fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT3>(
@@ -309,6 +1613,9 @@ bool MeshletScene::LoadGltfMesh(const std::filesystem::path& scenePath, CpuMeshD
                         wp.z = -wp.z; // RH -> LH
                         primVerts[idx].position = wp;
                         primVerts[idx].normal = DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f };
+                        primVerts[idx].uv = DirectX::XMFLOAT2{ 0.0f, 0.0f };
+                        primVerts[idx].tangent = DirectX::XMFLOAT4{ 1.0f, 0.0f, 0.0f, 1.0f };
+                        primVerts[idx].uv1 = DirectX::XMFLOAT2{ 0.0f, 0.0f };
                     });
 
                 bool hasNormals = false;
@@ -331,26 +1638,53 @@ bool MeshletScene::LoadGltfMesh(const std::filesystem::path& scenePath, CpuMeshD
                     }
                 }
 
-                std::vector<uint32_t> primIndices;
-                if (prim.indicesAccessor.has_value()) {
-                    const fastgltf::Accessor& idxAccessor = asset.accessors[*prim.indicesAccessor];
-                    primIndices.reserve(idxAccessor.count);
-                    fastgltf::iterateAccessor<uint32_t>(asset, idxAccessor, [&](uint32_t index) {
-                        primIndices.push_back(index);
-                    });
-                } else {
-                    primIndices.resize(posAccessor.count);
-                    for (uint32_t i = 0; i < posAccessor.count; ++i) {
-                        primIndices[i] = i;
+                if (const auto uvAttr = prim.findAttribute("TEXCOORD_0"); uvAttr != prim.attributes.end()) {
+                    const fastgltf::Accessor& uvAccessor = asset.accessors[uvAttr->accessorIndex];
+                    if (uvAccessor.count == posAccessor.count) {
+                        fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT2>(
+                            asset,
+                            uvAccessor,
+                            [&](DirectX::XMFLOAT2 uv, size_t idx) {
+                                primVerts[idx].uv = uv;
+                                primVerts[idx].uv1 = uv;
+                            });
                     }
                 }
 
-                const size_t triCount = primIndices.size() / 3;
-                outMesh.indices.reserve(outMesh.indices.size() + triCount * 3);
+                if (const auto uv1Attr = prim.findAttribute("TEXCOORD_1"); uv1Attr != prim.attributes.end()) {
+                    const fastgltf::Accessor& uv1Accessor = asset.accessors[uv1Attr->accessorIndex];
+                    if (uv1Accessor.count == posAccessor.count) {
+                        fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT2>(
+                            asset,
+                            uv1Accessor,
+                            [&](DirectX::XMFLOAT2 uv1, size_t idx) {
+                                primVerts[idx].uv1 = uv1;
+                            });
+                    }
+                }
+
+                std::vector<uint32_t> primRawIndices;
+                if (prim.indicesAccessor.has_value()) {
+                    const fastgltf::Accessor& idxAccessor = asset.accessors[*prim.indicesAccessor];
+                    primRawIndices.reserve(idxAccessor.count);
+                    fastgltf::iterateAccessor<uint32_t>(asset, idxAccessor, [&](uint32_t index) {
+                        primRawIndices.push_back(index);
+                    });
+                } else {
+                    primRawIndices.resize(posAccessor.count);
+                    for (uint32_t i = 0; i < posAccessor.count; ++i) {
+                        primRawIndices[i] = i;
+                    }
+                }
+
+                const size_t triCount = primRawIndices.size() / 3;
+                std::vector<uint32_t> primLocalIndices;
+                primLocalIndices.reserve(triCount * 3);
+
                 for (size_t t = 0; t < triCount; ++t) {
-                    const uint32_t i0 = primIndices[t * 3 + 0];
-                    const uint32_t i1 = primIndices[t * 3 + (flipWinding ? 2 : 1)];
-                    const uint32_t i2 = primIndices[t * 3 + (flipWinding ? 1 : 2)];
+                    const uint32_t i0 = primRawIndices[t * 3 + 0];
+                    const uint32_t i1 = primRawIndices[t * 3 + (flipWinding ? 2 : 1)];
+                    const uint32_t i2 = primRawIndices[t * 3 + (flipWinding ? 1 : 2)];
 
                     if (i0 >= primVerts.size() || i1 >= primVerts.size() || i2 >= primVerts.size()) {
                         std::fprintf(
@@ -375,9 +1709,9 @@ bool MeshletScene::LoadGltfMesh(const std::filesystem::path& scenePath, CpuMeshD
                         }
                     }
 
-                    outMesh.indices.push_back(baseVertex + i0);
-                    outMesh.indices.push_back(baseVertex + i1);
-                    outMesh.indices.push_back(baseVertex + i2);
+                    primLocalIndices.push_back(i0);
+                    primLocalIndices.push_back(i1);
+                    primLocalIndices.push_back(i2);
                 }
 
                 if (!hasNormals) {
@@ -391,7 +1725,39 @@ bool MeshletScene::LoadGltfMesh(const std::filesystem::path& scenePath, CpuMeshD
                     }
                 }
 
-                outMesh.vertices.insert(outMesh.vertices.end(), primVerts.begin(), primVerts.end());
+                bool hasTangents = false;
+                if (const auto tanAttr = prim.findAttribute("TANGENT"); tanAttr != prim.attributes.end()) {
+                    const fastgltf::Accessor& tanAccessor = asset.accessors[tanAttr->accessorIndex];
+                    if (tanAccessor.count == posAccessor.count) {
+                        hasTangents = true;
+                        fastgltf::iterateAccessorWithIndex<DirectX::XMFLOAT4>(
+                            asset,
+                            tanAccessor,
+                            [&](DirectX::XMFLOAT4 tan, size_t idx) {
+                                const DirectX::XMVECTOR rawTan = DirectX::XMVectorSet(tan.x, tan.y, tan.z, 0.0f);
+                                DirectX::XMVECTOR wt = DirectX::XMVector3TransformNormal(rawTan, worldMat);
+                                DirectX::XMFLOAT3 wtf{};
+                                DirectX::XMStoreFloat3(&wtf, wt);
+                                wtf.z = -wtf.z; // RH -> LH
+                                const float wSign = (tan.w < 0.0f) ? -1.0f : 1.0f;
+                                const float lhHandedness = (det < 0.0f) ? wSign : -wSign;
+                                primVerts[idx].tangent = OrthogonalizeTangent(
+                                    primVerts[idx].normal,
+                                    DirectX::XMLoadFloat3(&wtf),
+                                    lhHandedness);
+                            });
+                    }
+                }
+
+                if (!hasTangents) {
+                    GeneratePrimitiveTangents(primVerts, primLocalIndices);
+                }
+
+                bucket.vertices.insert(bucket.vertices.end(), primVerts.begin(), primVerts.end());
+                bucket.indices.reserve(bucket.indices.size() + primLocalIndices.size());
+                for (uint32_t localIdx : primLocalIndices) {
+                    bucket.indices.push_back(baseVertex + localIdx);
+                }
             }
         });
 
@@ -399,10 +1765,15 @@ bool MeshletScene::LoadGltfMesh(const std::filesystem::path& scenePath, CpuMeshD
         return false;
     }
 
-    return !outMesh.vertices.empty() && !outMesh.indices.empty();
+    for (const auto& b : outScene.buckets) {
+        if (!b.vertices.empty() && !b.indices.empty()) {
+            return true;
+        }
+    }
+    return false;
 }
 
-MeshletScene::CpuMeshData MeshletScene::BuildProceduralIcosphere(uint32_t subdivisions) {
+MeshletScene::CpuSceneData MeshletScene::BuildProceduralIcosphere(Dx12Context& dx12, uint32_t subdivisions) {
     const float t = (1.0f + std::sqrt(5.0f)) * 0.5f;
 
     std::vector<DirectX::XMFLOAT3> positions = {
@@ -424,7 +1795,6 @@ MeshletScene::CpuMeshData MeshletScene::BuildProceduralIcosphere(uint32_t subdiv
         4, 9, 5,    2, 4, 11,   6, 2, 10,   8, 6, 7,    9, 8, 1,
     };
 
-    // Ensure CW front-facing winding in LH (outward cross(p1 - p0, p2 - p0)).
     for (size_t i = 0; i < indices.size(); i += 3) {
         const DirectX::XMVECTOR p0 = DirectX::XMLoadFloat3(&positions[indices[i + 0]]);
         const DirectX::XMVECTOR p1 = DirectX::XMLoadFloat3(&positions[indices[i + 1]]);
@@ -485,123 +1855,208 @@ MeshletScene::CpuMeshData MeshletScene::BuildProceduralIcosphere(uint32_t subdiv
         indices = std::move(nextIndices);
     }
 
-    CpuMeshData mesh{};
-    mesh.vertices.resize(positions.size());
+    constexpr float kTwoPi = 6.28318530718f;
+    constexpr float kPi = 3.14159265359f;
+
+    CpuSceneData scene{};
+    MaterialData defaultMat = MakeDefaultMaterial(dx12.GetTextureManager(), dx12.GetSamplerManager());
+    defaultMat.baseColorFactor = DirectX::XMFLOAT4{ 0.78f, 0.82f, 0.88f, 1.0f };
+    scene.materials.push_back(defaultMat);
+    scene.buckets.resize(1);
+
+    auto& bucket = scene.buckets[0];
+    bucket.vertices.resize(positions.size());
     for (size_t i = 0; i < positions.size(); ++i) {
-        mesh.vertices[i].position = positions[i];
-        mesh.vertices[i].normal = positions[i];
+        const DirectX::XMFLOAT3& p = positions[i];
+        bucket.vertices[i].position = p;
+        bucket.vertices[i].normal = p;
+        bucket.vertices[i].uv = DirectX::XMFLOAT2{
+            0.5f + std::atan2(p.z, p.x) / kTwoPi,
+            0.5f - std::asin(std::clamp(p.y, -1.0f, 1.0f)) / kPi,
+        };
+        bucket.vertices[i].uv1 = bucket.vertices[i].uv;
     }
-    mesh.indices = std::move(indices);
-    return mesh;
+    bucket.indices = std::move(indices);
+    GeneratePrimitiveTangents(bucket.vertices, bucket.indices);
+    return scene;
 }
 
-MeshletScene::BuiltMeshletData MeshletScene::BuildMeshlets(const CpuMeshData& cpuMesh) {
+MeshletScene::BuiltMeshletData MeshletScene::BuildMeshlets(const CpuSceneData& cpuScene) {
     BuiltMeshletData result{};
+    result.materials = cpuScene.materials;
 
-    // Deduplicate & optimize vertex/index layout via meshoptimizer.
-    std::vector<uint32_t> remap(cpuMesh.indices.size());
-    const size_t uniqueVertices = meshopt_generateVertexRemap(
-        remap.data(),
-        cpuMesh.indices.data(),
-        cpuMesh.indices.size(),
-        cpuMesh.vertices.data(),
-        cpuMesh.vertices.size(),
-        sizeof(MeshletVertex));
-
-    std::vector<uint32_t> remappedIndices(cpuMesh.indices.size());
-    meshopt_remapIndexBuffer(remappedIndices.data(), cpuMesh.indices.data(), cpuMesh.indices.size(), remap.data());
-
-    result.vertices.resize(uniqueVertices);
-    meshopt_remapVertexBuffer(
-        result.vertices.data(),
-        cpuMesh.vertices.data(),
-        cpuMesh.vertices.size(),
-        sizeof(MeshletVertex),
-        remap.data());
-
-    meshopt_optimizeVertexCache(remappedIndices.data(), remappedIndices.data(), remappedIndices.size(), uniqueVertices);
-    meshopt_optimizeVertexFetch(
-        result.vertices.data(),
-        remappedIndices.data(),
-        remappedIndices.size(),
-        result.vertices.data(),
-        uniqueVertices,
-        sizeof(MeshletVertex));
-
-    const size_t maxMeshlets = meshopt_buildMeshletsBound(
-        remappedIndices.size(),
-        kMaxMeshletVertices,
-        kMaxMeshletTriangles);
-
-    std::vector<meshopt_Meshlet> meshlets(maxMeshlets);
-    std::vector<unsigned int> meshletVertices(maxMeshlets * kMaxMeshletVertices);
-    std::vector<unsigned char> meshletTriangles(maxMeshlets * kMaxMeshletTriangles * 3);
-
-    constexpr float kConeWeight = 0.5f;
-    const size_t meshletCount = meshopt_buildMeshlets(
-        meshlets.data(),
-        meshletVertices.data(),
-        meshletTriangles.data(),
-        remappedIndices.data(),
-        remappedIndices.size(),
-        &result.vertices[0].position.x,
-        result.vertices.size(),
-        sizeof(MeshletVertex),
-        kMaxMeshletVertices,
-        kMaxMeshletTriangles,
-        kConeWeight);
-
-    meshlets.resize(meshletCount);
-    result.meshlets.reserve(meshletCount);
-    result.bounds.reserve(meshletCount);
-
-    for (size_t i = 0; i < meshletCount; ++i) {
-        const meshopt_Meshlet& m = meshlets[i];
-
-        meshopt_optimizeMeshlet(
-            &meshletVertices[m.vertex_offset],
-            &meshletTriangles[m.triangle_offset],
-            m.triangle_count,
-            m.vertex_count);
-
-        const meshopt_Bounds b = meshopt_computeMeshletBounds(
-            &meshletVertices[m.vertex_offset],
-            &meshletTriangles[m.triangle_offset],
-            m.triangle_count,
-            &result.vertices[0].position.x,
-            result.vertices.size(),
-            sizeof(MeshletVertex));
-
-        const uint32_t gpuVertOffset = static_cast<uint32_t>(result.meshletVertices.size());
-        const uint32_t gpuTriOffset = static_cast<uint32_t>(result.meshletTriangles.size());
-
-        result.meshletVertices.insert(
-            result.meshletVertices.end(),
-            meshletVertices.begin() + m.vertex_offset,
-            meshletVertices.begin() + m.vertex_offset + m.vertex_count);
-
-        for (uint32_t t = 0; t < m.triangle_count; ++t) {
-            const uint32_t i0 = meshletTriangles[m.triangle_offset + t * 3 + 0];
-            const uint32_t i1 = meshletTriangles[m.triangle_offset + t * 3 + 1];
-            const uint32_t i2 = meshletTriangles[m.triangle_offset + t * 3 + 2];
-            result.meshletTriangles.push_back(i0 | (i1 << 8u) | (i2 << 16u));
+    auto appendMaterialBucket = [&](uint32_t materialIndex, bool disableBackfaceConeCull) {
+        const CpuMaterialBucket& bucket = cpuScene.buckets[materialIndex];
+        if (bucket.vertices.empty() || bucket.indices.empty()) {
+            return 0u;
         }
 
-        result.meshlets.push_back(GpuMeshlet{
-            .vertexOffset = gpuVertOffset,
-            .triangleOffset = gpuTriOffset,
-            .vertexCount = m.vertex_count,
-            .triangleCount = m.triangle_count,
-        });
+        std::vector<uint32_t> remap(bucket.indices.size());
+        const size_t uniqueVertices = meshopt_generateVertexRemap(
+            remap.data(),
+            bucket.indices.data(),
+            bucket.indices.size(),
+            bucket.vertices.data(),
+            bucket.vertices.size(),
+            sizeof(MeshletVertex));
 
-        result.bounds.push_back(GpuMeshletBounds{
-            .center = DirectX::XMFLOAT3{ b.center[0], b.center[1], b.center[2] },
-            .radius = b.radius,
-            .coneApex = DirectX::XMFLOAT3{ b.cone_apex[0], b.cone_apex[1], b.cone_apex[2] },
-            .coneCutoff = b.cone_cutoff,
-            .coneAxis = DirectX::XMFLOAT3{ b.cone_axis[0], b.cone_axis[1], b.cone_axis[2] },
-            .pad = 0.0f,
-        });
+        std::vector<uint32_t> remappedIndices(bucket.indices.size());
+        meshopt_remapIndexBuffer(
+            remappedIndices.data(),
+            bucket.indices.data(),
+            bucket.indices.size(),
+            remap.data());
+
+        std::vector<MeshletVertex> remappedVertices(uniqueVertices);
+        meshopt_remapVertexBuffer(
+            remappedVertices.data(),
+            bucket.vertices.data(),
+            bucket.vertices.size(),
+            sizeof(MeshletVertex),
+            remap.data());
+
+        meshopt_optimizeVertexCache(
+            remappedIndices.data(),
+            remappedIndices.data(),
+            remappedIndices.size(),
+            uniqueVertices);
+        meshopt_optimizeVertexFetch(
+            remappedVertices.data(),
+            remappedIndices.data(),
+            remappedIndices.size(),
+            remappedVertices.data(),
+            uniqueVertices,
+            sizeof(MeshletVertex));
+
+        const uint32_t baseGlobalVertex = static_cast<uint32_t>(result.vertices.size());
+        result.vertices.insert(result.vertices.end(), remappedVertices.begin(), remappedVertices.end());
+
+        const size_t maxMeshlets = meshopt_buildMeshletsBound(
+            remappedIndices.size(),
+            kMaxMeshletVertices,
+            kMaxMeshletTriangles);
+
+        std::vector<meshopt_Meshlet> meshlets(maxMeshlets);
+        std::vector<unsigned int> meshletVertices(maxMeshlets * kMaxMeshletVertices);
+        std::vector<unsigned char> meshletTriangles(maxMeshlets * kMaxMeshletTriangles * 3);
+
+        constexpr float kConeWeight = 0.5f;
+        const size_t meshletCount = meshopt_buildMeshlets(
+            meshlets.data(),
+            meshletVertices.data(),
+            meshletTriangles.data(),
+            remappedIndices.data(),
+            remappedIndices.size(),
+            &remappedVertices[0].position.x,
+            remappedVertices.size(),
+            sizeof(MeshletVertex),
+            kMaxMeshletVertices,
+            kMaxMeshletTriangles,
+            kConeWeight);
+
+        meshlets.resize(meshletCount);
+        result.meshlets.reserve(result.meshlets.size() + meshletCount);
+        result.bounds.reserve(result.bounds.size() + meshletCount);
+
+        for (size_t i = 0; i < meshletCount; ++i) {
+            const meshopt_Meshlet& m = meshlets[i];
+
+            meshopt_optimizeMeshlet(
+                &meshletVertices[m.vertex_offset],
+                &meshletTriangles[m.triangle_offset],
+                m.triangle_count,
+                m.vertex_count);
+
+            const meshopt_Bounds b = meshopt_computeMeshletBounds(
+                &meshletVertices[m.vertex_offset],
+                &meshletTriangles[m.triangle_offset],
+                m.triangle_count,
+                &remappedVertices[0].position.x,
+                remappedVertices.size(),
+                sizeof(MeshletVertex));
+
+            const uint32_t gpuVertOffset = static_cast<uint32_t>(result.meshletVertices.size());
+            const uint32_t gpuTriOffset = static_cast<uint32_t>(result.meshletTriangles.size());
+
+            for (uint32_t v = 0; v < m.vertex_count; ++v) {
+                result.meshletVertices.push_back(baseGlobalVertex + meshletVertices[m.vertex_offset + v]);
+            }
+
+            for (uint32_t t = 0; t < m.triangle_count; ++t) {
+                const uint32_t i0 = meshletTriangles[m.triangle_offset + t * 3 + 0];
+                const uint32_t i1 = meshletTriangles[m.triangle_offset + t * 3 + 1];
+                const uint32_t i2 = meshletTriangles[m.triangle_offset + t * 3 + 2];
+                result.meshletTriangles.push_back(i0 | (i1 << 8u) | (i2 << 16u));
+            }
+
+            result.meshlets.push_back(GpuMeshlet{
+                .vertexOffset = gpuVertOffset,
+                .triangleOffset = gpuTriOffset,
+                .vertexCount = m.vertex_count,
+                .triangleCount = m.triangle_count,
+                .materialIndex = materialIndex,
+            });
+
+            result.bounds.push_back(GpuMeshletBounds{
+                .center = DirectX::XMFLOAT3{ b.center[0], b.center[1], b.center[2] },
+                .radius = b.radius,
+                .coneApex = DirectX::XMFLOAT3{ b.cone_apex[0], b.cone_apex[1], b.cone_apex[2] },
+                .coneCutoff = disableBackfaceConeCull ? 1.0f : b.cone_cutoff,
+                .coneAxis = DirectX::XMFLOAT3{ b.cone_axis[0], b.cone_axis[1], b.cone_axis[2] },
+                .pad = 0.0f,
+            });
+        }
+
+        return static_cast<uint32_t>(meshletCount);
+    };
+
+    // Contiguous Bucket 0: Opaque single-sided materials (D3D12_CULL_MODE_BACK)
+    for (uint32_t m = 0; m < static_cast<uint32_t>(cpuScene.materials.size()); ++m) {
+        const uint32_t f = cpuScene.materials[m].flags;
+        if ((f & (kMaterialFlagAlphaMask | kMaterialFlagAlphaBlend | kMaterialFlagDoubleSided)) == 0u) {
+            result.opaqueMeshletCount += appendMaterialBucket(m, false);
+        }
+    }
+
+    // Contiguous Bucket 1: Opaque double-sided materials (D3D12_CULL_MODE_NONE)
+    for (uint32_t m = 0; m < static_cast<uint32_t>(cpuScene.materials.size()); ++m) {
+        const uint32_t f = cpuScene.materials[m].flags;
+        if ((f & (kMaterialFlagAlphaMask | kMaterialFlagAlphaBlend)) == 0u &&
+            (f & kMaterialFlagDoubleSided) != 0u) {
+            result.opaqueDoubleSidedMeshletCount += appendMaterialBucket(m, true);
+        }
+    }
+
+    // Contiguous Bucket 2: Alpha-Masked single-sided materials (D3D12_CULL_MODE_BACK)
+    for (uint32_t m = 0; m < static_cast<uint32_t>(cpuScene.materials.size()); ++m) {
+        const uint32_t f = cpuScene.materials[m].flags;
+        if ((f & kMaterialFlagAlphaMask) != 0u && (f & kMaterialFlagDoubleSided) == 0u) {
+            result.alphaMaskMeshletCount += appendMaterialBucket(m, false);
+        }
+    }
+
+    // Contiguous Bucket 3: Alpha-Masked double-sided materials (D3D12_CULL_MODE_NONE)
+    for (uint32_t m = 0; m < static_cast<uint32_t>(cpuScene.materials.size()); ++m) {
+        const uint32_t f = cpuScene.materials[m].flags;
+        if ((f & kMaterialFlagAlphaMask) != 0u && (f & kMaterialFlagDoubleSided) != 0u) {
+            result.alphaMaskDoubleSidedMeshletCount += appendMaterialBucket(m, true);
+        }
+    }
+
+    // Contiguous Bucket 4: Alpha-Blended single-sided materials (D3D12_CULL_MODE_BACK)
+    for (uint32_t m = 0; m < static_cast<uint32_t>(cpuScene.materials.size()); ++m) {
+        const uint32_t f = cpuScene.materials[m].flags;
+        if ((f & kMaterialFlagAlphaBlend) != 0u && (f & kMaterialFlagDoubleSided) == 0u) {
+            result.alphaBlendMeshletCount += appendMaterialBucket(m, false);
+        }
+    }
+
+    // Contiguous Bucket 5: Alpha-Blended double-sided materials (D3D12_CULL_MODE_NONE)
+    for (uint32_t m = 0; m < static_cast<uint32_t>(cpuScene.materials.size()); ++m) {
+        const uint32_t f = cpuScene.materials[m].flags;
+        if ((f & kMaterialFlagAlphaBlend) != 0u && (f & kMaterialFlagDoubleSided) != 0u) {
+            result.alphaBlendDoubleSidedMeshletCount += appendMaterialBucket(m, true);
+        }
     }
 
     return result;
@@ -620,28 +2075,16 @@ bool MeshletScene::UploadBuffers(Dx12Context& dx12, const BuiltMeshletData& data
         uint32_t elementCount;
         uint32_t elementStride;
         const wchar_t* debugName;
-        uint64_t stagingOffset;
-        uint64_t byteSize;
     };
 
-    std::array<BufferUploadDesc, 5> uploads = { {
-        { &m_verticesBuffer,         data.vertices.data(),         static_cast<uint32_t>(data.vertices.size()),         sizeof(MeshletVertex),    L"MeshletVerticesData",    0, 0 },
-        { &m_meshletsBuffer,         data.meshlets.data(),         static_cast<uint32_t>(data.meshlets.size()),         sizeof(GpuMeshlet),       L"MeshletsBuffer",         0, 0 },
-        { &m_meshletBoundsBuffer,    data.bounds.data(),           static_cast<uint32_t>(data.bounds.size()),           sizeof(GpuMeshletBounds), L"MeshletBoundsBuffer",    0, 0 },
-        { &m_meshletVerticesBuffer,  data.meshletVertices.data(),  static_cast<uint32_t>(data.meshletVertices.size()),  sizeof(uint32_t),         L"MeshletVertexIndices",   0, 0 },
-        { &m_meshletTrianglesBuffer, data.meshletTriangles.data(), static_cast<uint32_t>(data.meshletTriangles.size()), sizeof(uint32_t),         L"MeshletTriangleIndices", 0, 0 },
+    const std::array<BufferUploadDesc, 6> uploads = { {
+        { &m_verticesBuffer,         data.vertices.data(),         static_cast<uint32_t>(data.vertices.size()),         sizeof(MeshletVertex),    L"MeshletVerticesData" },
+        { &m_meshletsBuffer,         data.meshlets.data(),         static_cast<uint32_t>(data.meshlets.size()),         sizeof(GpuMeshlet),       L"MeshletsBuffer" },
+        { &m_meshletBoundsBuffer,    data.bounds.data(),           static_cast<uint32_t>(data.bounds.size()),           sizeof(GpuMeshletBounds), L"MeshletBoundsBuffer" },
+        { &m_meshletVerticesBuffer,  data.meshletVertices.data(),  static_cast<uint32_t>(data.meshletVertices.size()),  sizeof(uint32_t),         L"MeshletVertexIndices" },
+        { &m_meshletTrianglesBuffer, data.meshletTriangles.data(), static_cast<uint32_t>(data.meshletTriangles.size()), sizeof(uint32_t),         L"MeshletTriangleIndices" },
+        { &m_materialsBuffer,        data.materials.data(),        static_cast<uint32_t>(data.materials.size()),        sizeof(MaterialData),     L"SceneMaterialsBuffer" },
     } };
-
-    uint64_t totalStagingBytes = 0;
-    for (auto& u : uploads) {
-        u.byteSize = static_cast<uint64_t>(u.elementCount) * static_cast<uint64_t>(u.elementStride);
-        if (u.byteSize == 0 || u.srcData == nullptr) {
-            std::fprintf(stderr, "[DX12 ERROR] Cannot upload empty meshlet buffer.\n");
-            return false;
-        }
-        u.stagingOffset = totalStagingBytes;
-        totalStagingBytes = AlignUp(totalStagingBytes + std::max<uint64_t>(u.byteSize, 16), 16);
-    }
 
     const D3D12MA::ALLOCATION_DESC defaultAllocDesc{
         .Flags = D3D12MA::ALLOCATION_FLAG_NONE,
@@ -651,11 +2094,18 @@ bool MeshletScene::UploadBuffers(Dx12Context& dx12, const BuiltMeshletData& data
         .pPrivateData = nullptr,
     };
 
-    for (auto& u : uploads) {
+    GpuUploader& uploader = dx12.GetGpuUploader();
+    for (const auto& u : uploads) {
+        const uint64_t byteSize = static_cast<uint64_t>(u.elementCount) * static_cast<uint64_t>(u.elementStride);
+        if (byteSize == 0 || u.srcData == nullptr) {
+            std::fprintf(stderr, "[DX12 ERROR] Cannot upload empty meshlet/material buffer.\n");
+            return false;
+        }
+
         const D3D12_RESOURCE_DESC1 bufDesc{
             .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
             .Alignment = 0,
-            .Width = u.byteSize,
+            .Width = byteSize,
             .Height = 1,
             .DepthOrArraySize = 1,
             .MipLevels = 1,
@@ -665,6 +2115,12 @@ bool MeshletScene::UploadBuffers(Dx12Context& dx12, const BuiltMeshletData& data
             .Flags = D3D12_RESOURCE_FLAG_NONE,
             .SamplerFeedbackMipRegion = { 0, 0, 0 },
         };
+
+        const uint32_t slot = dx12.AllocateBindlessSlot();
+        if (slot == Dx12Context::kInvalidDescriptorIndex) {
+            std::fprintf(stderr, "[DX12 ERROR] Bindless descriptor heap exhausted for meshlet/material SRV.\n");
+            return false;
+        }
 
         const HRESULT hr = allocator->CreateResource3(
             &defaultAllocDesc,
@@ -678,99 +2134,17 @@ bool MeshletScene::UploadBuffers(Dx12Context& dx12, const BuiltMeshletData& data
             nullptr);
         if (FAILED(hr)) {
             std::fprintf(stderr, "[DX12 ERROR] CreateResource3(meshlet buffer) failed (0x%08lX)\n", static_cast<unsigned long>(hr));
+            dx12.FreeBindlessSlot(slot);
             return false;
         }
         u.target->allocation->SetName(u.debugName);
         u.target->allocation->GetResource()->SetName(u.debugName);
-    }
 
-    const D3D12_RESOURCE_DESC1 stagingDesc{
-        .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
-        .Alignment = 0,
-        .Width = totalStagingBytes,
-        .Height = 1,
-        .DepthOrArraySize = 1,
-        .MipLevels = 1,
-        .Format = DXGI_FORMAT_UNKNOWN,
-        .SampleDesc = { 1, 0 },
-        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        .Flags = D3D12_RESOURCE_FLAG_NONE,
-        .SamplerFeedbackMipRegion = { 0, 0, 0 },
-    };
-    const D3D12MA::ALLOCATION_DESC stagingAllocDesc{
-        .Flags = D3D12MA::ALLOCATION_FLAG_NONE,
-        .HeapType = D3D12_HEAP_TYPE_UPLOAD,
-        .ExtraHeapFlags = D3D12_HEAP_FLAG_NONE,
-        .CustomPool = nullptr,
-        .pPrivateData = nullptr,
-    };
-
-    Microsoft::WRL::ComPtr<D3D12MA::Allocation> stagingBuffer;
-    HRESULT hr = allocator->CreateResource3(
-        &stagingAllocDesc,
-        &stagingDesc,
-        D3D12_BARRIER_LAYOUT_UNDEFINED,
-        nullptr,
-        0,
-        nullptr,
-        &stagingBuffer,
-        IID_NULL,
-        nullptr);
-    if (FAILED(hr)) {
-        std::fprintf(stderr, "[DX12 ERROR] CreateResource3(MeshletStagingBuffer) failed (0x%08lX)\n", static_cast<unsigned long>(hr));
-        return false;
-    }
-    stagingBuffer->SetName(L"MeshletStagingUploadBuffer");
-    stagingBuffer->GetResource()->SetName(L"MeshletStagingUploadBuffer");
-
-    uint8_t* mapped = nullptr;
-    const D3D12_RANGE readRange{ 0, 0 };
-    hr = stagingBuffer->GetResource()->Map(0, &readRange, reinterpret_cast<void**>(&mapped));
-    if (FAILED(hr)) {
-        std::fprintf(stderr, "[DX12 ERROR] Staging Map failed (0x%08lX)\n", static_cast<unsigned long>(hr));
-        return false;
-    }
-    for (const auto& u : uploads) {
-        std::memcpy(mapped + u.stagingOffset, u.srcData, static_cast<size_t>(u.byteSize));
-    }
-    stagingBuffer->GetResource()->Unmap(0, nullptr);
-
-    const bool uploaded = dx12.ExecuteImmediateCommands([&](ID3D12GraphicsCommandList10* cmdList) -> bool {
-        ID3D12Resource* const srcResource = stagingBuffer->GetResource();
-        std::array<D3D12_BUFFER_BARRIER, 5> barriers{};
-        for (size_t i = 0; i < uploads.size(); ++i) {
-            ID3D12Resource* const dstResource = uploads[i].target->allocation->GetResource();
-            cmdList->CopyBufferRegion(dstResource, 0, srcResource, uploads[i].stagingOffset, uploads[i].byteSize);
-
-            barriers[i] = D3D12_BUFFER_BARRIER{
-                .SyncBefore = D3D12_BARRIER_SYNC_COPY,
-                .SyncAfter = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
-                .AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST,
-                .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                .pResource = dstResource,
-                .Offset = 0,
-                .Size = UINT64_MAX,
-            };
-        }
-
-        const D3D12_BARRIER_GROUP barrierGroup{
-            .Type = D3D12_BARRIER_TYPE_BUFFER,
-            .NumBarriers = static_cast<UINT32>(barriers.size()),
-            .pBufferBarriers = barriers.data(),
-        };
-        cmdList->Barrier(1, &barrierGroup);
-        return true;
-    });
-    if (!uploaded) {
-        return false;
-    }
-
-    for (auto& u : uploads) {
-        const uint32_t slot = dx12.AllocateBindlessSlot();
-        if (slot == Dx12Context::kInvalidDescriptorIndex) {
-            std::fprintf(stderr, "[DX12 ERROR] Bindless descriptor heap exhausted for meshlet SRV.\n");
+        if (!uploader.UploadBuffer(u.target->allocation->GetResource(), u.srcData, byteSize)) {
+            dx12.FreeBindlessSlot(slot);
             return false;
         }
+
         u.target->srvIndex = slot;
 
         const D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{
@@ -793,7 +2167,7 @@ bool MeshletScene::UploadBuffers(Dx12Context& dx12, const BuiltMeshletData& data
     return true;
 }
 
-bool MeshletScene::CreatePipeline(Dx12Context& dx12) {
+bool MeshletScene::CreatePipelines(Dx12Context& dx12) {
     const std::filesystem::path exeDir = GetExecutableDir();
     if (exeDir.empty()) {
         std::fprintf(stderr, "[DX12 ERROR] Failed to determine executable directory.\n");
@@ -803,59 +2177,88 @@ bool MeshletScene::CreatePipeline(Dx12Context& dx12) {
     const std::filesystem::path shaderDir = exeDir / L"shaders";
     std::vector<uint8_t> asBytecode;
     std::vector<uint8_t> msBytecode;
-    std::vector<uint8_t> psBytecode;
+    std::vector<uint8_t> psOpaqueBytecode;
+    std::vector<uint8_t> psAlphaMaskBytecode;
+    std::vector<uint8_t> psAlphaBlendBytecode;
     if (!ReadShaderBytecode(shaderDir / L"meshlet.as.dxil", asBytecode) ||
         !ReadShaderBytecode(shaderDir / L"meshlet.ms.dxil", msBytecode) ||
-        !ReadShaderBytecode(shaderDir / L"meshlet.ps.dxil", psBytecode)) {
+        !ReadShaderBytecode(shaderDir / L"meshlet.ps.dxil", psOpaqueBytecode) ||
+        !ReadShaderBytecode(shaderDir / L"meshlet.alphamask.ps.dxil", psAlphaMaskBytecode) ||
+        !ReadShaderBytecode(shaderDir / L"meshlet.alphablend.ps.dxil", psAlphaBlendBytecode)) {
         return false;
     }
 
-    CD3DX12_DEPTH_STENCIL_DESC depthStencilDesc(CD3DX12_DEFAULT{});
-    depthStencilDesc.DepthEnable = TRUE;
-    depthStencilDesc.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-    depthStencilDesc.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
-    depthStencilDesc.StencilEnable = FALSE;
-
-    D3D12_RT_FORMAT_ARRAY rtFormats{};
-    rtFormats.NumRenderTargets = 1;
-    rtFormats.RTFormats[0] = dx12.GetRtvFormat();
-
-    struct alignas(void*) MeshletPipelineStateStream {
-        CD3DX12_PIPELINE_STATE_STREAM_ROOT_SIGNATURE pRootSignature;
-        CD3DX12_PIPELINE_STATE_STREAM_AS AS;
-        CD3DX12_PIPELINE_STATE_STREAM_MS MS;
-        CD3DX12_PIPELINE_STATE_STREAM_PS PS;
-        CD3DX12_PIPELINE_STATE_STREAM_BLEND_DESC BlendState;
-        CD3DX12_PIPELINE_STATE_STREAM_DEPTH_STENCIL DepthStencilState;
-        CD3DX12_PIPELINE_STATE_STREAM_DEPTH_STENCIL_FORMAT DSVFormat;
-        CD3DX12_PIPELINE_STATE_STREAM_RASTERIZER RasterizerState;
-        CD3DX12_PIPELINE_STATE_STREAM_RENDER_TARGET_FORMATS RTVFormats;
-        CD3DX12_PIPELINE_STATE_STREAM_SAMPLE_DESC SampleDesc;
-        CD3DX12_PIPELINE_STATE_STREAM_SAMPLE_MASK SampleMask;
-    } psoStream{
-        .pRootSignature = dx12.GetUniversalRootSignature(),
-        .AS = D3D12_SHADER_BYTECODE{ asBytecode.data(), asBytecode.size() },
-        .MS = D3D12_SHADER_BYTECODE{ msBytecode.data(), msBytecode.size() },
-        .PS = D3D12_SHADER_BYTECODE{ psBytecode.data(), psBytecode.size() },
-        .BlendState = CD3DX12_BLEND_DESC(CD3DX12_DEFAULT{}),
-        .DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(depthStencilDesc),
-        .DSVFormat = DepthBuffer::kFormat,
-        .RasterizerState = CD3DX12_RASTERIZER_DESC(CD3DX12_DEFAULT{}),
-        .RTVFormats = rtFormats,
-        .SampleDesc = DXGI_SAMPLE_DESC{ 1, 0 },
-        .SampleMask = UINT_MAX,
-    };
-
-    const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc{
-        .SizeInBytes = sizeof(psoStream),
-        .pPipelineStateSubobjectStream = &psoStream,
-    };
-
-    const HRESULT hr = dx12.GetDevice()->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&m_pipelineState));
-    if (FAILED(hr)) {
-        std::fprintf(stderr, "[DX12 ERROR] CreatePipelineState(MeshletPSO) failed (0x%08lX)\n", static_cast<unsigned long>(hr));
+    if (!CreateMeshletPipelineState(
+            dx12,
+            asBytecode,
+            msBytecode,
+            psOpaqueBytecode,
+            D3D12_CULL_MODE_BACK,
+            false,
+            L"MeshletOpaquePSO",
+            m_opaquePipelineState)) {
         return false;
     }
-    m_pipelineState->SetName(L"MeshletPipelineState");
+
+    if (!CreateMeshletPipelineState(
+            dx12,
+            asBytecode,
+            msBytecode,
+            psOpaqueBytecode,
+            D3D12_CULL_MODE_NONE,
+            false,
+            L"MeshletOpaqueDoubleSidedPSO",
+            m_opaqueDoubleSidedPipelineState)) {
+        return false;
+    }
+
+    if (!CreateMeshletPipelineState(
+            dx12,
+            asBytecode,
+            msBytecode,
+            psAlphaMaskBytecode,
+            D3D12_CULL_MODE_BACK,
+            false,
+            L"MeshletAlphaMaskPSO",
+            m_alphaMaskPipelineState)) {
+        return false;
+    }
+
+    if (!CreateMeshletPipelineState(
+            dx12,
+            asBytecode,
+            msBytecode,
+            psAlphaMaskBytecode,
+            D3D12_CULL_MODE_NONE,
+            false,
+            L"MeshletAlphaMaskDoubleSidedPSO",
+            m_alphaMaskDoubleSidedPipelineState)) {
+        return false;
+    }
+
+    if (!CreateMeshletPipelineState(
+            dx12,
+            asBytecode,
+            msBytecode,
+            psAlphaBlendBytecode,
+            D3D12_CULL_MODE_BACK,
+            true,
+            L"MeshletAlphaBlendPSO",
+            m_alphaBlendPipelineState)) {
+        return false;
+    }
+
+    if (!CreateMeshletPipelineState(
+            dx12,
+            asBytecode,
+            msBytecode,
+            psAlphaBlendBytecode,
+            D3D12_CULL_MODE_NONE,
+            true,
+            L"MeshletAlphaBlendDoubleSidedPSO",
+            m_alphaBlendDoubleSidedPipelineState)) {
+        return false;
+    }
+
     return true;
 }

@@ -34,6 +34,7 @@ struct AppState {
     int lastMouseX = 0;
     int lastMouseY = 0;
     uint32_t shadingMode = 0;
+    bool cullingEnabled = true;
     bool running = true;
     int exitCode = 0;
 };
@@ -42,9 +43,46 @@ struct CliOptions {
     uint32_t maxFrames = 0;
     bool debugLayer = false;
     bool enableVSync = true;
+    bool forceProcedural = false;
     uint32_t shadingMode = 0;
     std::filesystem::path scenePath;
 };
+
+std::filesystem::path ResolveDefaultScenePath() {
+    std::error_code ec;
+    const std::filesystem::path relPath = std::filesystem::path(L"niagara_bistro") / L"bistro.gltf";
+    if (std::filesystem::exists(relPath, ec)) {
+        return relPath;
+    }
+
+    std::wstring exePath(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, exePath.data(), static_cast<DWORD>(exePath.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < exePath.size() - 1) {
+            exePath.resize(len);
+            break;
+        }
+        exePath.resize(exePath.size() * 2);
+    }
+
+    std::filesystem::path dir = std::filesystem::path(exePath).parent_path();
+    for (int depth = 0; depth < 6 && !dir.empty(); ++depth) {
+        const std::filesystem::path candidate = dir / relPath;
+        if (std::filesystem::exists(candidate, ec)) {
+            return candidate;
+        }
+        const std::filesystem::path parent = dir.parent_path();
+        if (parent == dir) {
+            break;
+        }
+        dir = parent;
+    }
+
+    return {};
+}
 
 void UpdateKeyInput(AppState& app, WPARAM key, bool isDown) noexcept {
     switch (key) {
@@ -134,6 +172,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == 'M' && (lParam & (1LL << 30)) == 0) {
                 app->shadingMode = (app->shadingMode + 1u) % 2u;
             }
+            if (wParam == 'C' && (lParam & (1LL << 30)) == 0) {
+                app->cullingEnabled = !app->cullingEnabled;
+            }
         }
         return 0;
     }
@@ -210,6 +251,8 @@ bool ParseCliArgs(CliOptions& outOptions) {
             outOptions.debugLayer = true;
         } else if (arg == L"--no-vsync") {
             outOptions.enableVSync = false;
+        } else if (arg == L"--procedural") {
+            outOptions.forceProcedural = true;
         } else if (arg == L"--meshlet-colors") {
             outOptions.shadingMode = 1;
         } else if (arg == L"--frames") {
@@ -273,6 +316,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     CliOptions cli{};
     if (!ParseCliArgs(cli)) {
         return 1;
+    }
+    if (cli.forceProcedural) {
+        cli.scenePath.clear();
+    } else if (cli.scenePath.empty()) {
+        cli.scenePath = ResolveDefaultScenePath();
     }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -404,7 +452,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         app.camera.Update(deltaSeconds, app.input);
 
         bool frameRendered = false;
-        if (!app.dx12.RenderFrame(app.camera, &frameRendered, app.shadingMode)) {
+        if (!app.dx12.RenderFrame(app.camera, &frameRendered, app.shadingMode, app.cullingEnabled)) {
             app.exitCode = 1;
             app.running = false;
             DestroyWindow(hwnd);
