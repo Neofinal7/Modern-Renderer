@@ -123,6 +123,23 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(fastgltf)
 
 # ------------------------------------------------------------------------------
+# Fetch DirectXTex (tag may2026, CPU DDS/WIC/mipmap core only)
+# ------------------------------------------------------------------------------
+set(BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(BUILD_DX11 OFF CACHE BOOL "" FORCE)
+set(BUILD_DX12 OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    directxtex
+    GIT_REPOSITORY "https://github.com/microsoft/DirectXTex.git"
+    GIT_TAG "may2026"
+    GIT_SHALLOW TRUE
+    SYSTEM
+)
+FetchContent_MakeAvailable(directxtex)
+
+# ------------------------------------------------------------------------------
 # Executable target
 # ------------------------------------------------------------------------------
 add_executable(ModernRenderer WIN32
@@ -133,10 +150,16 @@ add_executable(ModernRenderer WIN32
     src/DepthBuffer.cpp
     src/Dx12Context.hpp
     src/Dx12Context.cpp
+    src/GpuUploader.hpp
+    src/GpuUploader.cpp
     src/MeshletScene.hpp
     src/MeshletScene.cpp
+    src/SamplerManager.hpp
+    src/SamplerManager.cpp
     src/SceneConstants.hpp
     src/SceneConstants.cpp
+    src/TextureManager.hpp
+    src/TextureManager.cpp
     shaders/meshlet.hlsl
 )
 
@@ -173,9 +196,11 @@ target_link_libraries(ModernRenderer PRIVATE
     D3D12MemoryAllocator
     meshoptimizer
     fastgltf::fastgltf
+    DirectXTex
     d3d12
     dxgi
     dxguid
+    ole32
     user32
     shell32
 )
@@ -190,6 +215,8 @@ set(SHADER_STAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>")
 set(MESHLET_AS_DXIL "${SHADER_STAGE_DIR}/meshlet.as.dxil")
 set(MESHLET_MS_DXIL "${SHADER_STAGE_DIR}/meshlet.ms.dxil")
 set(MESHLET_PS_DXIL "${SHADER_STAGE_DIR}/meshlet.ps.dxil")
+set(MESHLET_PS_ALPHAMASK_DXIL "${SHADER_STAGE_DIR}/meshlet.alphamask.ps.dxil")
+set(MESHLET_PS_ALPHABLEND_DXIL "${SHADER_STAGE_DIR}/meshlet.alphablend.ps.dxil")
 
 set(DXC_COMMON_FLAGS
     -WX
@@ -227,14 +254,34 @@ add_custom_command(
     VERBATIM
 )
 
+add_custom_command(
+    OUTPUT "${MESHLET_PS_ALPHAMASK_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T ps_6_9 -E PSMain -DALPHA_MASK=1 ${DXC_COMMON_FLAGS} -Fo "${MESHLET_PS_ALPHAMASK_DXIL}" "${MESHLET_SHADER_SOURCE}"
+    DEPENDS "${MESHLET_SHADER_SOURCE}"
+    COMMENT "Compiling meshlet.hlsl (PSMain ALPHA_MASK -> ps_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${MESHLET_PS_ALPHABLEND_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T ps_6_9 -E PSMain -DALPHA_BLEND=1 ${DXC_COMMON_FLAGS} -Fo "${MESHLET_PS_ALPHABLEND_DXIL}" "${MESHLET_SHADER_SOURCE}"
+    DEPENDS "${MESHLET_SHADER_SOURCE}"
+    COMMENT "Compiling meshlet.hlsl (PSMain ALPHA_BLEND -> ps_6_9) with DXC"
+    VERBATIM
+)
+
 add_custom_target(CompileShaders ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ModernRenderer>/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${MESHLET_AS_DXIL}"
         "${MESHLET_MS_DXIL}"
         "${MESHLET_PS_DXIL}"
+        "${MESHLET_PS_ALPHAMASK_DXIL}"
+        "${MESHLET_PS_ALPHABLEND_DXIL}"
         "$<TARGET_FILE_DIR:ModernRenderer>/shaders/"
-    DEPENDS "${MESHLET_AS_DXIL}" "${MESHLET_MS_DXIL}" "${MESHLET_PS_DXIL}"
+    DEPENDS "${MESHLET_AS_DXIL}" "${MESHLET_MS_DXIL}" "${MESHLET_PS_DXIL}" "${MESHLET_PS_ALPHAMASK_DXIL}" "${MESHLET_PS_ALPHABLEND_DXIL}"
     COMMENT "Staging compiled SM 6.9 shaders to $<TARGET_FILE_DIR:ModernRenderer>/shaders/"
 )
 

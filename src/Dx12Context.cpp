@@ -185,6 +185,10 @@ bool Dx12Context::Initialize(
         Shutdown();
         return false;
     }
+    if (!m_samplerManager.Initialize(m_device.Get())) {
+        Shutdown();
+        return false;
+    }
     if (!CreateSwapChain(hwnd, width, height)) {
         Shutdown();
         return false;
@@ -202,6 +206,14 @@ bool Dx12Context::Initialize(
         return false;
     }
     if (!m_depthBuffer.Initialize(m_device.Get(), m_allocator.Get(), width, height)) {
+        Shutdown();
+        return false;
+    }
+    if (!m_gpuUploader.Initialize(m_device.Get(), m_allocator.Get())) {
+        Shutdown();
+        return false;
+    }
+    if (!m_textureManager.Initialize(*this)) {
         Shutdown();
         return false;
     }
@@ -223,6 +235,7 @@ void Dx12Context::Shutdown() {
     if (m_commandQueue && m_fence && m_fenceEvent) {
         static_cast<void>(WaitForGpu());
     }
+    m_gpuUploader.Shutdown();
 
     if (m_fenceEvent) {
         CloseHandle(m_fenceEvent);
@@ -232,6 +245,7 @@ void Dx12Context::Shutdown() {
 
     m_meshletScene.Shutdown(*this);
     m_sceneConstants.Shutdown(*this);
+    m_textureManager.Shutdown(*this);
     m_depthBuffer.Shutdown();
     m_universalRootSignature.Reset();
     m_commandList.Reset();
@@ -252,6 +266,7 @@ void Dx12Context::Shutdown() {
     m_bindlessNextSlot = 0;
     m_bindlessFreeSlots.clear();
     m_bindlessSlotInUse.reset();
+    m_samplerManager.Shutdown();
 
     if (m_allocator) {
         D3D12MA::TotalStatistics stats{};
@@ -702,7 +717,7 @@ bool Dx12Context::CreateFrameResources() {
 }
 
 bool Dx12Context::CreateUniversalRootSignature() {
-    // Universal bindless root signature: 16x 32-bit constants at b0 + directly indexed CBV_SRV_UAV heap.
+    // Universal bindless root signature: 16x 32-bit constants at b0 + directly indexed CBV_SRV_UAV and SAMPLER heaps.
     const D3D12_ROOT_PARAMETER1 rootParameter{
         .ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
         .Constants = {
@@ -712,12 +727,14 @@ bool Dx12Context::CreateUniversalRootSignature() {
         },
         .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL,
     };
+
     const D3D12_ROOT_SIGNATURE_DESC1 rootSigDesc{
         .NumParameters = 1,
         .pParameters = &rootParameter,
         .NumStaticSamplers = 0,
         .pStaticSamplers = nullptr,
-        .Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+        .Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+                 D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
     };
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC versionedRootSigDesc{
         .Version = D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -746,41 +763,6 @@ bool Dx12Context::CreateUniversalRootSignature() {
     }
     m_universalRootSignature->SetName(L"UniversalBindlessRootSignature");
     return true;
-}
-
-bool Dx12Context::ExecuteImmediateCommands(const std::function<bool(ID3D12GraphicsCommandList10*)>& recordFn) {
-    if (!recordFn || !m_frames[0].commandAllocator || !m_commandList) {
-        return false;
-    }
-    if (!WaitForGpu()) {
-        return false;
-    }
-
-    HRESULT hr = m_frames[0].commandAllocator->Reset();
-    if (FAILED(hr)) {
-        LogHrError("CommandAllocator::Reset (immediate)", hr);
-        return false;
-    }
-    hr = m_commandList->Reset(m_frames[0].commandAllocator.Get(), nullptr);
-    if (FAILED(hr)) {
-        LogHrError("CommandList::Reset (immediate)", hr);
-        return false;
-    }
-
-    if (!recordFn(m_commandList.Get())) {
-        m_commandList->Close();
-        return false;
-    }
-
-    hr = m_commandList->Close();
-    if (FAILED(hr)) {
-        LogHrError("CommandList::Close (immediate)", hr);
-        return false;
-    }
-
-    ID3D12CommandList* const commandLists[] = { m_commandList.Get() };
-    m_commandQueue->ExecuteCommandLists(1, commandLists);
-    return WaitForGpu();
 }
 
 bool Dx12Context::Resize(uint32_t width, uint32_t height) {
@@ -840,7 +822,7 @@ static_assert(
     SceneConstants::kBufferCount == Dx12Context::kBackBufferCount,
     "SceneConstants::kBufferCount must match Dx12Context::kBackBufferCount.");
 
-bool Dx12Context::RenderFrame(const Camera& camera, bool* outRendered, uint32_t shadingMode) {
+bool Dx12Context::RenderFrame(const Camera& camera, bool* outRendered, uint32_t shadingMode, bool cullingEnabled) {
     if (outRendered) {
         *outRendered = false;
     }
@@ -876,6 +858,10 @@ bool Dx12Context::RenderFrame(const Camera& camera, bool* outRendered, uint32_t 
     hr = m_commandList->Reset(frame.commandAllocator.Get(), nullptr);
     if (FAILED(hr)) {
         LogHrError("CommandList::Reset", hr);
+        return false;
+    }
+
+    if (!m_gpuUploader.SyncToQueue(m_commandQueue.Get(), m_commandList.Get())) {
         return false;
     }
 
@@ -928,13 +914,16 @@ bool Dx12Context::RenderFrame(const Camera& camera, bool* outRendered, uint32_t 
         .bottom = static_cast<LONG>(m_height),
     };
 
-    ID3D12DescriptorHeap* const descriptorHeaps[] = { m_bindlessHeap.Get() };
-    m_commandList->SetDescriptorHeaps(1, descriptorHeaps);
+    ID3D12DescriptorHeap* const descriptorHeaps[] = {
+        m_bindlessHeap.Get(),
+        m_samplerManager.GetHeap(),
+    };
+    m_commandList->SetDescriptorHeaps(2, descriptorHeaps);
     m_commandList->OMSetRenderTargets(1, &rtvHandle, FALSE, &dsvHandle);
     m_commandList->RSSetViewports(1, &viewport);
     m_commandList->RSSetScissorRects(1, &scissorRect);
     m_commandList->SetGraphicsRootSignature(m_universalRootSignature.Get());
-    m_meshletScene.Render(m_commandList.Get(), m_sceneConstants.GetBindlessCbvIndex(backBufferIndex), shadingMode);
+    m_meshletScene.Render(m_commandList.Get(), m_sceneConstants.GetBindlessCbvIndex(backBufferIndex), shadingMode, cullingEnabled);
 
     // Enhanced Barrier: RENDER_TARGET -> PRESENT
     const D3D12_TEXTURE_BARRIER toPresentBarrier{

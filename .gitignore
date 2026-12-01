@@ -2,6 +2,9 @@
 /build/
 /out/
 
+# Local scene assets
+/niagara_bistro/
+
 # CMake generated files
 CMakeCache.txt
 CMakeFiles/

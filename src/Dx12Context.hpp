@@ -1,8 +1,11 @@
 #pragma once
 
 #include "DepthBuffer.hpp"
+#include "GpuUploader.hpp"
 #include "MeshletScene.hpp"
+#include "SamplerManager.hpp"
 #include "SceneConstants.hpp"
+#include "TextureManager.hpp"
 
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -14,7 +17,6 @@
 #include <bitset>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <vector>
 
 class Camera;
@@ -28,7 +30,7 @@ class Dx12Context final {
 public:
     static constexpr uint32_t kBackBufferCount = 3;
     static constexpr uint32_t kMaxFramesInFlight = 2;
-    static constexpr uint32_t kBindlessDescriptorCapacity = 4096;
+    static constexpr uint32_t kBindlessDescriptorCapacity = 16384;
     static constexpr uint32_t kInvalidDescriptorIndex = UINT32_MAX;
 
 #ifdef _DEBUG
@@ -62,7 +64,8 @@ public:
     [[nodiscard]] bool RenderFrame(
         const Camera& camera,
         bool* outRendered = nullptr,
-        uint32_t shadingMode = 0);
+        uint32_t shadingMode = 0,
+        bool cullingEnabled = true);
 
     [[nodiscard]] uint32_t GetErrorCount() const noexcept { return m_debugMessageErrorCount.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t GetWarningCount() const noexcept { return m_debugMessageWarningCount.load(std::memory_order_relaxed); }
@@ -72,14 +75,17 @@ public:
     // Minimal subsystem accessors
     [[nodiscard]] ID3D12Device16* GetDevice() const noexcept { return m_device.Get(); }
     [[nodiscard]] D3D12MA::Allocator* GetAllocator() const noexcept { return m_allocator.Get(); }
+    [[nodiscard]] ID3D12CommandQueue* GetCommandQueue() const noexcept { return m_commandQueue.Get(); }
     [[nodiscard]] ID3D12RootSignature* GetUniversalRootSignature() const noexcept { return m_universalRootSignature.Get(); }
     [[nodiscard]] DXGI_FORMAT GetRtvFormat() const noexcept { return m_rtvFormat; }
+    [[nodiscard]] GpuUploader& GetGpuUploader() noexcept { return m_gpuUploader; }
+    [[nodiscard]] SamplerManager& GetSamplerManager() noexcept { return m_samplerManager; }
+    [[nodiscard]] TextureManager& GetTextureManager() noexcept { return m_textureManager; }
     [[nodiscard]] const MeshletScene& GetMeshletScene() const noexcept { return m_meshletScene; }
 
     [[nodiscard]] uint32_t AllocateBindlessSlot();
     void FreeBindlessSlot(uint32_t index);
     [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE GetBindlessCpuHandle(uint32_t index) const noexcept;
-    [[nodiscard]] bool ExecuteImmediateCommands(const std::function<bool(ID3D12GraphicsCommandList10*)>& recordFn);
 
 private:
     struct FrameContext {
@@ -134,6 +140,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12RootSignature> m_universalRootSignature;
 
     DepthBuffer m_depthBuffer;
+    GpuUploader m_gpuUploader;
+    SamplerManager m_samplerManager;
+    TextureManager m_textureManager;
     SceneConstants m_sceneConstants;
     MeshletScene m_meshletScene;
 
