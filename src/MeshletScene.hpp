@@ -1,24 +1,29 @@
 #pragma once
 
 #include <DirectXMath.h>
+#include <DirectXPackedVector.h>
 #include <D3D12MemAlloc.h>
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <vector>
 
 class Dx12Context;
 
 struct MeshletVertex {
-    DirectX::XMFLOAT3 position;
-    DirectX::XMFLOAT3 normal;
-    DirectX::XMFLOAT2 uv;
-    DirectX::XMFLOAT4 tangent;
-    DirectX::XMFLOAT2 uv1;
+    uint32_t posXY;         // UNORM16 x, y in local AABB
+    uint32_t posZAndFlags;  // low 16 bits: UNORM16 z in local AABB
+    uint32_t packedNormal;  // octahedral SNORM16x2
+    uint32_t packedTangent; // octahedral 15-bit x, 15-bit y, bit 30 = tangent.w sign
+    uint32_t packedUv0;     // float16_t2
+    uint32_t packedUv1;     // float16_t2
 };
-static_assert(sizeof(MeshletVertex) == 56, "MeshletVertex must stay tightly packed (14 floats = 56 bytes).");
+static_assert(sizeof(MeshletVertex) == 24, "MeshletVertex must stay tightly packed (24 bytes).");
 
 enum MaterialFlags : uint32_t {
     kMaterialFlagNone             = 0u,
@@ -39,6 +44,12 @@ enum MaterialFlags : uint32_t {
     kMaterialFlagSpecularUv1      = 1u << 14,
     kMaterialFlagHasSpecColorMap  = 1u << 15,
     kMaterialFlagSpecColorUv1     = 1u << 16,
+};
+
+enum InstanceFlags : uint32_t {
+    kInstanceFlagNone        = 0u,
+    kInstanceFlagFlipWinding = 1u << 0,
+    kInstanceFlagDoubleSided = 1u << 1,
 };
 
 struct MaterialData {
@@ -86,6 +97,22 @@ struct GpuMeshletBounds {
 };
 static_assert(sizeof(GpuMeshletBounds) == 48, "GpuMeshletBounds must be 48 bytes.");
 
+struct InstanceData {
+    DirectX::XMFLOAT4X4 worldMatrix;
+    DirectX::XMFLOAT4X4 normalMatrix;
+    DirectX::XMFLOAT3 posOffset;
+    uint32_t materialIndex;
+    DirectX::XMFLOAT3 posScale;
+    uint32_t flags;
+};
+static_assert(sizeof(InstanceData) == 160, "InstanceData must be 160 bytes.");
+
+struct MeshletInstance {
+    uint32_t meshletIndex;
+    uint32_t instanceIndex;
+};
+static_assert(sizeof(MeshletInstance) == 8, "MeshletInstance must be 8 bytes.");
+
 struct MeshletRootConstants {
     uint32_t sceneCbvIndex;
     uint32_t verticesSrvIndex;
@@ -98,7 +125,9 @@ struct MeshletRootConstants {
     uint32_t materialsSrvIndex;
     uint32_t meshletOffset;
     uint32_t cullingEnabled;
-    uint32_t reserved[5];
+    uint32_t instancesSrvIndex;
+    uint32_t meshletInstancesSrvIndex;
+    uint32_t reserved[3];
 };
 static_assert(sizeof(MeshletRootConstants) == 16 * sizeof(uint32_t), "Root constants must match 16 DWORDs.");
 
@@ -127,31 +156,151 @@ public:
     [[nodiscard]] DirectX::XMFLOAT3 GetBoundsCenter() const noexcept { return m_boundsCenter; }
     [[nodiscard]] float GetBoundsRadius() const noexcept { return m_boundsRadius; }
     [[nodiscard]] uint32_t GetMeshletCount() const noexcept {
-        return m_opaqueMeshletCount +
-            m_opaqueDoubleSidedMeshletCount +
-            m_alphaMaskMeshletCount +
-            m_alphaMaskDoubleSidedMeshletCount +
-            m_alphaBlendMeshletCount +
-            m_alphaBlendDoubleSidedMeshletCount;
+        return m_opaqueMeshletCount + m_alphaMaskMeshletCount + m_alphaBlendMeshletCount;
     }
     [[nodiscard]] uint32_t GetOpaqueMeshletCount() const noexcept { return m_opaqueMeshletCount; }
-    [[nodiscard]] uint32_t GetOpaqueDoubleSidedMeshletCount() const noexcept { return m_opaqueDoubleSidedMeshletCount; }
-    [[nodiscard]] uint32_t GetAlphaMaskMeshletCount() const noexcept {
-        return m_alphaMaskMeshletCount + m_alphaMaskDoubleSidedMeshletCount;
+    [[nodiscard]] uint32_t GetAlphaMaskMeshletCount() const noexcept { return m_alphaMaskMeshletCount; }
+    [[nodiscard]] uint32_t GetAlphaBlendMeshletCount() const noexcept { return m_alphaBlendMeshletCount; }
+
+    // Shared production vertex packing & bounds helpers (used by both scene builder and unit tests).
+    [[nodiscard]] static inline uint32_t PackHalf2(const DirectX::XMFLOAT2& v) noexcept {
+        const uint16_t hx = DirectX::PackedVector::XMConvertFloatToHalf(v.x);
+        const uint16_t hy = DirectX::PackedVector::XMConvertFloatToHalf(v.y);
+        return static_cast<uint32_t>(hx) | (static_cast<uint32_t>(hy) << 16u);
     }
-    [[nodiscard]] uint32_t GetAlphaBlendMeshletCount() const noexcept {
-        return m_alphaBlendMeshletCount + m_alphaBlendDoubleSidedMeshletCount;
+
+    static inline void EncodeOctahedral(const DirectX::XMFLOAT3& dir, float& outX, float& outY) noexcept {
+        const float lenSq = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z;
+        float nx = 0.0f;
+        float ny = 1.0f;
+        float nz = 0.0f;
+        if (lenSq > 1e-12f) {
+            const float invLen = 1.0f / std::sqrt(lenSq);
+            nx = dir.x * invLen;
+            ny = dir.y * invLen;
+            nz = dir.z * invLen;
+        }
+        const float l1 = std::abs(nx) + std::abs(ny) + std::abs(nz);
+        float ox = nx / l1;
+        float oy = ny / l1;
+        if (nz < 0.0f) {
+            const float tmpX = (1.0f - std::abs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+            const float tmpY = (1.0f - std::abs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+            ox = tmpX;
+            oy = tmpY;
+        }
+        outX = std::clamp(ox, -1.0f, 1.0f);
+        outY = std::clamp(oy, -1.0f, 1.0f);
+    }
+
+    [[nodiscard]] static inline uint32_t PackOctahedralNormal(const DirectX::XMFLOAT3& normal) noexcept {
+        float ox = 0.0f;
+        float oy = 0.0f;
+        EncodeOctahedral(normal, ox, oy);
+        const int16_t ix = static_cast<int16_t>(std::clamp(std::round(ox * 32767.0f), -32767.0f, 32767.0f));
+        const int16_t iy = static_cast<int16_t>(std::clamp(std::round(oy * 32767.0f), -32767.0f, 32767.0f));
+        return static_cast<uint32_t>(static_cast<uint16_t>(ix)) |
+            (static_cast<uint32_t>(static_cast<uint16_t>(iy)) << 16u);
+    }
+
+    [[nodiscard]] static inline uint32_t PackOctahedralTangent(const DirectX::XMFLOAT4& tangent) noexcept {
+        float ox = 0.0f;
+        float oy = 0.0f;
+        EncodeOctahedral(DirectX::XMFLOAT3{ tangent.x, tangent.y, tangent.z }, ox, oy);
+        const uint32_t ux = static_cast<uint32_t>(std::clamp(std::round((ox * 0.5f + 0.5f) * 32766.0f), 0.0f, 32766.0f));
+        const uint32_t uy = static_cast<uint32_t>(std::clamp(std::round((oy * 0.5f + 0.5f) * 32766.0f), 0.0f, 32766.0f));
+        const uint32_t signBit = (tangent.w < 0.0f) ? 1u : 0u;
+        return ux | (uy << 15u) | (signBit << 30u);
+    }
+
+    [[nodiscard]] static inline MeshletVertex PackVertex(
+        const DirectX::XMFLOAT3& pos,
+        const DirectX::XMFLOAT3& posOffset,
+        const DirectX::XMFLOAT3& posScale,
+        const DirectX::XMFLOAT3& normal,
+        const DirectX::XMFLOAT4& tangent,
+        const DirectX::XMFLOAT2& uv0,
+        const DirectX::XMFLOAT2& uv1) noexcept {
+        const float nx = std::clamp((pos.x - posOffset.x) / posScale.x, 0.0f, 1.0f);
+        const float ny = std::clamp((pos.y - posOffset.y) / posScale.y, 0.0f, 1.0f);
+        const float nz = std::clamp((pos.z - posOffset.z) / posScale.z, 0.0f, 1.0f);
+        const uint16_t qx = static_cast<uint16_t>(std::clamp(std::round(nx * 65535.0f), 0.0f, 65535.0f));
+        const uint16_t qy = static_cast<uint16_t>(std::clamp(std::round(ny * 65535.0f), 0.0f, 65535.0f));
+        const uint16_t qz = static_cast<uint16_t>(std::clamp(std::round(nz * 65535.0f), 0.0f, 65535.0f));
+
+        return MeshletVertex{
+            .posXY = static_cast<uint32_t>(qx) | (static_cast<uint32_t>(qy) << 16u),
+            .posZAndFlags = static_cast<uint32_t>(qz),
+            .packedNormal = PackOctahedralNormal(normal),
+            .packedTangent = PackOctahedralTangent(tangent),
+            .packedUv0 = PackHalf2(uv0),
+            .packedUv1 = PackHalf2(uv1),
+        };
+    }
+
+    static inline void ComputeLocalAabb(
+        const std::vector<DirectX::XMFLOAT3>& positions,
+        DirectX::XMFLOAT3& outOffset,
+        DirectX::XMFLOAT3& outScale) noexcept {
+        if (positions.empty()) {
+            outOffset = DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f };
+            outScale = DirectX::XMFLOAT3{ 1.0f, 1.0f, 1.0f };
+            return;
+        }
+
+        DirectX::XMFLOAT3 minP{
+            std::numeric_limits<float>::max(),
+            std::numeric_limits<float>::max(),
+            std::numeric_limits<float>::max()
+        };
+        DirectX::XMFLOAT3 maxP{
+            std::numeric_limits<float>::lowest(),
+            std::numeric_limits<float>::lowest(),
+            std::numeric_limits<float>::lowest()
+        };
+
+        for (const auto& p : positions) {
+            minP.x = std::min(minP.x, p.x);
+            minP.y = std::min(minP.y, p.y);
+            minP.z = std::min(minP.z, p.z);
+            maxP.x = std::max(maxP.x, p.x);
+            maxP.y = std::max(maxP.y, p.y);
+            maxP.z = std::max(maxP.z, p.z);
+        }
+
+        outOffset = minP;
+        outScale = DirectX::XMFLOAT3{
+            std::max(maxP.x - minP.x, 1e-6f),
+            std::max(maxP.y - minP.y, 1e-6f),
+            std::max(maxP.z - minP.z, 1e-6f),
+        };
     }
 
 private:
-    struct CpuMaterialBucket {
-        std::vector<MeshletVertex> vertices;
+    struct CpuPrimitiveMesh {
+        std::vector<DirectX::XMFLOAT3> positions;
+        std::vector<DirectX::XMFLOAT3> normals;
+        std::vector<DirectX::XMFLOAT4> tangents;
+        std::vector<DirectX::XMFLOAT2> uv0;
+        std::vector<DirectX::XMFLOAT2> uv1;
         std::vector<uint32_t> indices;
+        DirectX::XMFLOAT3 posOffset{ 0.0f, 0.0f, 0.0f };
+        DirectX::XMFLOAT3 posScale{ 1.0f, 1.0f, 1.0f };
+        uint32_t defaultMaterialIndex = 0;
+    };
+
+    struct CpuInstance {
+        uint32_t primitiveIndex = 0;
+        uint32_t materialIndex = 0;
+        DirectX::XMFLOAT4X4 worldMatrix{};
+        DirectX::XMFLOAT4X4 normalMatrix{};
+        bool flipWinding = false;
     };
 
     struct CpuSceneData {
         std::vector<MaterialData> materials;
-        std::vector<CpuMaterialBucket> buckets;
+        std::vector<CpuPrimitiveMesh> primitives;
+        std::vector<CpuInstance> instances;
     };
 
     struct BuiltMeshletData {
@@ -161,12 +310,13 @@ private:
         std::vector<uint32_t> meshletVertices;
         std::vector<uint32_t> meshletTriangles;
         std::vector<MaterialData> materials;
+        std::vector<InstanceData> instances;
+        std::vector<MeshletInstance> meshletInstances;
+        DirectX::XMFLOAT3 boundsCenter{ 0.0f, 0.0f, 0.0f };
+        float boundsRadius = 1.0f;
         uint32_t opaqueMeshletCount = 0;
-        uint32_t opaqueDoubleSidedMeshletCount = 0;
         uint32_t alphaMaskMeshletCount = 0;
-        uint32_t alphaMaskDoubleSidedMeshletCount = 0;
         uint32_t alphaBlendMeshletCount = 0;
-        uint32_t alphaBlendDoubleSidedMeshletCount = 0;
     };
 
     [[nodiscard]] static bool LoadGltfScene(
@@ -190,20 +340,16 @@ private:
     GpuBuffer m_meshletVerticesBuffer;
     GpuBuffer m_meshletTrianglesBuffer;
     GpuBuffer m_materialsBuffer;
+    GpuBuffer m_instancesBuffer;
+    GpuBuffer m_meshletInstancesBuffer;
 
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_opaquePipelineState;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_opaqueDoubleSidedPipelineState;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_alphaMaskPipelineState;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_alphaMaskDoubleSidedPipelineState;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_alphaBlendPipelineState;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_alphaBlendDoubleSidedPipelineState;
 
     DirectX::XMFLOAT3 m_boundsCenter{ 0.0f, 0.0f, 0.0f };
     float m_boundsRadius = 1.0f;
     uint32_t m_opaqueMeshletCount = 0;
-    uint32_t m_opaqueDoubleSidedMeshletCount = 0;
     uint32_t m_alphaMaskMeshletCount = 0;
-    uint32_t m_alphaMaskDoubleSidedMeshletCount = 0;
     uint32_t m_alphaBlendMeshletCount = 0;
-    uint32_t m_alphaBlendDoubleSidedMeshletCount = 0;
 };

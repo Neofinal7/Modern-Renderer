@@ -1,9 +1,10 @@
 struct Vertex {
-    float3 position;
-    float3 normal;
-    float2 uv;
-    float4 tangent;
-    float2 uv1;
+    uint posXY;         // UNORM16 x, y in local AABB
+    uint posZAndFlags;  // low 16 bits: UNORM16 z in local AABB
+    uint packedNormal;  // octahedral SNORM16x2
+    uint packedTangent; // octahedral 15-bit x, 15-bit y, bit 30 = tangent.w sign
+    uint packedUv0;     // float16_t2
+    uint packedUv1;     // float16_t2
 };
 
 static const uint MATERIAL_FLAG_ALPHA_MASK        = 1u << 0;
@@ -23,6 +24,9 @@ static const uint MATERIAL_FLAG_HAS_SPECULAR_MAP  = 1u << 13;
 static const uint MATERIAL_FLAG_SPECULAR_UV1      = 1u << 14;
 static const uint MATERIAL_FLAG_HAS_SPEC_COLOR_MAP = 1u << 15;
 static const uint MATERIAL_FLAG_SPEC_COLOR_UV1    = 1u << 16;
+
+static const uint INSTANCE_FLAG_FLIP_WINDING = 1u << 0;
+static const uint INSTANCE_FLAG_DOUBLE_SIDED = 1u << 1;
 
 struct MaterialData {
     float4 baseColorFactor;
@@ -66,6 +70,20 @@ struct GpuMeshletBounds {
     float  pad;
 };
 
+struct InstanceData {
+    row_major float4x4 worldMatrix;
+    row_major float4x4 normalMatrix;
+    float3             posOffset;
+    uint               materialIndex;
+    float3             posScale;
+    uint               flags;
+};
+
+struct MeshletInstance {
+    uint meshletIndex;
+    uint instanceIndex;
+};
+
 struct SceneConstants {
     row_major float4x4 viewProj;
     float4             cameraPos;
@@ -84,12 +102,13 @@ cbuffer RootConstants : register(b0) {
     uint  materialsSrvIndex;
     uint  meshletOffset;
     uint  cullingEnabled;
-    uint  reserved0;
-    uint4 reserved1;
+    uint  instancesSrvIndex;
+    uint  meshletInstancesSrvIndex;
+    uint3 reserved1;
 };
 
 struct MeshPayload {
-    uint meshletIndices[32];
+    uint meshletInstanceIndices[64];
 };
 
 struct MeshVertex {
@@ -103,25 +122,88 @@ struct MeshVertex {
     nointerpolation uint materialIndex : COLOR1;
 };
 
-groupshared MeshPayload s_payload;
-groupshared uint s_visibleMask;
+struct MeshPrimitive {
+    bool cull : SV_CullPrimitive;
+};
 
-bool IsMeshletVisible(GpuMeshletBounds b, ConstantBuffer<SceneConstants> scene) {
+groupshared MeshPayload s_payload;
+groupshared uint s_waveCounts[16];
+groupshared uint s_groupMask[2];
+groupshared float4 s_clipPositions[64];
+
+float3 UnpackPosition(uint posXY, uint posZAndFlags, float3 posOffset, float3 posScale) {
+    const float qx = float(posXY & 0xFFFFu) * (1.0f / 65535.0f);
+    const float qy = float((posXY >> 16u) & 0xFFFFu) * (1.0f / 65535.0f);
+    const float qz = float(posZAndFlags & 0xFFFFu) * (1.0f / 65535.0f);
+    return posOffset + float3(qx, qy, qz) * posScale;
+}
+
+float3 DecodeOctahedral(float2 e) {
+    float3 v = float3(e.x, e.y, 1.0f - abs(e.x) - abs(e.y));
+    if (v.z < 0.0f) {
+        v.xy = (1.0f - abs(v.yx)) * float2(v.x >= 0.0f ? 1.0f : -1.0f, v.y >= 0.0f ? 1.0f : -1.0f);
+    }
+    return normalize(v);
+}
+
+float3 UnpackNormal(uint packed) {
+    const int ix = int(packed << 16u) >> 16;
+    const int iy = int(packed) >> 16;
+    const float2 e = clamp(float2(ix, iy) * (1.0f / 32767.0f), -1.0f, 1.0f);
+    return DecodeOctahedral(e);
+}
+
+float4 UnpackTangent(uint packed) {
+    const float ox = float(packed & 0x7FFFu) * (2.0f / 32766.0f) - 1.0f;
+    const float oy = float((packed >> 15u) & 0x7FFFu) * (2.0f / 32766.0f) - 1.0f;
+    const float3 t = DecodeOctahedral(float2(ox, oy));
+    const float w = ((packed & (1u << 30u)) != 0u) ? -1.0f : 1.0f;
+    return float4(t, w);
+}
+
+float2 UnpackHalf2(uint packed) {
+    return float2(f16tof32(packed & 0xFFFFu), f16tof32(packed >> 16u));
+}
+
+bool IsMeshletVisible(GpuMeshletBounds b, InstanceData inst, ConstantBuffer<SceneConstants> scene) {
+    const float3 worldCenter = mul(float4(b.center, 1.0f), inst.worldMatrix).xyz;
+    const float3 r0 = inst.worldMatrix[0].xyz;
+    const float3 r1 = inst.worldMatrix[1].xyz;
+    const float3 r2 = inst.worldMatrix[2].xyz;
+    const float sxSq = dot(r0, r0);
+    const float sySq = dot(r1, r1);
+    const float szSq = dot(r2, r2);
+    const float minScale = sqrt(max(min(sxSq, min(sySq, szSq)), 0.0f));
+    const float maxScaleSq = max(sxSq, max(sySq, szSq));
+    const float maxScale = sqrt(maxScaleSq);
+    const float shearEps = maxScaleSq * 1e-3f + 1e-6f;
+    const bool isOrthogonal =
+        abs(dot(r0, r1)) <= shearEps &&
+        abs(dot(r0, r2)) <= shearEps &&
+        abs(dot(r1, r2)) <= shearEps;
+    const float boundScale = isOrthogonal ? maxScale : sqrt(sxSq + sySq + szSq);
+    const float worldRadius = b.radius * boundScale;
+
     [unroll]
     for (uint i = 0; i < 6; ++i) {
-        float4 plane = scene.frustumPlanes[i];
-        if (dot(plane.xyz, b.center) + plane.w < -b.radius) {
+        const float4 plane = scene.frustumPlanes[i];
+        if (dot(plane.xyz, worldCenter) + plane.w < -worldRadius) {
             return false;
         }
     }
 
-    // Backface cone culling (perspective formula matching meshopt_computeMeshletBounds).
-    if (b.coneCutoff < 1.0f) {
-        float3 apexToCam = b.coneApex - scene.cameraPos.xyz;
-        float distSq = dot(apexToCam, apexToCam);
-        if (distSq > 1e-10f) {
-            float3 viewDir = apexToCam * rsqrt(distSq);
-            if (dot(viewDir, b.coneAxis) >= b.coneCutoff) {
+    // Backface cone culling for single-sided, uniformly scaled (non-sheared) instances.
+    const bool isUniformScale = isOrthogonal && (maxScale <= minScale * 1.01f);
+    if ((inst.flags & INSTANCE_FLAG_DOUBLE_SIDED) == 0u && isUniformScale && b.coneCutoff < 1.0f) {
+        const float3 worldApex = mul(float4(b.coneApex, 1.0f), inst.worldMatrix).xyz;
+        const float3 worldAxisRaw = mul(float4(b.coneAxis, 0.0f), inst.normalMatrix).xyz;
+        const float axisLenSq = dot(worldAxisRaw, worldAxisRaw);
+        const float3 apexToCam = worldApex - scene.cameraPos.xyz;
+        const float distSq = dot(apexToCam, apexToCam);
+        if (axisLenSq > 1e-10f && distSq > 1e-10f) {
+            const float3 worldAxis = worldAxisRaw * rsqrt(axisLenSq);
+            const float3 viewDir = apexToCam * rsqrt(distSq);
+            if (dot(viewDir, worldAxis) >= b.coneCutoff) {
                 return false;
             }
         }
@@ -130,39 +212,78 @@ bool IsMeshletVisible(GpuMeshletBounds b, ConstantBuffer<SceneConstants> scene) 
     return true;
 }
 
-[numthreads(32, 1, 1)]
+[numthreads(64, 1, 1)]
 void ASMain(uint dtid : SV_DispatchThreadID, uint gtid : SV_GroupThreadID) {
-    if (gtid == 0u) {
-        s_visibleMask = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    const uint meshletIndex = meshletOffset + dtid;
+    const uint drawIndex = meshletOffset + dtid;
     bool visible = false;
     if (dtid < meshletCount) {
         if (cullingEnabled != 0u) {
             ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
+            StructuredBuffer<MeshletInstance> meshletInstances = ResourceDescriptorHeap[meshletInstancesSrvIndex];
             StructuredBuffer<GpuMeshletBounds> boundsBuffer = ResourceDescriptorHeap[meshletBoundsSrvIndex];
-            visible = IsMeshletVisible(boundsBuffer[meshletIndex], scene);
+            StructuredBuffer<InstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+
+            const MeshletInstance mi = meshletInstances[drawIndex];
+            visible = IsMeshletVisible(boundsBuffer[mi.meshletIndex], instances[mi.instanceIndex], scene);
         } else {
             visible = true;
         }
     }
 
-    if (visible) {
-        InterlockedOr(s_visibleMask, 1u << gtid);
-    }
-    GroupMemoryBarrierWithGroupSync();
+    uint visibleCount = 0u;
+    const uint laneCount = WaveGetLaneCount();
+    if (laneCount == 64u) {
+        const uint laneOffset = WavePrefixCountBits(visible);
+        visibleCount = WaveActiveCountBits(visible);
+        if (visible) {
+            s_payload.meshletInstanceIndices[laneOffset] = drawIndex;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    } else if (laneCount < 64u) {
+        const uint waveIdx = gtid / laneCount;
+        const uint waveCountInGroup = (64u + laneCount - 1u) / laneCount;
+        const uint waveOffset = WavePrefixCountBits(visible);
+        const uint waveCount = WaveActiveCountBits(visible);
+        if (WaveIsFirstLane()) {
+            s_waveCounts[waveIdx] = waveCount;
+        }
+        GroupMemoryBarrierWithGroupSync();
 
-    const uint mask = s_visibleMask;
-    if (visible) {
-        const uint belowMask = (1u << gtid) - 1u;
-        const uint laneOffset = countbits(mask & belowMask);
-        s_payload.meshletIndices[laneOffset] = meshletIndex;
+        uint groupOffset = 0u;
+        for (uint w = 0u; w < waveIdx; ++w) {
+            groupOffset += s_waveCounts[w];
+        }
+        if (visible) {
+            s_payload.meshletInstanceIndices[groupOffset + waveOffset] = drawIndex;
+        }
+        for (uint w = 0u; w < waveCountInGroup; ++w) {
+            visibleCount += s_waveCounts[w];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    } else {
+        if (gtid < 2u) {
+            s_groupMask[gtid] = 0u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (visible) {
+            InterlockedOr(s_groupMask[gtid >> 5u], 1u << (gtid & 31u));
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        const uint loMask = s_groupMask[0];
+        const uint hiMask = s_groupMask[1];
+        visibleCount = countbits(loMask) + countbits(hiMask);
+        if (visible) {
+            const uint belowBitMask = (1u << (gtid & 31u)) - 1u;
+            const uint laneOffset = (gtid < 32u)
+                ? countbits(loMask & belowBitMask)
+                : (countbits(loMask) + countbits(hiMask & belowBitMask));
+            s_payload.meshletInstanceIndices[laneOffset] = drawIndex;
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
 
-    const uint visibleCount = countbits(mask);
-    GroupMemoryBarrierWithGroupSync();
     DispatchMesh(visibleCount, 1, 1, s_payload);
 }
 
@@ -173,12 +294,18 @@ void MSMain(
     uint gtid : SV_GroupThreadID,
     in payload MeshPayload payload,
     out vertices MeshVertex verts[64],
-    out indices uint3 tris[124])
+    out indices uint3 tris[124],
+    out primitives MeshPrimitive prims[124])
 {
-    const uint meshletIndex = payload.meshletIndices[gid];
+    const uint drawIndex = payload.meshletInstanceIndices[gid];
 
+    StructuredBuffer<MeshletInstance> meshletInstances = ResourceDescriptorHeap[meshletInstancesSrvIndex];
     StructuredBuffer<GpuMeshlet> meshlets = ResourceDescriptorHeap[meshletsSrvIndex];
-    const GpuMeshlet m = meshlets[meshletIndex];
+    StructuredBuffer<InstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+
+    const MeshletInstance mi = meshletInstances[drawIndex];
+    const GpuMeshlet m = meshlets[mi.meshletIndex];
+    const InstanceData inst = instances[mi.instanceIndex];
 
     SetMeshOutputCounts(m.vertexCount, m.triangleCount);
 
@@ -190,20 +317,67 @@ void MSMain(
         const uint vertexIndex = meshletVertices[m.vertexOffset + gtid];
         const Vertex v = vertices[vertexIndex];
 
-        verts[gtid].position = mul(float4(v.position, 1.0f), scene.viewProj);
-        verts[gtid].normal = v.normal;
-        verts[gtid].uv = v.uv;
-        verts[gtid].uv1 = v.uv1;
-        verts[gtid].worldPos = v.position;
-        verts[gtid].tangent = v.tangent;
-        verts[gtid].meshletIndex = meshletIndex;
-        verts[gtid].materialIndex = m.materialIndex;
+        const float3 localPos = UnpackPosition(v.posXY, v.posZAndFlags, inst.posOffset, inst.posScale);
+        const float3 worldPos = mul(float4(localPos, 1.0f), inst.worldMatrix).xyz;
+        const float4 clipPos = mul(float4(worldPos, 1.0f), scene.viewProj);
+
+        const float3 localNormal = UnpackNormal(v.packedNormal);
+        const float3 worldNormalRaw = mul(float4(localNormal, 0.0f), inst.normalMatrix).xyz;
+        const float worldNormalLenSq = dot(worldNormalRaw, worldNormalRaw);
+        const float3 worldNormal = (worldNormalLenSq > 1e-12f)
+            ? (worldNormalRaw * rsqrt(worldNormalLenSq))
+            : float3(0.0f, 1.0f, 0.0f);
+
+        const float4 localTangent = UnpackTangent(v.packedTangent);
+        const float3 worldTanRaw = mul(float4(localTangent.xyz, 0.0f), inst.worldMatrix).xyz;
+        const float worldTanLenSq = dot(worldTanRaw, worldTanRaw);
+        const float3 worldTan = (worldTanLenSq > 1e-12f)
+            ? (worldTanRaw * rsqrt(worldTanLenSq))
+            : float3(1.0f, 0.0f, 0.0f);
+
+        s_clipPositions[gtid] = clipPos;
+        verts[gtid].position = clipPos;
+        verts[gtid].normal = worldNormal;
+        verts[gtid].uv = UnpackHalf2(v.packedUv0);
+        verts[gtid].uv1 = UnpackHalf2(v.packedUv1);
+        verts[gtid].worldPos = worldPos;
+        const float tangentSign = ((inst.flags & INSTANCE_FLAG_FLIP_WINDING) != 0u) ? -localTangent.w : localTangent.w;
+        verts[gtid].tangent = float4(worldTan, tangentSign);
+        verts[gtid].meshletIndex = drawIndex;
+        verts[gtid].materialIndex = inst.materialIndex;
     }
+
+    GroupMemoryBarrierWithGroupSync();
 
     if (gtid < m.triangleCount) {
         StructuredBuffer<uint> meshletTriangles = ResourceDescriptorHeap[meshletTrianglesSrvIndex];
         const uint packed = meshletTriangles[m.triangleOffset + gtid];
-        tris[gtid] = uint3(packed & 0xFFu, (packed >> 8) & 0xFFu, (packed >> 16) & 0xFFu);
+        uint i0 = packed & 0xFFu;
+        uint i1 = (packed >> 8) & 0xFFu;
+        uint i2 = (packed >> 16) & 0xFFu;
+        if ((inst.flags & INSTANCE_FLAG_FLIP_WINDING) != 0u) {
+            const uint tmp = i1;
+            i1 = i2;
+            i2 = tmp;
+        }
+        tris[gtid] = uint3(i0, i1, i2);
+
+        bool cullPrim = false;
+        if ((inst.flags & INSTANCE_FLAG_DOUBLE_SIDED) == 0u) {
+            const float4 p0 = s_clipPositions[i0];
+            const float4 p1 = s_clipPositions[i1];
+            const float4 p2 = s_clipPositions[i2];
+            if (p0.w > 1e-6f && p1.w > 1e-6f && p2.w > 1e-6f) {
+                const float2 ndc0 = p0.xy / p0.w;
+                const float2 ndc1 = p1.xy / p1.w;
+                const float2 ndc2 = p2.xy / p2.w;
+                const float2 e1 = ndc1 - ndc0;
+                const float2 e2 = ndc2 - ndc0;
+                // D3D12 clockwise front-face in Y-up NDC has negative 2D cross product.
+                cullPrim = ((e1.x * e2.y - e1.y * e2.x) >= 0.0f);
+            }
+        }
+        prims[gtid].cull = cullPrim;
     }
 }
 
@@ -218,7 +392,7 @@ float3 HashMeshletColor(uint idx) {
     ) * 0.75f + 0.25f;
 }
 
-float4 SampleMaterialTexture(
+float4 SampleMaterialTextureUniform(
     uint texIdx,
     uint samplerIdx,
     float2 uv0,
@@ -229,8 +403,8 @@ float4 SampleMaterialTexture(
     float2 uv1Ddy,
     bool useUv1)
 {
-    Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(texIdx)];
-    SamplerState samp = SamplerDescriptorHeap[NonUniformResourceIndex(samplerIdx)];
+    Texture2D<float4> tex = ResourceDescriptorHeap[texIdx];
+    SamplerState samp = SamplerDescriptorHeap[samplerIdx];
     const float2 uv = useUv1 ? uv1 : uv0;
     const float2 gradX = useUv1 ? uv1Ddx : uv0Ddx;
     const float2 gradY = useUv1 ? uv1Ddy : uv0Ddy;
@@ -264,31 +438,163 @@ float3 FresnelSchlick(float cosTheta, float3 f0, float f90) {
 }
 
 float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 {
-    // Evaluate UV gradients uniformly across the 2x2 quad before per-material branches.
+    // Evaluate UV gradients uniformly across the 2x2 quad before helper-lane branching and scalarization.
     const float2 uv0Ddx = ddx(input.uv);
     const float2 uv0Ddy = ddy(input.uv);
     const float2 uv1Ddx = ddx(input.uv1);
     const float2 uv1Ddy = ddy(input.uv1);
 
-    StructuredBuffer<MaterialData> materials = ResourceDescriptorHeap[materialsSrvIndex];
-    const MaterialData mat = materials[NonUniformResourceIndex(input.materialIndex)];
+    if (IsHelperLane()) {
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
 
-    float4 albedo = mat.baseColorFactor;
-    if ((mat.flags & MATERIAL_FLAG_HAS_ALBEDO_MAP) != 0u) {
-        albedo *= SampleMaterialTexture(
-            mat.albedoTexIdx,
-            mat.albedoSamplerIdx,
-            input.uv,
-            input.uv1,
-            uv0Ddx,
-            uv0Ddy,
-            uv1Ddx,
-            uv1Ddy,
-            (mat.flags & MATERIAL_FLAG_ALBEDO_UV1) != 0u);
+    StructuredBuffer<MaterialData> materials = ResourceDescriptorHeap[materialsSrvIndex];
+
+    // Pass 1: wave-scalarize MaterialData + albedo fetch so ALPHA_MASK rejection happens before secondary fetches.
+    MaterialData mat = (MaterialData)0;
+    float4 albedo = float4(1.0f, 1.0f, 1.0f, 1.0f);
+
+    for (;;) {
+        const uint laneMat = WaveReadLaneFirst(input.materialIndex);
+        if (input.materialIndex == laneMat) {
+            mat = materials[laneMat];
+            albedo = mat.baseColorFactor;
+            if ((mat.flags & MATERIAL_FLAG_HAS_ALBEDO_MAP) != 0u) {
+                albedo *= SampleMaterialTextureUniform(
+                    mat.albedoTexIdx,
+                    mat.albedoSamplerIdx,
+                    input.uv,
+                    input.uv1,
+                    uv0Ddx,
+                    uv0Ddy,
+                    uv1Ddx,
+                    uv1Ddy,
+                    (mat.flags & MATERIAL_FLAG_ALBEDO_UV1) != 0u);
+            }
+            break;
+        }
+    }
+
+    bool alphaRejected = false;
+#ifdef ALPHA_MASK
+    alphaRejected = (albedo.a < mat.alphaCutoff);
+#endif
+
+    float2 normalSampleXY = float2(0.5f, 0.5f);
+    float3 emissiveSample = float3(1.0f, 1.0f, 1.0f);
+    float4 roughMetalSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    float3 specColorSample = float3(1.0f, 1.0f, 1.0f);
+    float specWeightSample = 1.0f;
+
+    // Pass 2: wave-scalarize only the secondary textures actually required by surviving pixels.
+    if (!alphaRejected) {
+        const bool isMeshletColorMode = (shadingMode == 1u);
+        const bool isLit = !isMeshletColorMode && ((mat.flags & MATERIAL_FLAG_UNLIT) == 0u);
+        uint neededFlags = 0u;
+        if (isMeshletColorMode) {
+            neededFlags = MATERIAL_FLAG_HAS_NORMAL_MAP;
+        } else if (isLit) {
+            neededFlags = MATERIAL_FLAG_HAS_NORMAL_MAP |
+                MATERIAL_FLAG_HAS_EMISSIVE_MAP |
+                MATERIAL_FLAG_HAS_ROUGH_METAL |
+                MATERIAL_FLAG_HAS_SPEC_COLOR_MAP |
+                MATERIAL_FLAG_HAS_SPECULAR_MAP;
+        } else {
+            neededFlags = MATERIAL_FLAG_HAS_EMISSIVE_MAP;
+        }
+
+        if (WaveActiveAnyTrue((mat.flags & neededFlags) != 0u)) {
+            for (;;) {
+                const uint laneMat = WaveReadLaneFirst(input.materialIndex);
+                if (input.materialIndex == laneMat) {
+                    const MaterialData scalarMat = materials[laneMat];
+                    if (isMeshletColorMode) {
+                        if ((scalarMat.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u) {
+                            normalSampleXY = SampleMaterialTextureUniform(
+                                scalarMat.normalTexIdx,
+                                scalarMat.normalSamplerIdx,
+                                input.uv,
+                                input.uv1,
+                                uv0Ddx,
+                                uv0Ddy,
+                                uv1Ddx,
+                                uv1Ddy,
+                                (scalarMat.flags & MATERIAL_FLAG_NORMAL_UV1) != 0u).xy;
+                        }
+                    } else {
+                        if ((scalarMat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
+                            emissiveSample = SampleMaterialTextureUniform(
+                                scalarMat.emissiveTexIdx,
+                                scalarMat.emissiveSamplerIdx,
+                                input.uv,
+                                input.uv1,
+                                uv0Ddx,
+                                uv0Ddy,
+                                uv1Ddx,
+                                uv1Ddy,
+                                (scalarMat.flags & MATERIAL_FLAG_EMISSIVE_UV1) != 0u).rgb;
+                        }
+                        if ((scalarMat.flags & MATERIAL_FLAG_UNLIT) == 0u) {
+                            if ((scalarMat.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u) {
+                                normalSampleXY = SampleMaterialTextureUniform(
+                                    scalarMat.normalTexIdx,
+                                    scalarMat.normalSamplerIdx,
+                                    input.uv,
+                                    input.uv1,
+                                    uv0Ddx,
+                                    uv0Ddy,
+                                    uv1Ddx,
+                                    uv1Ddy,
+                                    (scalarMat.flags & MATERIAL_FLAG_NORMAL_UV1) != 0u).xy;
+                            }
+                            if ((scalarMat.flags & MATERIAL_FLAG_HAS_ROUGH_METAL) != 0u) {
+                                roughMetalSample = SampleMaterialTextureUniform(
+                                    scalarMat.roughnessMetalTexIdx,
+                                    scalarMat.roughnessMetalSamplerIdx,
+                                    input.uv,
+                                    input.uv1,
+                                    uv0Ddx,
+                                    uv0Ddy,
+                                    uv1Ddx,
+                                    uv1Ddy,
+                                    (scalarMat.flags & MATERIAL_FLAG_ROUGH_METAL_UV1) != 0u);
+                            }
+                            if ((scalarMat.flags & MATERIAL_FLAG_HAS_SPEC_COLOR_MAP) != 0u) {
+                                specColorSample = SampleMaterialTextureUniform(
+                                    scalarMat.specularColorTexIdx,
+                                    scalarMat.specularColorSamplerIdx,
+                                    input.uv,
+                                    input.uv1,
+                                    uv0Ddx,
+                                    uv0Ddy,
+                                    uv1Ddx,
+                                    uv1Ddy,
+                                    (scalarMat.flags & MATERIAL_FLAG_SPEC_COLOR_UV1) != 0u).rgb;
+                            }
+                            if ((scalarMat.flags & MATERIAL_FLAG_HAS_SPECULAR_MAP) != 0u) {
+                                specWeightSample = SampleMaterialTextureUniform(
+                                    scalarMat.specularTexIdx,
+                                    scalarMat.specularSamplerIdx,
+                                    input.uv,
+                                    input.uv1,
+                                    uv0Ddx,
+                                    uv0Ddy,
+                                    uv1Ddx,
+                                    uv1Ddy,
+                                    (scalarMat.flags & MATERIAL_FLAG_SPECULAR_UV1) != 0u).a;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
     }
 
 #ifdef ALPHA_MASK
-    clip(albedo.a - mat.alphaCutoff);
+    if (alphaRejected) {
+        discard;
+    }
 #endif
 
 #ifdef ALPHA_BLEND
@@ -297,21 +603,20 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
     const float outAlpha = 1.0f;
 #endif
 
+    if (shadingMode == 0u && (mat.flags & MATERIAL_FLAG_UNLIT) != 0u) {
+        float3 unlitEmissive = mat.emissiveFactor;
+        if ((mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
+            unlitEmissive *= emissiveSample;
+        }
+        return float4(max(albedo.rgb + unlitEmissive, 0.0f), outAlpha);
+    }
+
     float3 n = (dot(input.normal, input.normal) > 1e-12f)
         ? normalize(input.normal)
         : float3(0.0f, 1.0f, 0.0f);
 
     if ((mat.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u) {
-        float2 rawXY = SampleMaterialTexture(
-            mat.normalTexIdx,
-            mat.normalSamplerIdx,
-            input.uv,
-            input.uv1,
-            uv0Ddx,
-            uv0Ddy,
-            uv1Ddx,
-            uv1Ddy,
-            (mat.flags & MATERIAL_FLAG_NORMAL_UV1) != 0u).xy;
+        float2 rawXY = normalSampleXY;
         if ((mat.flags & MATERIAL_FLAG_NORMAL_SNORM) == 0u) {
             rawXY = rawXY * 2.0f - 1.0f;
         }
@@ -342,72 +647,30 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
 
     float3 emissive = mat.emissiveFactor;
     if ((mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
-        emissive *= SampleMaterialTexture(
-            mat.emissiveTexIdx,
-            mat.emissiveSamplerIdx,
-            input.uv,
-            input.uv1,
-            uv0Ddx,
-            uv0Ddy,
-            uv1Ddx,
-            uv1Ddy,
-            (mat.flags & MATERIAL_FLAG_EMISSIVE_UV1) != 0u).rgb;
-    }
-
-    if ((mat.flags & MATERIAL_FLAG_UNLIT) != 0u) {
-        return float4(albedo.rgb + emissive, outAlpha);
+        emissive *= emissiveSample;
     }
 
     float roughness = saturate(mat.roughnessFactor);
     float metallic = saturate(mat.metallicFactor);
     if ((mat.flags & MATERIAL_FLAG_HAS_ROUGH_METAL) != 0u) {
-        const float4 rm = SampleMaterialTexture(
-            mat.roughnessMetalTexIdx,
-            mat.roughnessMetalSamplerIdx,
-            input.uv,
-            input.uv1,
-            uv0Ddx,
-            uv0Ddy,
-            uv1Ddx,
-            uv1Ddy,
-            (mat.flags & MATERIAL_FLAG_ROUGH_METAL_UV1) != 0u);
-        roughness *= rm.g;
-        metallic *= rm.b;
+        roughness *= roughMetalSample.g;
+        metallic *= roughMetalSample.b;
     }
     roughness = max(roughness, 0.045f);
 
     float3 specColor = mat.specularColorAndFactor.rgb;
     if ((mat.flags & MATERIAL_FLAG_HAS_SPEC_COLOR_MAP) != 0u) {
-        specColor *= SampleMaterialTexture(
-            mat.specularColorTexIdx,
-            mat.specularColorSamplerIdx,
-            input.uv,
-            input.uv1,
-            uv0Ddx,
-            uv0Ddy,
-            uv1Ddx,
-            uv1Ddy,
-            (mat.flags & MATERIAL_FLAG_SPEC_COLOR_UV1) != 0u).rgb;
+        specColor *= specColorSample;
     }
     float specWeight = saturate(mat.specularColorAndFactor.w);
     if ((mat.flags & MATERIAL_FLAG_HAS_SPECULAR_MAP) != 0u) {
-        specWeight *= SampleMaterialTexture(
-            mat.specularTexIdx,
-            mat.specularSamplerIdx,
-            input.uv,
-            input.uv1,
-            uv0Ddx,
-            uv0Ddy,
-            uv1Ddx,
-            uv1Ddy,
-            (mat.flags & MATERIAL_FLAG_SPECULAR_UV1) != 0u).a;
+        specWeight *= specWeightSample;
     }
 
     const float3 dielectricF0 = min(mat.dielectricBaseF0 * specColor, 1.0f) * specWeight;
     const float3 f0 = lerp(dielectricF0, albedo.rgb, metallic);
     const float f90 = lerp(specWeight, 1.0f, metallic);
-    const float maxDielectricF0 = max(dielectricF0.r, max(dielectricF0.g, dielectricF0.b));
-    const float3 diffuseAlbedo = albedo.rgb * (1.0f - metallic) * (1.0f - maxDielectricF0);
+    const float3 diffuseBase = albedo.rgb * (1.0f - metallic);
 
     ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
     const float3 toCam = scene.cameraPos.xyz - input.worldPos;
@@ -429,7 +692,7 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
     const float3 specular = (NDF * V * F) * energyCompensation;
 
     const float3 kD = saturate(1.0f - F);
-    const float3 diffuse = kD * diffuseAlbedo / 3.14159265f;
+    const float3 diffuse = kD * diffuseBase / 3.14159265f;
 
     const float3 sunRadiance = float3(1.0f, 0.96f, 0.90f) * 2.2f;
     const float3 directLight = (diffuse + specular) * sunRadiance * ndotl;
@@ -441,8 +704,8 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
     const float3 FmsEms = FssEss * Favg / max(1.0f - Favg * Ems, 1e-4f) * Ems;
     const float3 kS_env = FssEss + FmsEms;
     const float3 kD_env = saturate(1.0f - kS_env);
-    const float3 ambient = (kD_env * diffuseAlbedo + kS_env) * ambientEnv;
+    const float3 ambient = (kD_env * diffuseBase + kS_env) * ambientEnv;
 
     const float3 litColor = directLight + ambient + emissive;
-    return float4(litColor, outAlpha);
+    return float4(max(litColor, 0.0f), outAlpha);
 }

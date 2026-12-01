@@ -4,6 +4,7 @@
 #include <fastgltf/types.hpp>
 #include <wrl/client.h>
 
+#include <array>
 #include <cstdint>
 #include <unordered_map>
 
@@ -29,7 +30,6 @@ public:
     [[nodiscard]] uint32_t GetDefaultAnisoWrapIndex() const noexcept { return m_defaultAnisoWrapIndex; }
     [[nodiscard]] uint32_t GetDefaultLinearClampIndex() const noexcept { return m_defaultLinearClampIndex; }
 
-private:
     struct SamplerKey {
         D3D12_FILTER filter = D3D12_FILTER_ANISOTROPIC;
         D3D12_TEXTURE_ADDRESS_MODE addressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -40,6 +40,7 @@ private:
         uint32_t minLodBits = 0;
         uint32_t maxLodBits = 0;
         D3D12_COMPARISON_FUNC comparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        std::array<uint32_t, 4> borderColorBits = { 0, 0, 0, 0 };
 
         bool operator==(const SamplerKey& other) const noexcept = default;
     };
@@ -47,6 +48,10 @@ private:
     struct SamplerKeyHash {
         size_t operator()(const SamplerKey& key) const noexcept;
     };
+
+    [[nodiscard]] static SamplerKey MakeSamplerKey(const D3D12_SAMPLER_DESC& desc) noexcept;
+
+private:
 
     ID3D12Device16* m_device = nullptr;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_samplerHeap;

@@ -21,9 +21,10 @@ class ScratchImage;
 struct TexMetadata;
 } // namespace DirectX
 
-enum class TextureColorSpace : uint8_t {
-    Srgb = 0,
-    Linear = 1,
+enum class TextureUsage : uint8_t {
+    Color = 0,      // sRGB color (albedo, emissive, specularColor) -> BC7_UNORM_SRGB
+    LinearData = 1, // Linear data (roughness/metallic, specular weight) -> BC7_UNORM
+    NormalMap = 2,  // 2-channel tangent-space normal map -> BC5_UNORM
 };
 
 class TextureManager final {
@@ -43,14 +44,14 @@ public:
     [[nodiscard]] uint32_t LoadFromFile(
         Dx12Context& dx12,
         const std::filesystem::path& filePath,
-        TextureColorSpace colorSpace,
+        TextureUsage usage,
         uint32_t fallbackOverride = UINT32_MAX);
 
     [[nodiscard]] uint32_t LoadFromMemory(
         Dx12Context& dx12,
         std::span<const std::byte> bytes,
         std::string_view cacheKey,
-        TextureColorSpace colorSpace,
+        TextureUsage usage,
         uint32_t fallbackOverride = UINT32_MAX);
 
     [[nodiscard]] static bool LoadRgba8Mip0FromFile(
@@ -63,7 +64,7 @@ public:
 
     [[nodiscard]] static bool PrepareConvertedImage(
         DirectX::ScratchImage& rgba8Mip0Image,
-        TextureColorSpace colorSpace,
+        TextureUsage usage,
         bool compressToBc,
         bool hasAlpha,
         DirectX::ScratchImage& outPreparedImage);
@@ -71,7 +72,7 @@ public:
     [[nodiscard]] uint32_t RegisterPreparedImage(
         Dx12Context& dx12,
         const DirectX::ScratchImage& preparedImage,
-        TextureColorSpace colorSpace,
+        TextureUsage usage,
         std::string_view cacheKey,
         const wchar_t* debugName,
         uint32_t fallbackOverride = UINT32_MAX);
@@ -106,7 +107,7 @@ private:
         Dx12Context& dx12,
         DirectX::ScratchImage& scratchImage,
         DirectX::TexMetadata& metadata,
-        TextureColorSpace colorSpace,
+        TextureUsage usage,
         uint32_t fallbackIdx,
         const std::string& cacheLookupKey,
         const wchar_t* debugName);

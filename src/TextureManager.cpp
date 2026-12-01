@@ -81,12 +81,61 @@ std::string PathToUtf8(const std::filesystem::path& path) {
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
-std::string MakeCacheKey(std::string_view baseKey, TextureColorSpace colorSpace) {
+std::string MakeCacheKey(std::string_view baseKey, TextureUsage usage) {
     std::string key;
     key.reserve(baseKey.size() + 8);
-    key.append(colorSpace == TextureColorSpace::Srgb ? "srgb:" : "lin:");
+    switch (usage) {
+    case TextureUsage::Color:      key.append("srgb:"); break;
+    case TextureUsage::LinearData: key.append("lin:"); break;
+    case TextureUsage::NormalMap:  key.append("nrm:"); break;
+    }
     key.append(baseKey);
     return key;
+}
+
+uint32_t GetDefaultFallbackForUsage(const TextureManager& mgr, TextureUsage usage) noexcept {
+    switch (usage) {
+    case TextureUsage::Color:      return mgr.GetDefaultWhiteSrgbIndex();
+    case TextureUsage::NormalMap:  return mgr.GetDefaultFlatNormalIndex();
+    case TextureUsage::LinearData:
+    default:                       return mgr.GetDefaultWhiteLinearIndex();
+    }
+}
+
+HRESULT LoadScratchFromFile(
+    const std::filesystem::path& filePath,
+    DirectX::TexMetadata& outMetadata,
+    DirectX::ScratchImage& outImage) {
+    const bool isDds = FileHasDdsMagicBytes(filePath);
+    if (isDds) {
+        return DirectX::LoadFromDDSFile(filePath.c_str(), DirectX::DDS_FLAGS_NONE, &outMetadata, outImage);
+    }
+    return DirectX::LoadFromWICFile(
+        filePath.c_str(),
+        DirectX::WIC_FLAGS_FORCE_RGB | DirectX::WIC_FLAGS_IGNORE_SRGB,
+        &outMetadata,
+        outImage);
+}
+
+HRESULT LoadScratchFromMemory(
+    std::span<const std::byte> bytes,
+    DirectX::TexMetadata& outMetadata,
+    DirectX::ScratchImage& outImage) {
+    const bool isDds = HasDdsMagicBytes(bytes);
+    if (isDds) {
+        return DirectX::LoadFromDDSMemory(
+            bytes.data(),
+            bytes.size(),
+            DirectX::DDS_FLAGS_NONE,
+            &outMetadata,
+            outImage);
+    }
+    return DirectX::LoadFromWICMemory(
+        bytes.data(),
+        bytes.size(),
+        DirectX::WIC_FLAGS_FORCE_RGB | DirectX::WIC_FLAGS_IGNORE_SRGB,
+        &outMetadata,
+        outImage);
 }
 
 bool DecodeToRgba8Mip0(
@@ -116,22 +165,19 @@ bool DecodeToRgba8Mip0(
     }
 
     if (DirectX::IsCompressed(metadata.format)) {
-        const HRESULT hr = DirectX::Decompress(*mip0, DXGI_FORMAT_R8G8B8A8_UNORM, outImage);
-        return SUCCEEDED(hr);
+        return SUCCEEDED(DirectX::Decompress(*mip0, DXGI_FORMAT_R8G8B8A8_UNORM, outImage));
     }
 
     if (DirectX::MakeLinear(metadata.format) != DXGI_FORMAT_R8G8B8A8_UNORM) {
-        const HRESULT hr = DirectX::Convert(
+        return SUCCEEDED(DirectX::Convert(
             *mip0,
             DXGI_FORMAT_R8G8B8A8_UNORM,
             DirectX::TEX_FILTER_DEFAULT,
             DirectX::TEX_THRESHOLD_DEFAULT,
-            outImage);
-        return SUCCEEDED(hr);
+            outImage));
     }
 
-    const HRESULT initHr = outImage.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, mip0->width, mip0->height, 1, 1);
-    if (FAILED(initHr)) {
+    if (FAILED(outImage.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, mip0->width, mip0->height, 1, 1))) {
         return false;
     }
     const DirectX::Image* dstMip0 = outImage.GetImage(0, 0, 0);
@@ -297,7 +343,6 @@ bool FastCompressRgba8ToBc(
             return false;
         }
         if (srcMip->width < 4 || srcMip->height < 4 || (srcMip->width % 4) != 0 || (srcMip->height % 4) != 0) {
-            // Fall back to DirectXTex for tiny (<4x4) mip tail levels.
             DirectX::ScratchImage tailBc;
             if (FAILED(DirectX::Compress(*srcMip, bcFormat, DirectX::TEX_COMPRESS_DEFAULT, DirectX::TEX_THRESHOLD_DEFAULT, tailBc))) {
                 return false;
@@ -376,6 +421,9 @@ bool TextureManager::Initialize(Dx12Context& dx12) {
 
 void TextureManager::ClearSceneTextures(Dx12Context& dx12) {
     if (!m_sceneTextures.empty()) {
+        if (dx12.CanWaitForGpu()) {
+            static_cast<void>(dx12.WaitForGpu());
+        }
         static_cast<void>(dx12.GetGpuUploader().Flush());
     }
     for (auto& tex : m_sceneTextures) {
@@ -559,7 +607,7 @@ uint32_t TextureManager::FinalizeLoadedImage(
     Dx12Context& dx12,
     DirectX::ScratchImage& scratchImage,
     DirectX::TexMetadata& metadata,
-    TextureColorSpace colorSpace,
+    TextureUsage usage,
     uint32_t fallbackIdx,
     const std::string& cacheLookupKey,
     const wchar_t* debugName) {
@@ -602,7 +650,8 @@ uint32_t TextureManager::FinalizeLoadedImage(
         metadata = scratchImage.GetMetadata();
     }
 
-    const DXGI_FORMAT desiredFormat = (colorSpace == TextureColorSpace::Srgb)
+    const bool isSrgb = (usage == TextureUsage::Color);
+    const DXGI_FORMAT desiredFormat = isSrgb
         ? DirectX::MakeSRGB(metadata.format)
         : DirectX::MakeLinear(metadata.format);
     if (desiredFormat != metadata.format) {
@@ -630,6 +679,47 @@ uint32_t TextureManager::FinalizeLoadedImage(
         }
     }
 
+    // Compress uncompressed 8-bit textures to modern BC7 (Color/LinearData) or BC5 (NormalMap).
+    DirectX::ScratchImage compressedImage;
+    if (!DirectX::IsCompressed(metadata.format) &&
+        !IsFloatFormat(metadata.format) &&
+        !IsSnormFormat(metadata.format) &&
+        metadata.width >= 4 &&
+        metadata.height >= 4 &&
+        (metadata.width % 4) == 0 &&
+        (metadata.height % 4) == 0) {
+        DXGI_FORMAT targetBcFormat = DXGI_FORMAT_BC7_UNORM;
+        DWORD compressFlags = DirectX::TEX_COMPRESS_PARALLEL;
+        if (usage == TextureUsage::NormalMap) {
+            targetBcFormat = DXGI_FORMAT_BC5_UNORM;
+        } else if (usage == TextureUsage::Color) {
+            targetBcFormat = DXGI_FORMAT_BC7_UNORM_SRGB;
+            compressFlags |= DirectX::TEX_COMPRESS_BC7_QUICK;
+        } else {
+            targetBcFormat = DXGI_FORMAT_BC7_UNORM;
+            compressFlags |= DirectX::TEX_COMPRESS_BC7_QUICK;
+        }
+
+        const HRESULT compHr = DirectX::Compress(
+            activeImage->GetImages(),
+            activeImage->GetImageCount(),
+            metadata,
+            targetBcFormat,
+            static_cast<DirectX::TEX_COMPRESS_FLAGS>(compressFlags),
+            DirectX::TEX_THRESHOLD_DEFAULT,
+            compressedImage);
+        if (SUCCEEDED(compHr)) {
+            activeImage = &compressedImage;
+            metadata = compressedImage.GetMetadata();
+        } else {
+            std::fprintf(
+                stderr,
+                "[TEXTURE WARN] DirectX::Compress to format %d failed (0x%08lX); uploading uncompressed.\n",
+                static_cast<int>(targetBcFormat),
+                static_cast<unsigned long>(compHr));
+        }
+    }
+
     GpuTexture tex{};
     if (!UploadScratchImage(dx12, *activeImage, metadata, debugName, tex)) {
         return fallbackIdx;
@@ -649,11 +739,9 @@ uint32_t TextureManager::FinalizeLoadedImage(
 uint32_t TextureManager::LoadFromFile(
     Dx12Context& dx12,
     const std::filesystem::path& filePath,
-    TextureColorSpace colorSpace,
+    TextureUsage usage,
     uint32_t fallbackOverride) {
-    const uint32_t defaultFallback = (colorSpace == TextureColorSpace::Srgb)
-        ? GetDefaultWhiteSrgbIndex()
-        : GetDefaultWhiteLinearIndex();
+    const uint32_t defaultFallback = GetDefaultFallbackForUsage(*this, usage);
     const uint32_t fallbackIdx = (fallbackOverride != UINT32_MAX) ? fallbackOverride : defaultFallback;
 
     if (!m_initialized || filePath.empty()) {
@@ -663,7 +751,7 @@ uint32_t TextureManager::LoadFromFile(
     std::error_code ec;
     const std::filesystem::path canonical = std::filesystem::weakly_canonical(filePath, ec);
     const std::string keyBase = PathToUtf8(ec ? filePath : canonical);
-    const std::string cacheKey = MakeCacheKey(keyBase, colorSpace);
+    const std::string cacheKey = MakeCacheKey(keyBase, usage);
     if (const auto it = m_cache.find(cacheKey); it != m_cache.end()) {
         return it->second;
     }
@@ -673,20 +761,9 @@ uint32_t TextureManager::LoadFromFile(
         return fallbackIdx;
     }
 
-    const bool isDds = FileHasDdsMagicBytes(filePath);
     DirectX::TexMetadata metadata{};
     DirectX::ScratchImage scratchImage;
-    HRESULT hr = E_FAIL;
-
-    if (isDds) {
-        hr = DirectX::LoadFromDDSFile(filePath.c_str(), DirectX::DDS_FLAGS_NONE, &metadata, scratchImage);
-    } else {
-        hr = DirectX::LoadFromWICFile(
-            filePath.c_str(),
-            DirectX::WIC_FLAGS_FORCE_RGB | DirectX::WIC_FLAGS_IGNORE_SRGB,
-            &metadata,
-            scratchImage);
-    }
+    const HRESULT hr = LoadScratchFromFile(filePath, metadata, scratchImage);
 
     if (FAILED(hr)) {
         std::fprintf(
@@ -702,7 +779,7 @@ uint32_t TextureManager::LoadFromFile(
         dx12,
         scratchImage,
         metadata,
-        colorSpace,
+        usage,
         fallbackIdx,
         cacheKey,
         wName.empty() ? L"SceneTextureFile" : wName.c_str());
@@ -712,44 +789,25 @@ uint32_t TextureManager::LoadFromMemory(
     Dx12Context& dx12,
     std::span<const std::byte> bytes,
     std::string_view cacheKey,
-    TextureColorSpace colorSpace,
+    TextureUsage usage,
     uint32_t fallbackOverride) {
-    const uint32_t defaultFallback = (colorSpace == TextureColorSpace::Srgb)
-        ? GetDefaultWhiteSrgbIndex()
-        : GetDefaultWhiteLinearIndex();
+    const uint32_t defaultFallback = GetDefaultFallbackForUsage(*this, usage);
     const uint32_t fallbackIdx = (fallbackOverride != UINT32_MAX) ? fallbackOverride : defaultFallback;
 
     if (!m_initialized || bytes.empty()) {
         return fallbackIdx;
     }
 
-    const std::string fullCacheKey = cacheKey.empty() ? std::string{} : MakeCacheKey(cacheKey, colorSpace);
+    const std::string fullCacheKey = cacheKey.empty() ? std::string{} : MakeCacheKey(cacheKey, usage);
     if (!fullCacheKey.empty()) {
         if (const auto it = m_cache.find(fullCacheKey); it != m_cache.end()) {
             return it->second;
         }
     }
 
-    const bool isDds = HasDdsMagicBytes(bytes);
     DirectX::TexMetadata metadata{};
     DirectX::ScratchImage scratchImage;
-    HRESULT hr = E_FAIL;
-
-    if (isDds) {
-        hr = DirectX::LoadFromDDSMemory(
-            bytes.data(),
-            bytes.size(),
-            DirectX::DDS_FLAGS_NONE,
-            &metadata,
-            scratchImage);
-    } else {
-        hr = DirectX::LoadFromWICMemory(
-            bytes.data(),
-            bytes.size(),
-            DirectX::WIC_FLAGS_FORCE_RGB | DirectX::WIC_FLAGS_IGNORE_SRGB,
-            &metadata,
-            scratchImage);
-    }
+    const HRESULT hr = LoadScratchFromMemory(bytes, metadata, scratchImage);
 
     if (FAILED(hr)) {
         const std::string_view keyForLog = cacheKey.empty() ? std::string_view("<unnamed>") : cacheKey;
@@ -766,7 +824,7 @@ uint32_t TextureManager::LoadFromMemory(
         dx12,
         scratchImage,
         metadata,
-        colorSpace,
+        usage,
         fallbackIdx,
         fullCacheKey,
         L"SceneTextureEmbedded");
@@ -780,17 +838,9 @@ bool TextureManager::LoadRgba8Mip0FromFile(
         return false;
     }
 
-    const bool isDds = FileHasDdsMagicBytes(filePath);
     DirectX::TexMetadata metadata{};
     DirectX::ScratchImage scratchImage;
-    const HRESULT hr = isDds
-        ? DirectX::LoadFromDDSFile(filePath.c_str(), DirectX::DDS_FLAGS_NONE, &metadata, scratchImage)
-        : DirectX::LoadFromWICFile(
-              filePath.c_str(),
-              DirectX::WIC_FLAGS_FORCE_RGB | DirectX::WIC_FLAGS_IGNORE_SRGB,
-              &metadata,
-              scratchImage);
-    if (FAILED(hr)) {
+    if (FAILED(LoadScratchFromFile(filePath, metadata, scratchImage))) {
         return false;
     }
     return DecodeToRgba8Mip0(scratchImage, metadata, outImage);
@@ -803,18 +853,9 @@ bool TextureManager::LoadRgba8Mip0FromMemory(
         return false;
     }
 
-    const bool isDds = HasDdsMagicBytes(bytes);
     DirectX::TexMetadata metadata{};
     DirectX::ScratchImage scratchImage;
-    const HRESULT hr = isDds
-        ? DirectX::LoadFromDDSMemory(bytes.data(), bytes.size(), DirectX::DDS_FLAGS_NONE, &metadata, scratchImage)
-        : DirectX::LoadFromWICMemory(
-              bytes.data(),
-              bytes.size(),
-              DirectX::WIC_FLAGS_FORCE_RGB | DirectX::WIC_FLAGS_IGNORE_SRGB,
-              &metadata,
-              scratchImage);
-    if (FAILED(hr)) {
+    if (FAILED(LoadScratchFromMemory(bytes, metadata, scratchImage))) {
         return false;
     }
     return DecodeToRgba8Mip0(scratchImage, metadata, outImage);
@@ -822,12 +863,13 @@ bool TextureManager::LoadRgba8Mip0FromMemory(
 
 bool TextureManager::PrepareConvertedImage(
     DirectX::ScratchImage& rgba8Mip0Image,
-    TextureColorSpace colorSpace,
+    TextureUsage usage,
     bool compressToBc,
     bool hasAlpha,
     DirectX::ScratchImage& outPreparedImage) {
     DirectX::TexMetadata metadata = rgba8Mip0Image.GetMetadata();
-    const DXGI_FORMAT desiredFormat = (colorSpace == TextureColorSpace::Srgb)
+    const bool isSrgb = (usage == TextureUsage::Color);
+    const DXGI_FORMAT desiredFormat = isSrgb
         ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
         : DXGI_FORMAT_R8G8B8A8_UNORM;
     if (metadata.format != desiredFormat && rgba8Mip0Image.OverrideFormat(desiredFormat)) {
@@ -857,12 +899,9 @@ bool TextureManager::PrepareConvertedImage(
         metadata.height >= 4 &&
         (metadata.width % 4 == 0) &&
         (metadata.height % 4 == 0)) {
-        DXGI_FORMAT bcFormat = DXGI_FORMAT_BC1_UNORM;
-        if (colorSpace == TextureColorSpace::Srgb) {
-            bcFormat = hasAlpha ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM_SRGB;
-        } else {
-            bcFormat = hasAlpha ? DXGI_FORMAT_BC3_UNORM : DXGI_FORMAT_BC1_UNORM;
-        }
+        const DXGI_FORMAT bcFormat = isSrgb
+            ? (hasAlpha ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM_SRGB)
+            : (hasAlpha ? DXGI_FORMAT_BC3_UNORM : DXGI_FORMAT_BC1_UNORM);
         if (FastCompressRgba8ToBc(*activeImage, bcFormat, outPreparedImage)) {
             return true;
         }
@@ -880,20 +919,18 @@ bool TextureManager::PrepareConvertedImage(
 uint32_t TextureManager::RegisterPreparedImage(
     Dx12Context& dx12,
     const DirectX::ScratchImage& preparedImage,
-    TextureColorSpace colorSpace,
+    TextureUsage usage,
     std::string_view cacheKey,
     const wchar_t* debugName,
     uint32_t fallbackOverride) {
-    const uint32_t defaultFallback = (colorSpace == TextureColorSpace::Srgb)
-        ? GetDefaultWhiteSrgbIndex()
-        : GetDefaultWhiteLinearIndex();
+    const uint32_t defaultFallback = GetDefaultFallbackForUsage(*this, usage);
     const uint32_t fallbackIdx = (fallbackOverride != UINT32_MAX) ? fallbackOverride : defaultFallback;
 
     if (!m_initialized) {
         return fallbackIdx;
     }
 
-    const std::string fullCacheKey = cacheKey.empty() ? std::string{} : MakeCacheKey(cacheKey, colorSpace);
+    const std::string fullCacheKey = cacheKey.empty() ? std::string{} : MakeCacheKey(cacheKey, usage);
     if (!fullCacheKey.empty()) {
         if (const auto it = m_cache.find(fullCacheKey); it != m_cache.end()) {
             return it->second;
