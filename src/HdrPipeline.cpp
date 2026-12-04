@@ -331,10 +331,9 @@ void HdrPipeline::BeginScenePass(
     commandList->OMSetRenderTargets(1, &hdrRtv, FALSE, &dsvHandle);
 }
 
-void HdrPipeline::ExecuteTonemapAndCopyToBackBuffer(
+void HdrPipeline::ExecuteTonemap(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
-    ID3D12Resource* backBuffer,
     bool bypassTonemap,
     float exposure) {
     const bool ldrFromUndefined = (m_ldrLayout == D3D12_BARRIER_LAYOUT_UNDEFINED);
@@ -399,7 +398,11 @@ void HdrPipeline::ExecuteTonemapAndCopyToBackBuffer(
     commandList->SetPipelineState(m_tonemapPipelineState.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &rootConstants, 0);
     commandList->Dispatch(ComputeThreadGroups(m_width), ComputeThreadGroups(m_height), 1);
+}
 
+void HdrPipeline::CopyLdrToBackBuffer(
+    ID3D12GraphicsCommandList10* commandList,
+    ID3D12Resource* backBuffer) {
     const D3D12_TEXTURE_BARRIER preCopyBarriers[2] = {
         {
             .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,

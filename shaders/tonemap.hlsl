@@ -43,6 +43,11 @@ float3 LinearToSrgb(float3 color) {
     return select(c <= 0.0031308f, lo, hi);
 }
 
+// Interleaved gradient noise (Jorge Jimenez) for 8-bit output dithering.
+float Dither01(float2 pixel) {
+    return frac(52.9829189f * frac(dot(pixel, float2(0.06711056f, 0.00583715f))));
+}
+
 [numthreads(8, 8, 1)]
 void CSMain(uint3 dtid : SV_DispatchThreadID) {
     if (dtid.x >= width || dtid.y >= height) {
@@ -57,5 +62,9 @@ void CSMain(uint3 dtid : SV_DispatchThreadID) {
         ? saturate(hdrColor)
         : ACESFitted(hdrColor * exposure);
 
-    ldrOutput[dtid.xy] = float4(LinearToSrgb(tonemapped), 1.0f);
+    // The LDR target is 8-bit, so dither in display space to break up banding in
+    // smooth sky gradients (and any other low-frequency ramps).
+    const float dither = (Dither01(float2(dtid.xy)) - 0.5f) * (1.0f / 255.0f);
+    const float3 displayColor = saturate(LinearToSrgb(tonemapped) + dither);
+    ldrOutput[dtid.xy] = float4(displayColor, 1.0f);
 }

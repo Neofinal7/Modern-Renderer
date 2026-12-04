@@ -1,5 +1,6 @@
 #include "Camera.hpp"
 #include "Dx12Context.hpp"
+#include "ViewModes.hpp"
 
 #include <Windows.h>
 #include <windowsx.h>
@@ -37,8 +38,11 @@ struct AppState {
     bool rightMouseDragging = false;
     int lastMouseX = 0;
     int lastMouseY = 0;
-    uint32_t shadingMode = 0;
+    uint32_t viewMode = 0;
     bool cullingEnabled = true;
+    bool showStatsOverlay = true;
+    float smoothedFps = 60.0f;
+    float smoothedCpuMs = 16.6f;
     bool running = true;
     int exitCode = 0;
 };
@@ -48,7 +52,7 @@ struct CliOptions {
     bool debugLayer = false;
     bool enableVSync = true;
     bool forceProcedural = false;
-    uint32_t shadingMode = 0;
+    uint32_t viewMode = 0;
     std::filesystem::path scenePath;
 };
 
@@ -188,7 +192,15 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (app) {
             UpdateKeyInput(*app, wParam, true);
             if (wParam == 'M' && (lParam & (1LL << 30)) == 0) {
-                app->shadingMode = (app->shadingMode + 1u) % 2u;
+                app->viewMode = (app->viewMode + 1u) % static_cast<uint32_t>(ViewMode::Count);
+                std::fprintf(stderr, "[VIEW] %s\n", GetViewModeName(app->viewMode));
+            }
+            if (wParam == 'V' && (lParam & (1LL << 30)) == 0) {
+                app->showStatsOverlay = !app->showStatsOverlay;
+            }
+            if (wParam >= '1' && wParam <= '8' && (lParam & (1LL << 30)) == 0) {
+                app->viewMode = static_cast<uint32_t>(wParam - '1');
+                std::fprintf(stderr, "[VIEW] %s\n", GetViewModeName(app->viewMode));
             }
             if (wParam == 'C' && (lParam & (1LL << 30)) == 0) {
                 app->cullingEnabled = !app->cullingEnabled;
@@ -253,6 +265,21 @@ bool ParseUnsignedInt(const wchar_t* valueStart, uint32_t& outValue) noexcept {
     return true;
 }
 
+bool ParseViewMode(const wchar_t* valueStart, uint32_t& outMode) noexcept {
+    if (!valueStart || valueStart[0] < L'0' || valueStart[0] > L'9') {
+        return false;
+    }
+    wchar_t* endPtr = nullptr;
+    errno = 0;
+    const unsigned long parsed = std::wcstoul(valueStart, &endPtr, 10);
+    if (endPtr == valueStart || *endPtr != L'\0' || errno == ERANGE ||
+        parsed >= static_cast<unsigned long>(ViewMode::Count)) {
+        return false;
+    }
+    outMode = static_cast<uint32_t>(parsed);
+    return true;
+}
+
 bool ParseCliArgs(CliOptions& outOptions) {
     outOptions.debugLayer = Dx12Context::kDefaultDebugLayer;
 
@@ -272,7 +299,15 @@ bool ParseCliArgs(CliOptions& outOptions) {
         } else if (arg == L"--procedural") {
             outOptions.forceProcedural = true;
         } else if (arg == L"--meshlet-colors") {
-            outOptions.shadingMode = 1;
+            outOptions.viewMode = static_cast<uint32_t>(ViewMode::MeshletColors);
+        } else if (arg == L"--view-mode") {
+            if (i + 1 >= argc || !ParseViewMode(argv[i + 1], outOptions.viewMode)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --view-mode (0-%u).\n",
+                    static_cast<uint32_t>(ViewMode::Count) - 1u);
+                ok = false;
+                break;
+            }
+            ++i;
         } else if (arg == L"--frames") {
             if (i + 1 >= argc || !ParseUnsignedInt(argv[i + 1], outOptions.maxFrames)) {
                 std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --frames.\n");
@@ -377,7 +412,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     AdjustWindowRectEx(&windowRect, WS_OVERLAPPEDWINDOW, FALSE, 0);
 
     AppState app{};
-    app.shadingMode = cli.shadingMode;
+    app.viewMode = cli.viewMode;
 
     HWND hwnd = CreateWindowExW(
         0,
@@ -438,6 +473,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     QueryPerformanceCounter(&prevCounter);
 
     uint32_t renderedFrames = 0;
+    float titleUpdateTimer = 0.0f;
 
     MSG msg{};
     while (app.running) {
@@ -462,10 +498,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
 
         LARGE_INTEGER nowCounter{};
         QueryPerformanceCounter(&nowCounter);
-        const float deltaSeconds = std::min(
-            0.1f,
-            static_cast<float>(nowCounter.QuadPart - prevCounter.QuadPart) / static_cast<float>(freq.QuadPart));
+        const float frameSeconds = static_cast<float>(nowCounter.QuadPart - prevCounter.QuadPart) /
+            static_cast<float>(freq.QuadPart);
+        const float deltaSeconds = std::min(0.1f, frameSeconds);
         prevCounter = nowCounter;
+
+        const float frameMs = frameSeconds * 1000.0f;
+        app.smoothedCpuMs = app.smoothedCpuMs + (frameMs - app.smoothedCpuMs) * 0.05f;
+        app.smoothedFps = (app.smoothedCpuMs > 1e-4f) ? 1000.0f / app.smoothedCpuMs : 0.0f;
+
+        titleUpdateTimer += frameSeconds;
+        if (titleUpdateTimer >= 0.25f) {
+            titleUpdateTimer = 0.0f;
+            wchar_t title[256];
+            swprintf_s(
+                title,
+                L"Modern Renderer (DX12 Agility 1.620.1 | SM 6.9 | Meshlet Pipeline) | %.0f FPS | %hs",
+                app.smoothedFps,
+                GetViewModeName(app.viewMode));
+            SetWindowTextW(hwnd, title);
+        }
 
         app.camera.Update(deltaSeconds, app.input);
 
@@ -480,12 +532,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
                 SunLightSettings::kMaxElevationRadians);
         }
 
+        const FrameDebugOptions debugOptions{
+            .viewMode = app.viewMode,
+            .cullingEnabled = app.cullingEnabled,
+            .showStatsOverlay = app.showStatsOverlay,
+            .cpuFrameMs = app.smoothedCpuMs,
+            .fps = app.smoothedFps,
+        };
+
         bool frameRendered = false;
         if (!app.dx12.RenderFrame(
                 app.camera,
                 &frameRendered,
-                app.shadingMode,
-                app.cullingEnabled,
+                debugOptions,
                 app.sunSettings,
                 app.cameraExposure)) {
             app.exitCode = 1;

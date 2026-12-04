@@ -1,7 +1,6 @@
 #pragma once
 
 #include <DirectXMath.h>
-#include <DirectXPackedVector.h>
 #include <D3D12MemAlloc.h>
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -20,10 +19,10 @@ struct MeshletVertex {
     uint32_t posZAndFlags;  // low 16 bits: UNORM16 z in local AABB
     uint32_t packedNormal;  // octahedral SNORM16x2
     uint32_t packedTangent; // octahedral 15-bit x, 15-bit y, bit 30 = tangent.w sign
-    uint32_t packedUv0;     // float16_t2
-    uint32_t packedUv1;     // float16_t2
+    DirectX::XMFLOAT2 uv0;  // full precision: tiled scene UVs exceed float16 exactness
+    DirectX::XMFLOAT2 uv1;  // full precision
 };
-static_assert(sizeof(MeshletVertex) == 24, "MeshletVertex must stay tightly packed (24 bytes).");
+static_assert(sizeof(MeshletVertex) == 32, "MeshletVertex must stay tightly packed (32 bytes).");
 
 enum MaterialFlags : uint32_t {
     kMaterialFlagNone             = 0u,
@@ -121,7 +120,7 @@ struct MeshletRootConstants {
     uint32_t meshletVerticesSrvIndex;
     uint32_t meshletTrianglesSrvIndex;
     uint32_t meshletCount;
-    uint32_t shadingMode;
+    uint32_t viewMode;
     uint32_t materialsSrvIndex;
     uint32_t meshletOffset;
     uint32_t cullingEnabled;
@@ -150,19 +149,19 @@ public:
     void Render(
         ID3D12GraphicsCommandList10* commandList,
         uint32_t sceneCbvIndex,
-        uint32_t shadingMode = 0,
+        uint32_t viewMode = 0,
         bool cullingEnabled = true) const;
 
     void RenderOpaqueAndAlphaMask(
         ID3D12GraphicsCommandList10* commandList,
         uint32_t sceneCbvIndex,
-        uint32_t shadingMode = 0,
+        uint32_t viewMode = 0,
         bool cullingEnabled = true) const;
 
     void RenderAlphaBlend(
         ID3D12GraphicsCommandList10* commandList,
         uint32_t sceneCbvIndex,
-        uint32_t shadingMode = 0,
+        uint32_t viewMode = 0,
         bool cullingEnabled = true) const;
 
     [[nodiscard]] DirectX::XMFLOAT3 GetBoundsCenter() const noexcept { return m_boundsCenter; }
@@ -173,14 +172,11 @@ public:
     [[nodiscard]] uint32_t GetOpaqueMeshletCount() const noexcept { return m_opaqueMeshletCount; }
     [[nodiscard]] uint32_t GetAlphaMaskMeshletCount() const noexcept { return m_alphaMaskMeshletCount; }
     [[nodiscard]] uint32_t GetAlphaBlendMeshletCount() const noexcept { return m_alphaBlendMeshletCount; }
+    [[nodiscard]] uint32_t GetInstanceCount() const noexcept { return m_instanceCount; }
+    [[nodiscard]] uint32_t GetUniqueMeshletCount() const noexcept { return m_uniqueMeshletCount; }
+    [[nodiscard]] uint64_t GetTotalTriangleCount() const noexcept { return m_totalTriangleCount; }
 
     // Shared production vertex packing & bounds helpers (used by both scene builder and unit tests).
-    [[nodiscard]] static inline uint32_t PackHalf2(const DirectX::XMFLOAT2& v) noexcept {
-        const uint16_t hx = DirectX::PackedVector::XMConvertFloatToHalf(v.x);
-        const uint16_t hy = DirectX::PackedVector::XMConvertFloatToHalf(v.y);
-        return static_cast<uint32_t>(hx) | (static_cast<uint32_t>(hy) << 16u);
-    }
-
     static inline void EncodeOctahedral(const DirectX::XMFLOAT3& dir, float& outX, float& outY) noexcept {
         const float lenSq = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z;
         float nx = 0.0f;
@@ -245,8 +241,8 @@ public:
             .posZAndFlags = static_cast<uint32_t>(qz),
             .packedNormal = PackOctahedralNormal(normal),
             .packedTangent = PackOctahedralTangent(tangent),
-            .packedUv0 = PackHalf2(uv0),
-            .packedUv1 = PackHalf2(uv1),
+            .uv0 = uv0,
+            .uv1 = uv1,
         };
     }
 
@@ -329,6 +325,7 @@ private:
         uint32_t opaqueMeshletCount = 0;
         uint32_t alphaMaskMeshletCount = 0;
         uint32_t alphaBlendMeshletCount = 0;
+        uint64_t totalTriangleCount = 0;
     };
 
     [[nodiscard]] static bool LoadGltfScene(
@@ -346,7 +343,7 @@ private:
         uint32_t offset,
         uint32_t count,
         uint32_t sceneCbvIndex,
-        uint32_t shadingMode,
+        uint32_t viewMode,
         bool cullingEnabled) const;
 
     struct GpuBuffer {
@@ -372,4 +369,7 @@ private:
     uint32_t m_opaqueMeshletCount = 0;
     uint32_t m_alphaMaskMeshletCount = 0;
     uint32_t m_alphaBlendMeshletCount = 0;
+    uint32_t m_instanceCount = 0;
+    uint32_t m_uniqueMeshletCount = 0;
+    uint64_t m_totalTriangleCount = 0;
 };

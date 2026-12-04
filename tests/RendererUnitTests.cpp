@@ -6,7 +6,6 @@
 #include "SunAtmosphere.hpp"
 
 #include <DirectXMath.h>
-#include <DirectXPackedVector.h>
 
 #include <algorithm>
 #include <array>
@@ -31,7 +30,7 @@ namespace {
 // -----------------------------------------------------------------------------
 // 1. Production Struct Layouts & Vertex Packing Round-Trip Tests
 // -----------------------------------------------------------------------------
-static_assert(sizeof(MeshletVertex) == 24);
+static_assert(sizeof(MeshletVertex) == 32);
 static_assert(sizeof(MaterialData) == 128);
 static_assert(sizeof(GpuMeshlet) == 20);
 static_assert(sizeof(GpuMeshletBounds) == 48);
@@ -81,13 +80,6 @@ DirectX::XMFLOAT4 UnpackTangentHlsl(uint32_t packed) noexcept {
     return DirectX::XMFLOAT4{ t.x, t.y, t.z, w };
 }
 
-DirectX::XMFLOAT2 UnpackHalf2Hlsl(uint32_t packed) noexcept {
-    return DirectX::XMFLOAT2{
-        DirectX::PackedVector::XMConvertHalfToFloat(static_cast<uint16_t>(packed & 0xFFFFu)),
-        DirectX::PackedVector::XMConvertHalfToFloat(static_cast<uint16_t>((packed >> 16u) & 0xFFFFu)),
-    };
-}
-
 void TestProductionVertexPacking() {
     const std::vector<DirectX::XMFLOAT3> positions = {
         { -12.5f, 0.25f, -3.0f },
@@ -106,8 +98,10 @@ void TestProductionVertexPacking() {
         { -1, -1, 1 }, { -1, 1, -1 }, { 1, -1, -1 }, { -1, -1, -1 },
     } };
 
-    const DirectX::XMFLOAT2 uv0{ 0.375f, 0.8125f };
-    const DirectX::XMFLOAT2 uv1{ -1.25f, 2.5f };
+    // Tiled scene UVs can be large; float16 would quantize away the fractional
+    // part (e.g. 53768.98 -> 53760), breaking both texturing and the UV checker.
+    const DirectX::XMFLOAT2 uv0{ 53768.98f, -23371.19f };
+    const DirectX::XMFLOAT2 uv1{ 333.366f, 0.8125f };
 
     for (const auto& pos : positions) {
         for (DirectX::XMFLOAT3 d : dirs) {
@@ -134,10 +128,10 @@ void TestProductionVertexPacking() {
                 CHECK(dotT > 0.99995f);
                 CHECK(dt.w == sign);
 
-                const DirectX::XMFLOAT2 duv0 = UnpackHalf2Hlsl(packed.packedUv0);
-                const DirectX::XMFLOAT2 duv1 = UnpackHalf2Hlsl(packed.packedUv1);
-                CHECK(std::abs(duv0.x - uv0.x) < 1e-3f && std::abs(duv0.y - uv0.y) < 1e-3f);
-                CHECK(std::abs(duv1.x - uv1.x) < 1e-3f && std::abs(duv1.y - uv1.y) < 1e-3f);
+                const DirectX::XMFLOAT2 duv0 = packed.uv0;
+                const DirectX::XMFLOAT2 duv1 = packed.uv1;
+                CHECK(std::abs(duv0.x - uv0.x) < 1e-6f && std::abs(duv0.y - uv0.y) < 1e-6f);
+                CHECK(std::abs(duv1.x - uv1.x) < 1e-6f && std::abs(duv1.y - uv1.y) < 1e-6f);
             }
         }
     }

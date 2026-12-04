@@ -1,6 +1,8 @@
 #pragma once
 
+#include "DebugOverlay.hpp"
 #include "DepthBuffer.hpp"
+#include "GpuProfiler.hpp"
 #include "GpuUploader.hpp"
 #include "HdrPipeline.hpp"
 #include "MeshletScene.hpp"
@@ -8,6 +10,7 @@
 #include "SceneConstants.hpp"
 #include "SunAtmosphere.hpp"
 #include "TextureManager.hpp"
+#include "ViewModes.hpp"
 
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -19,9 +22,18 @@
 #include <bitset>
 #include <cstdint>
 #include <filesystem>
+#include <string>
 #include <vector>
 
 class Camera;
+
+struct FrameDebugOptions {
+    uint32_t viewMode = 0;
+    bool cullingEnabled = true;
+    bool showStatsOverlay = true;
+    float cpuFrameMs = 0.0f;
+    float fps = 0.0f;
+};
 
 static_assert(D3D12_SDK_VERSION == 620,
     "Must build against DirectX 12 Agility SDK 1.620.1 (D3D12_SDK_VERSION == 620).");
@@ -66,8 +78,7 @@ public:
     [[nodiscard]] bool RenderFrame(
         const Camera& camera,
         bool* outRendered = nullptr,
-        uint32_t shadingMode = 0,
-        bool cullingEnabled = true,
+        const FrameDebugOptions& debugOptions = {},
         const SunLightSettings& sunSettings = {},
         const PhysicalCameraExposure& cameraExposure = {});
 
@@ -86,6 +97,7 @@ public:
     [[nodiscard]] SamplerManager& GetSamplerManager() noexcept { return m_samplerManager; }
     [[nodiscard]] TextureManager& GetTextureManager() noexcept { return m_textureManager; }
     [[nodiscard]] const MeshletScene& GetMeshletScene() const noexcept { return m_meshletScene; }
+    [[nodiscard]] const std::string& GetAdapterName() const noexcept { return m_adapterName; }
     [[nodiscard]] bool CanWaitForGpu() const noexcept { return m_commandQueue && m_fence && m_fenceEvent; }
     [[nodiscard]] bool WaitForGpu();
 
@@ -120,6 +132,7 @@ private:
 
     Microsoft::WRL::ComPtr<IDXGIFactory7> m_factory;
     Microsoft::WRL::ComPtr<IDXGIAdapter1> m_adapter;
+    std::string m_adapterName;
     Microsoft::WRL::ComPtr<ID3D12Device16> m_device;
     Microsoft::WRL::ComPtr<D3D12MA::Allocator> m_allocator;
     Microsoft::WRL::ComPtr<ID3D12InfoQueue1> m_infoQueue;
@@ -152,6 +165,8 @@ private:
     SceneConstants m_sceneConstants;
     SunAtmosphere m_sunAtmosphere;
     MeshletScene m_meshletScene;
+    GpuProfiler m_gpuProfiler;
+    DebugOverlay m_debugOverlay;
 
     Microsoft::WRL::ComPtr<ID3D12Fence> m_fence;
     HANDLE m_fenceEvent = nullptr;

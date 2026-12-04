@@ -1174,6 +1174,9 @@ bool MeshletScene::Initialize(Dx12Context& dx12, const std::filesystem::path& sc
     m_opaqueMeshletCount = built.opaqueMeshletCount;
     m_alphaMaskMeshletCount = built.alphaMaskMeshletCount;
     m_alphaBlendMeshletCount = built.alphaBlendMeshletCount;
+    m_instanceCount = static_cast<uint32_t>(built.instances.size());
+    m_uniqueMeshletCount = static_cast<uint32_t>(built.meshlets.size());
+    m_totalTriangleCount = built.totalTriangleCount;
 
     std::fprintf(
         stderr,
@@ -1229,6 +1232,9 @@ void MeshletScene::Shutdown(Dx12Context& dx12) {
     m_opaqueMeshletCount = 0;
     m_alphaMaskMeshletCount = 0;
     m_alphaBlendMeshletCount = 0;
+    m_instanceCount = 0;
+    m_uniqueMeshletCount = 0;
+    m_totalTriangleCount = 0;
 }
 
 void MeshletScene::DispatchPass(
@@ -1237,7 +1243,7 @@ void MeshletScene::DispatchPass(
     uint32_t offset,
     uint32_t count,
     uint32_t sceneCbvIndex,
-    uint32_t shadingMode,
+    uint32_t viewMode,
     bool cullingEnabled) const {
     if (!pso || count == 0) {
         return;
@@ -1258,7 +1264,7 @@ void MeshletScene::DispatchPass(
             .meshletVerticesSrvIndex = m_meshletVerticesBuffer.srvIndex,
             .meshletTrianglesSrvIndex = m_meshletTrianglesBuffer.srvIndex,
             .meshletCount = chunk,
-            .shadingMode = shadingMode,
+            .viewMode = viewMode,
             .materialsSrvIndex = m_materialsBuffer.srvIndex,
             .meshletOffset = currentOffset,
             .cullingEnabled = cullingEnabled ? 1u : 0u,
@@ -1279,38 +1285,38 @@ void MeshletScene::DispatchPass(
 void MeshletScene::RenderOpaqueAndAlphaMask(
     ID3D12GraphicsCommandList10* commandList,
     uint32_t sceneCbvIndex,
-    uint32_t shadingMode,
+    uint32_t viewMode,
     bool cullingEnabled) const {
     if (!m_opaquePipelineState && !m_alphaMaskPipelineState) {
         return;
     }
 
     uint32_t offset = 0u;
-    DispatchPass(commandList, m_opaquePipelineState.Get(), offset, m_opaqueMeshletCount, sceneCbvIndex, shadingMode, cullingEnabled);
+    DispatchPass(commandList, m_opaquePipelineState.Get(), offset, m_opaqueMeshletCount, sceneCbvIndex, viewMode, cullingEnabled);
     offset += m_opaqueMeshletCount;
-    DispatchPass(commandList, m_alphaMaskPipelineState.Get(), offset, m_alphaMaskMeshletCount, sceneCbvIndex, shadingMode, cullingEnabled);
+    DispatchPass(commandList, m_alphaMaskPipelineState.Get(), offset, m_alphaMaskMeshletCount, sceneCbvIndex, viewMode, cullingEnabled);
 }
 
 void MeshletScene::RenderAlphaBlend(
     ID3D12GraphicsCommandList10* commandList,
     uint32_t sceneCbvIndex,
-    uint32_t shadingMode,
+    uint32_t viewMode,
     bool cullingEnabled) const {
     if (!m_alphaBlendPipelineState) {
         return;
     }
 
     const uint32_t offset = m_opaqueMeshletCount + m_alphaMaskMeshletCount;
-    DispatchPass(commandList, m_alphaBlendPipelineState.Get(), offset, m_alphaBlendMeshletCount, sceneCbvIndex, shadingMode, cullingEnabled);
+    DispatchPass(commandList, m_alphaBlendPipelineState.Get(), offset, m_alphaBlendMeshletCount, sceneCbvIndex, viewMode, cullingEnabled);
 }
 
 void MeshletScene::Render(
     ID3D12GraphicsCommandList10* commandList,
     uint32_t sceneCbvIndex,
-    uint32_t shadingMode,
+    uint32_t viewMode,
     bool cullingEnabled) const {
-    RenderOpaqueAndAlphaMask(commandList, sceneCbvIndex, shadingMode, cullingEnabled);
-    RenderAlphaBlend(commandList, sceneCbvIndex, shadingMode, cullingEnabled);
+    RenderOpaqueAndAlphaMask(commandList, sceneCbvIndex, viewMode, cullingEnabled);
+    RenderAlphaBlend(commandList, sceneCbvIndex, viewMode, cullingEnabled);
 }
 
 bool MeshletScene::LoadGltfScene(
@@ -2128,6 +2134,7 @@ MeshletScene::BuiltMeshletData MeshletScene::BuildMeshlets(const CpuSceneData& c
                 .meshletIndex = range.offset + m,
                 .instanceIndex = gpuInstIdx,
             });
+            result.totalTriangleCount += result.meshlets[range.offset + m].triangleCount;
         }
     }
 
