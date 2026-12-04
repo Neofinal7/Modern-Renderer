@@ -146,10 +146,14 @@ add_executable(ModernRenderer WIN32
     src/main.cpp
     src/Camera.hpp
     src/Camera.cpp
+    src/DebugOverlay.hpp
+    src/DebugOverlay.cpp
     src/DepthBuffer.hpp
     src/DepthBuffer.cpp
     src/Dx12Context.hpp
     src/Dx12Context.cpp
+    src/GpuProfiler.hpp
+    src/GpuProfiler.cpp
     src/GpuUploader.hpp
     src/GpuUploader.cpp
     src/HdrPipeline.hpp
@@ -164,8 +168,10 @@ add_executable(ModernRenderer WIN32
     src/SunAtmosphere.cpp
     src/TextureManager.hpp
     src/TextureManager.cpp
+    src/ViewModes.hpp
     shaders/scene_constants.hlsli
     shaders/atmosphere_common.hlsli
+    shaders/debug_overlay.hlsl
     shaders/meshlet.hlsl
     shaders/sky_sun.hlsl
     shaders/tonemap.hlsl
@@ -221,6 +227,7 @@ set_source_files_properties(shaders/meshlet.hlsl PROPERTIES VS_TOOL_OVERRIDE "No
 set_source_files_properties(shaders/sky_sun.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/tonemap.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/transmittance_lut.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/debug_overlay.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 
 set(SCENE_CONSTANTS_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene_constants.hlsli")
 set(ATMOSPHERE_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/atmosphere_common.hlsli")
@@ -228,6 +235,7 @@ set(MESHLET_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/meshlet.hlsl")
 set(SKY_SUN_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sky_sun.hlsl")
 set(TONEMAP_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/tonemap.hlsl")
 set(TRANSMITTANCE_LUT_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/transmittance_lut.hlsl")
+set(DEBUG_OVERLAY_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/debug_overlay.hlsl")
 set(SHADER_STAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>")
 set(MESHLET_AS_DXIL "${SHADER_STAGE_DIR}/meshlet.as.dxil")
 set(MESHLET_MS_DXIL "${SHADER_STAGE_DIR}/meshlet.ms.dxil")
@@ -238,6 +246,7 @@ set(SKY_SUN_MS_DXIL "${SHADER_STAGE_DIR}/sky_sun.ms.dxil")
 set(SKY_SUN_PS_DXIL "${SHADER_STAGE_DIR}/sky_sun.ps.dxil")
 set(TONEMAP_CS_DXIL "${SHADER_STAGE_DIR}/tonemap.cs.dxil")
 set(TRANSMITTANCE_LUT_CS_DXIL "${SHADER_STAGE_DIR}/transmittance_lut.cs.dxil")
+set(DEBUG_OVERLAY_CS_DXIL "${SHADER_STAGE_DIR}/debug_overlay.cs.dxil")
 
 set(DXC_COMMON_FLAGS
     -WX
@@ -322,6 +331,15 @@ add_custom_command(
 )
 
 add_custom_command(
+    OUTPUT "${DEBUG_OVERLAY_CS_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E CSMain ${DXC_COMMON_FLAGS} -Fo "${DEBUG_OVERLAY_CS_DXIL}" "${DEBUG_OVERLAY_SHADER_SOURCE}"
+    DEPENDS "${DEBUG_OVERLAY_SHADER_SOURCE}"
+    COMMENT "Compiling debug_overlay.hlsl (CSMain -> cs_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
     OUTPUT "${TRANSMITTANCE_LUT_CS_DXIL}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
     COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E CSMain ${DXC_COMMON_FLAGS} -Fo "${TRANSMITTANCE_LUT_CS_DXIL}" "${TRANSMITTANCE_LUT_SHADER_SOURCE}"
@@ -342,8 +360,9 @@ add_custom_target(CompileShaders ALL
         "${SKY_SUN_PS_DXIL}"
         "${TONEMAP_CS_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}"
+        "${DEBUG_OVERLAY_CS_DXIL}"
         "$<TARGET_FILE_DIR:ModernRenderer>/shaders/"
-    DEPENDS "${MESHLET_AS_DXIL}" "${MESHLET_MS_DXIL}" "${MESHLET_PS_DXIL}" "${MESHLET_PS_ALPHAMASK_DXIL}" "${MESHLET_PS_ALPHABLEND_DXIL}" "${SKY_SUN_MS_DXIL}" "${SKY_SUN_PS_DXIL}" "${TONEMAP_CS_DXIL}" "${TRANSMITTANCE_LUT_CS_DXIL}"
+    DEPENDS "${MESHLET_AS_DXIL}" "${MESHLET_MS_DXIL}" "${MESHLET_PS_DXIL}" "${MESHLET_PS_ALPHAMASK_DXIL}" "${MESHLET_PS_ALPHABLEND_DXIL}" "${SKY_SUN_MS_DXIL}" "${SKY_SUN_PS_DXIL}" "${TONEMAP_CS_DXIL}" "${TRANSMITTANCE_LUT_CS_DXIL}" "${DEBUG_OVERLAY_CS_DXIL}"
     COMMENT "Staging compiled SM 6.9 shaders to $<TARGET_FILE_DIR:ModernRenderer>/shaders/"
 )
 

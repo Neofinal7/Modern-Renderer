@@ -23,7 +23,10 @@ class HdrPipeline final {
 public:
     static constexpr DXGI_FORMAT kHdrFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
     static constexpr DXGI_FORMAT kLdrFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-    static constexpr float kClearColor[4] = { 0.04f, 0.09f, 0.16f, 1.0f };
+    // Optimized clear color. The sky covers the full background in Lit mode;
+    // debug views use this same black clear so ClearRenderTargetView never
+    // mismatches the resource's optimized clear value (D3D12 warning #820).
+    static constexpr float kClearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 
     HdrPipeline() = default;
     ~HdrPipeline();
@@ -41,12 +44,22 @@ public:
         ID3D12GraphicsCommandList10* commandList,
         D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle);
 
-    void ExecuteTonemapAndCopyToBackBuffer(
+    // Tonemap HDR -> LDR (compute). Leaves LDR in UNORDERED_ACCESS layout.
+    void ExecuteTonemap(
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
-        ID3D12Resource* backBuffer,
         bool bypassTonemap,
         float exposure = 1.0f);
+
+    // Copy LDR -> swapchain back buffer. Expects LDR in UNORDERED_ACCESS layout.
+    void CopyLdrToBackBuffer(
+        ID3D12GraphicsCommandList10* commandList,
+        ID3D12Resource* backBuffer);
+
+    [[nodiscard]] uint32_t GetLdrUavIndex() const noexcept { return m_ldrUavIndex; }
+    [[nodiscard]] ID3D12Resource* GetLdrResource() const noexcept {
+        return m_ldrAllocation ? m_ldrAllocation->GetResource() : nullptr;
+    }
 
     [[nodiscard]] static constexpr uint32_t ComputeThreadGroups(uint32_t dimension) noexcept {
         return (dimension + 7u) / 8u;

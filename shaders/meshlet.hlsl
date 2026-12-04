@@ -5,8 +5,8 @@ struct Vertex {
     uint posZAndFlags;  // low 16 bits: UNORM16 z in local AABB
     uint packedNormal;  // octahedral SNORM16x2
     uint packedTangent; // octahedral 15-bit x, 15-bit y, bit 30 = tangent.w sign
-    uint packedUv0;     // float16_t2
-    uint packedUv1;     // float16_t2
+    float2 uv0;         // full precision: tiled scene UVs exceed float16 exactness
+    float2 uv1;         // full precision
 };
 
 static const uint MATERIAL_FLAG_ALPHA_MASK        = 1u << 0;
@@ -29,6 +29,16 @@ static const uint MATERIAL_FLAG_SPEC_COLOR_UV1    = 1u << 16;
 
 static const uint INSTANCE_FLAG_FLIP_WINDING = 1u << 0;
 static const uint INSTANCE_FLAG_DOUBLE_SIDED = 1u << 1;
+
+// Keep in sync with ViewMode in src/ViewModes.hpp.
+static const uint VIEW_MODE_LIT = 0u;
+static const uint VIEW_MODE_MESHLET_COLORS = 1u;
+static const uint VIEW_MODE_WORLD_NORMALS = 2u;
+static const uint VIEW_MODE_UV0 = 3u;
+static const uint VIEW_MODE_MATERIAL_ID = 4u;
+static const uint VIEW_MODE_LIGHTING_ONLY = 5u;
+static const uint VIEW_MODE_ALBEDO = 6u;
+static const uint VIEW_MODE_DEPTH = 7u;
 
 struct MaterialData {
     float4 baseColorFactor;
@@ -94,7 +104,7 @@ cbuffer RootConstants : register(b0) {
     uint  meshletVerticesSrvIndex;
     uint  meshletTrianglesSrvIndex;
     uint  meshletCount;
-    uint  shadingMode;
+    uint  viewMode;
     uint  materialsSrvIndex;
     uint  meshletOffset;
     uint  cullingEnabled;
@@ -155,10 +165,6 @@ float4 UnpackTangent(uint packed) {
     const float3 t = DecodeOctahedral(float2(ox, oy));
     const float w = ((packed & (1u << 30u)) != 0u) ? -1.0f : 1.0f;
     return float4(t, w);
-}
-
-float2 UnpackHalf2(uint packed) {
-    return float2(f16tof32(packed & 0xFFFFu), f16tof32(packed >> 16u));
 }
 
 bool IsMeshletVisible(GpuMeshletBounds b, InstanceData inst, ConstantBuffer<SceneConstants> scene) {
@@ -334,12 +340,14 @@ void MSMain(
         s_clipPositions[gtid] = clipPos;
         verts[gtid].position = clipPos;
         verts[gtid].normal = worldNormal;
-        verts[gtid].uv = UnpackHalf2(v.packedUv0);
-        verts[gtid].uv1 = UnpackHalf2(v.packedUv1);
+        verts[gtid].uv = v.uv0;
+        verts[gtid].uv1 = v.uv1;
         verts[gtid].worldPos = worldPos;
         const float tangentSign = ((inst.flags & INSTANCE_FLAG_FLIP_WINDING) != 0u) ? -localTangent.w : localTangent.w;
         verts[gtid].tangent = float4(worldTan, tangentSign);
-        verts[gtid].meshletIndex = drawIndex;
+        // Color by the unique meshlet so instances of the same meshlet share
+        // a color (drawIndex is the instance-meshlet index).
+        verts[gtid].meshletIndex = mi.meshletIndex;
         verts[gtid].materialIndex = inst.materialIndex;
     }
 
@@ -483,19 +491,23 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
 
     // Pass 2: wave-scalarize only the secondary textures actually required by surviving pixels.
     if (!alphaRejected) {
-        const bool isMeshletColorMode = (shadingMode == 1u);
-        const bool isLit = !isMeshletColorMode && ((mat.flags & MATERIAL_FLAG_UNLIT) == 0u);
+        const bool isLitMode = (viewMode == VIEW_MODE_LIT);
+        const bool isLightingOnly = (viewMode == VIEW_MODE_LIGHTING_ONLY);
+        const bool isMeshletColors = (viewMode == VIEW_MODE_MESHLET_COLORS);
+        const bool isWorldNormals = (viewMode == VIEW_MODE_WORLD_NORMALS);
+        const bool materialIsLit = (mat.flags & MATERIAL_FLAG_UNLIT) == 0u;
+
         uint neededFlags = 0u;
-        if (isMeshletColorMode) {
-            neededFlags = MATERIAL_FLAG_HAS_NORMAL_MAP;
-        } else if (isLit) {
-            neededFlags = MATERIAL_FLAG_HAS_NORMAL_MAP |
-                MATERIAL_FLAG_HAS_EMISSIVE_MAP |
-                MATERIAL_FLAG_HAS_ROUGH_METAL |
-                MATERIAL_FLAG_HAS_SPEC_COLOR_MAP |
-                MATERIAL_FLAG_HAS_SPECULAR_MAP;
-        } else {
+        if (isLitMode) {
             neededFlags = MATERIAL_FLAG_HAS_EMISSIVE_MAP;
+            if (materialIsLit) {
+                neededFlags |= MATERIAL_FLAG_HAS_NORMAL_MAP |
+                    MATERIAL_FLAG_HAS_ROUGH_METAL |
+                    MATERIAL_FLAG_HAS_SPEC_COLOR_MAP |
+                    MATERIAL_FLAG_HAS_SPECULAR_MAP;
+            }
+        } else if (isLightingOnly || isMeshletColors || isWorldNormals) {
+            neededFlags = MATERIAL_FLAG_HAS_NORMAL_MAP;
         }
 
         if (WaveActiveAnyTrue((mat.flags & neededFlags) != 0u)) {
@@ -503,7 +515,7 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
                 const uint laneMat = WaveReadLaneFirst(input.materialIndex);
                 if (input.materialIndex == laneMat) {
                     const MaterialData scalarMat = materials[laneMat];
-                    if (isMeshletColorMode) {
+                    if (!isLitMode) {
                         if ((scalarMat.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u) {
                             normalSampleXY = SampleMaterialTextureUniform(
                                 scalarMat.normalTexIdx,
@@ -600,7 +612,24 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
 
     ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
 
-    if (shadingMode == 0u && (mat.flags & MATERIAL_FLAG_UNLIT) != 0u) {
+    if (viewMode == VIEW_MODE_DEPTH) {
+        const float depth = saturate(input.position.z);
+        return float4(depth, depth, depth, outAlpha);
+    }
+    if (viewMode == VIEW_MODE_UV0) {
+        const float2 checkerCell = floor(input.uv * 8.0f);
+        const float checker = frac((checkerCell.x + checkerCell.y) * 0.5f) * 2.0f;
+        const float3 checkerColor = lerp(float3(0.12f, 0.12f, 0.12f), float3(0.85f, 0.85f, 0.85f), checker);
+        return float4(checkerColor, outAlpha);
+    }
+    if (viewMode == VIEW_MODE_MATERIAL_ID) {
+        return float4(HashMeshletColor(input.materialIndex), outAlpha);
+    }
+    if (viewMode == VIEW_MODE_ALBEDO) {
+        return float4(albedo.rgb, outAlpha);
+    }
+
+    if (viewMode == VIEW_MODE_LIT && (mat.flags & MATERIAL_FLAG_UNLIT) != 0u) {
         float3 unlitEmissive = mat.emissiveFactor;
         if ((mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
             unlitEmissive *= emissiveSample;
@@ -636,15 +665,21 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
         n = -n;
     }
 
+    if (viewMode == VIEW_MODE_WORLD_NORMALS) {
+        return float4(n * 0.5f + 0.5f, outAlpha);
+    }
+
     const float3 lightDir = normalize(scene.sun.sunDirection);
     const float ndotl = saturate(dot(n, lightDir));
 
-    if (shadingMode == 1u) {
+    if (viewMode == VIEW_MODE_MESHLET_COLORS) {
         return float4(HashMeshletColor(input.meshletIndex) * (0.35f + 0.65f * ndotl), outAlpha);
     }
 
-    float3 emissive = mat.emissiveFactor * kGltfEmissiveLuminanceNits;
-    if ((mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
+    const bool lightingOnly = (viewMode == VIEW_MODE_LIGHTING_ONLY);
+
+    float3 emissive = lightingOnly ? float3(0.0f, 0.0f, 0.0f) : mat.emissiveFactor * kGltfEmissiveLuminanceNits;
+    if (!lightingOnly && (mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
         emissive *= emissiveSample;
     }
 
@@ -653,6 +688,10 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
     if ((mat.flags & MATERIAL_FLAG_HAS_ROUGH_METAL) != 0u) {
         roughness *= roughMetalSample.g;
         metallic *= roughMetalSample.b;
+    }
+    if (lightingOnly) {
+        roughness = 0.5f;
+        metallic = 0.0f;
     }
     roughness = max(roughness, 0.045f);
 
@@ -664,11 +703,15 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
     if ((mat.flags & MATERIAL_FLAG_HAS_SPECULAR_MAP) != 0u) {
         specWeight *= specWeightSample;
     }
+    if (lightingOnly) {
+        specColor = float3(1.0f, 1.0f, 1.0f);
+        specWeight = 1.0f;
+    }
 
     const float3 dielectricF0 = min(mat.dielectricBaseF0 * specColor, 1.0f) * specWeight;
-    const float3 f0 = lerp(dielectricF0, albedo.rgb, metallic);
-    const float f90 = lerp(specWeight, 1.0f, metallic);
-    const float3 diffuseBase = albedo.rgb * (1.0f - metallic);
+    const float3 f0 = lightingOnly ? float3(0.04f, 0.04f, 0.04f) : lerp(dielectricF0, albedo.rgb, metallic);
+    const float f90 = lightingOnly ? 1.0f : lerp(specWeight, 1.0f, metallic);
+    const float3 diffuseBase = lightingOnly ? float3(1.0f, 1.0f, 1.0f) : albedo.rgb * (1.0f - metallic);
 
     const float3 toCam = scene.cameraPos.xyz - input.worldPos;
     const float toCamLenSq = dot(toCam, toCam);

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -28,6 +29,17 @@ void LogHrError(const char* operation, HRESULT hr) {
     char buffer[512];
     std::snprintf(buffer, sizeof(buffer), "%s failed (HRESULT = 0x%08lX)", operation, static_cast<unsigned long>(hr));
     LogMessage("DX12 ERROR", buffer);
+}
+
+void AppendFormat(std::string& out, const char* format, ...) {
+    char buffer[512];
+    va_list args;
+    va_start(args, format);
+    const int written = std::vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    if (written > 0) {
+        out.append(buffer, std::min(static_cast<size_t>(written), sizeof(buffer) - 1));
+    }
 }
 
 const char* ShaderModelToString(D3D_SHADER_MODEL sm) noexcept {
@@ -181,6 +193,10 @@ bool Dx12Context::Initialize(
         Shutdown();
         return false;
     }
+    if (!m_gpuProfiler.Initialize(*this)) {
+        Shutdown();
+        return false;
+    }
     if (!CreateBindlessDescriptorHeap()) {
         Shutdown();
         return false;
@@ -202,6 +218,10 @@ bool Dx12Context::Initialize(
         return false;
     }
     if (!CreateUniversalRootSignature()) {
+        Shutdown();
+        return false;
+    }
+    if (!m_debugOverlay.Initialize(*this)) {
         Shutdown();
         return false;
     }
@@ -256,6 +276,8 @@ void Dx12Context::Shutdown() {
     m_sceneConstants.Shutdown(*this);
     m_textureManager.Shutdown(*this);
     m_hdrPipeline.Shutdown(*this);
+    m_debugOverlay.Shutdown(*this);
+    m_gpuProfiler.Shutdown(*this);
     m_depthBuffer.Shutdown();
     m_universalRootSignature.Reset();
     m_commandList.Reset();
@@ -415,6 +437,7 @@ bool Dx12Context::CreateDeviceAndQueue() {
 
                 char adapterName[256]{};
                 WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, adapterName, sizeof(adapterName), nullptr, nullptr);
+                m_adapterName = adapterName;
                 LogMessage("DX12", adapterName);
                 break;
             }
@@ -429,6 +452,7 @@ bool Dx12Context::CreateDeviceAndQueue() {
             m_device = TryCreateDevice(warpAdapter.Get());
             if (m_device) {
                 m_adapter = std::move(warpAdapter);
+                m_adapterName = "WARP (software adapter)";
                 LogMessage("DX12 WARN", "Using WARP software adapter.");
             }
         }
@@ -839,8 +863,7 @@ static_assert(
 bool Dx12Context::RenderFrame(
     const Camera& camera,
     bool* outRendered,
-    uint32_t shadingMode,
-    bool cullingEnabled,
+    const FrameDebugOptions& debugOptions,
     const SunLightSettings& sunSettings,
     const PhysicalCameraExposure& cameraExposure) {
     if (outRendered) {
@@ -865,6 +888,47 @@ bool Dx12Context::RenderFrame(
     const uint32_t backBufferIndex = m_swapChain->GetCurrentBackBufferIndex();
     if (!WaitForFenceValue(m_backBufferFenceValues[backBufferIndex])) {
         return false;
+    }
+
+    static_cast<void>(m_gpuProfiler.ReadTimings(backBufferIndex));
+
+    std::string statsText;
+    if (debugOptions.showStatsOverlay) {
+        const GpuFrameTimings& timings = m_gpuProfiler.GetLastTimings();
+        AppendFormat(statsText, "Modern Renderer  |  %s\n", m_adapterName.c_str());
+        AppendFormat(
+            statsText,
+            "%ux%u  VSync: %s  Culling: %s\n",
+            m_width,
+            m_height,
+            m_vsyncEnabled ? "On" : "Off",
+            debugOptions.cullingEnabled ? "On" : "Off");
+        AppendFormat(
+            statsText,
+            "View: %s  [M] cycle  [V] hide\n",
+            GetViewModeName(debugOptions.viewMode));
+        AppendFormat(statsText, "FPS: %.1f  CPU: %.2f ms\n", debugOptions.fps, debugOptions.cpuFrameMs);
+        if (timings.valid) {
+            AppendFormat(statsText, "GPU: %.2f ms\n", timings.frameMs);
+            AppendFormat(statsText, "  Meshlets + Lighting: %.2f ms\n", timings.meshletsMs);
+            AppendFormat(statsText, "  Sky + Atmosphere:    %.2f ms\n", timings.skyMs);
+            AppendFormat(statsText, "  Alpha Blend:         %.2f ms\n", timings.alphaBlendMs);
+            AppendFormat(statsText, "  Post-processing:     %.2f ms\n", timings.postProcessMs);
+            AppendFormat(statsText, "  Debug Overlay:       %.2f ms\n", timings.overlayMs);
+            AppendFormat(statsText, "  Transmittance LUT:   %.2f ms\n", timings.lutMs);
+        } else {
+            AppendFormat(statsText, "GPU: collecting timestamps...\n");
+        }
+        AppendFormat(
+            statsText,
+            "Meshlets: %u (%u unique)  Instances: %u\n",
+            m_meshletScene.GetMeshletCount(),
+            m_meshletScene.GetUniqueMeshletCount(),
+            m_meshletScene.GetInstanceCount());
+        AppendFormat(
+            statsText,
+            "Triangles: %llu\n",
+            static_cast<unsigned long long>(m_meshletScene.GetTotalTriangleCount()));
     }
 
     m_sceneConstants.Update(
@@ -898,10 +962,14 @@ bool Dx12Context::RenderFrame(
     };
     m_commandList->SetDescriptorHeaps(2, descriptorHeaps);
 
+    m_gpuProfiler.BeginFrame(m_commandList.Get(), backBufferIndex);
+
     // Ensure atmospheric transmittance LUT is generated before scene and sky rendering.
     m_sunAtmosphere.EnsureTransmittanceLut(m_commandList.Get(), m_universalRootSignature.Get());
+    m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterLut);
 
     // Clear the Infinite Reverse-Z depth buffer and offscreen HDR color target.
+    const bool skyVisible = IsSkyVisibleInViewMode(debugOptions.viewMode);
     const D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle = m_depthBuffer.GetDsvHandle();
     m_depthBuffer.TransitionToWriteAndClear(m_commandList.Get());
     m_hdrPipeline.BeginScenePass(m_commandList.Get(), dsvHandle);
@@ -926,18 +994,42 @@ bool Dx12Context::RenderFrame(
     m_commandList->RSSetViewports(1, &viewport);
     m_commandList->RSSetScissorRects(1, &scissorRect);
     m_commandList->SetGraphicsRootSignature(m_universalRootSignature.Get());
-    m_meshletScene.RenderOpaqueAndAlphaMask(m_commandList.Get(), sceneCbvIndex, shadingMode, cullingEnabled);
-    if (shadingMode == 0u) {
+    m_meshletScene.RenderOpaqueAndAlphaMask(
+        m_commandList.Get(), sceneCbvIndex, debugOptions.viewMode, debugOptions.cullingEnabled);
+    m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterOpaque);
+
+    if (skyVisible) {
         m_sunAtmosphere.RenderSkySun(m_commandList.Get(), m_universalRootSignature.Get(), sceneCbvIndex);
     }
-    m_meshletScene.RenderAlphaBlend(m_commandList.Get(), sceneCbvIndex, shadingMode, cullingEnabled);
+    m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterSky);
 
-    // Tonemap HDR target via cs_6_9 compute pass and copy to swapchain backbuffer (backbuffer ends in PRESENT layout).
-    m_hdrPipeline.ExecuteTonemapAndCopyToBackBuffer(
+    m_meshletScene.RenderAlphaBlend(
+        m_commandList.Get(), sceneCbvIndex, debugOptions.viewMode, debugOptions.cullingEnabled);
+    m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterAlphaBlend);
+
+    // Tonemap HDR target via cs_6_9 compute, optionally blend the stats overlay,
+    // then copy to the swapchain backbuffer (ends in PRESENT layout).
+    m_hdrPipeline.ExecuteTonemap(
         m_commandList.Get(),
         m_universalRootSignature.Get(),
-        m_backBuffers[backBufferIndex].Get(),
-        shadingMode == 1u);
+        !IsHdrViewMode(debugOptions.viewMode));
+    m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterTonemap);
+
+    if (debugOptions.showStatsOverlay) {
+        m_debugOverlay.Render(
+            m_commandList.Get(),
+            m_universalRootSignature.Get(),
+            m_hdrPipeline.GetLdrResource(),
+            m_hdrPipeline.GetLdrUavIndex(),
+            m_width,
+            m_height,
+            backBufferIndex,
+            statsText);
+    }
+    m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterOverlay);
+
+    m_hdrPipeline.CopyLdrToBackBuffer(m_commandList.Get(), m_backBuffers[backBufferIndex].Get());
+    m_gpuProfiler.EndFrameAndResolve(m_commandList.Get(), backBufferIndex);
 
     hr = m_commandList->Close();
     if (FAILED(hr)) {

@@ -170,7 +170,6 @@ float4 PSMain(SkyVertex input) : SV_Target0 {
 
     // Compute pixel derivatives before branching so fwidth() is quad-uniform.
     const float theta = 2.0f * asin(clamp(0.5f * length(rayDir - sunDir), 0.0f, 1.0f));
-    const float pixelAngleWidth = max(fwidth(theta), 1e-5f);
     const float horizonDeltaMu = max(fwidth(mu), 1e-5f);
 
     if (hitGround) {
@@ -185,28 +184,24 @@ float4 PSMain(SkyVertex input) : SV_Target0 {
         const float3 groundDirectNits = (groundAlbedo / PI) * (sunIlluminanceToa * groundSunT * max(sunDir.y, 0.0f));
         const float3 groundSkyFillNits = groundAlbedo * (float3(3000.0f, 3800.0f, 4800.0f) * sunHeightFactor);
         skyRadianceNits += (groundDirectNits + groundSkyFillNits) * viewTransmittance;
-    } else if (cosRaySun > 0.0f) {
-        // Physical Sun Disc with exact angular radius, Eddington limb darkening, and Transmittance LUT tint
+    } else {
+        // Soft sun: the old hard-edged physical disc (radiance = illuminance / solid
+        // angle) clipped to a small white "dot" sitting inside the Mie aureole.
+        // Replace it with a smooth compact profile that melts into the surrounding
+        // glow while keeping the Transmittance LUT tint and horizon clipping.
         const float sunRadius = max(scene.sun.sunAngularRadius, 1e-4f);
-        const float discMask = 1.0f - smoothstep(sunRadius - pixelAngleWidth * 0.5f, sunRadius + pixelAngleWidth * 0.5f, theta);
+        const float sunX = theta / sunRadius;
+        const float sunProfile = 1.8f * exp(-sunX * sunX * 0.9f) + 0.12f * exp(-sunX * 0.45f);
 
-        if (discMask > 0.0f) {
-            const float rNorm = saturate(theta / sunRadius);
-            const float muDisc = sqrt(saturate(1.0f - rNorm * rNorm));
-            const float limbDarkening = 0.5f + 0.75f * muDisc;
-
-            const float halfSin = sin(0.5f * sunRadius);
-            const float omegaSun = max(4.0f * PI * halfSin * halfSin, 1e-9f);
-            const float3 discTransmittance = SampleTransmittanceLut(
+        if (sunProfile > 1e-4f) {
+            const float3 sunTransmittance = SampleTransmittanceLut(
                 scene.transmittanceLutSrvIndex,
                 scene.linearClampSamplerIndex,
                 observerRadiusKm,
                 mu);
-
             const float muHorizon = GetHorizonCosZenith(observerRadiusKm);
             const float horizonClip = smoothstep(muHorizon, muHorizon + horizonDeltaMu, mu);
-            const float3 sunDiscNits = (sunIlluminanceToa / omegaSun) * discTransmittance * limbDarkening;
-            skyRadianceNits += sunDiscNits * discMask * horizonClip;
+            skyRadianceNits += sunIlluminanceToa * sunTransmittance * sunProfile * horizonClip;
         }
     }
 

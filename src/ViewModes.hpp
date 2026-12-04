@@ -1,0 +1,41 @@
+#pragma once
+
+#include <cstdint>
+
+// Shared renderer view/debug modes. Keep the numeric values in sync with the
+// VIEW_MODE_* constants in shaders/meshlet.hlsl.
+enum class ViewMode : uint32_t {
+    Lit = 0,
+    MeshletColors,
+    WorldNormals,
+    Uv0,
+    MaterialId,
+    LightingOnly,
+    Albedo,
+    Depth,
+    Count
+};
+
+[[nodiscard]] inline const char* GetViewModeName(uint32_t mode) noexcept {
+    switch (mode) {
+    case static_cast<uint32_t>(ViewMode::Lit):           return "Lit (PBR)";
+    case static_cast<uint32_t>(ViewMode::MeshletColors): return "Meshlet Colors";
+    case static_cast<uint32_t>(ViewMode::WorldNormals):  return "World Normals";
+    case static_cast<uint32_t>(ViewMode::Uv0):           return "UV0 Checker";
+    case static_cast<uint32_t>(ViewMode::MaterialId):    return "Material ID";
+    case static_cast<uint32_t>(ViewMode::LightingOnly):  return "Lighting Only";
+    case static_cast<uint32_t>(ViewMode::Albedo):        return "Albedo";
+    case static_cast<uint32_t>(ViewMode::Depth):         return "Depth (Reverse-Z)";
+    default:                                             return "Unknown";
+    }
+}
+
+// HDR view modes are tonemapped; the rest are display-referred debug views.
+[[nodiscard]] inline bool IsHdrViewMode(uint32_t mode) noexcept {
+    return mode == static_cast<uint32_t>(ViewMode::Lit) ||
+        mode == static_cast<uint32_t>(ViewMode::LightingOnly);
+}
+
+[[nodiscard]] inline bool IsSkyVisibleInViewMode(uint32_t mode) noexcept {
+    return mode == static_cast<uint32_t>(ViewMode::Lit);
+}
