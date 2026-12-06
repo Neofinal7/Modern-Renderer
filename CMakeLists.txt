@@ -171,6 +171,8 @@ add_executable(ModernRenderer WIN32
     src/NaniteTypes.hpp
     src/NaniteVisibility.hpp
     src/NaniteVisibility.cpp
+    src/PerfBenchmark.hpp
+    src/PerfBenchmark.cpp
     src/SamplerManager.hpp
     src/SamplerManager.cpp
     src/SceneConstants.hpp

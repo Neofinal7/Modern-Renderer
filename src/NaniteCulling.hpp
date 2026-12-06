@@ -17,7 +17,7 @@ class NaniteScene;
 
 struct NaniteRenderOptions {
     float errorThresholdPx = 1.0f;
-    float swMaxExtentPx = 48.0f;
+    float swMaxExtentPx = 12.0f;
     bool enableFrustumCull = true;
     bool enableConeCull = true;
     bool enableHzbCull = true;

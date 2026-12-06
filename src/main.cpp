@@ -1,5 +1,6 @@
 #include "Camera.hpp"
 #include "Dx12Context.hpp"
+#include "PerfBenchmark.hpp"
 #include "ViewModes.hpp"
 
 #include <Windows.h>
@@ -52,9 +53,15 @@ struct AppState {
 
 struct CliOptions {
     uint32_t maxFrames = 0;
+    uint32_t width = 1280;
+    uint32_t height = 720;
     bool debugLayer = false;
     bool enableVSync = true;
     bool forceProcedural = false;
+    bool showStatsOverlay = true;
+    bool perfReport = false;
+    uint32_t warmupFrames = 10;
+    RenderPath renderPath = RenderPath::Nanite;
     uint32_t viewMode = 0;
     float errorThresholdPx = 1.0f;
     uint32_t vramBudgetMb = 256u;
@@ -347,6 +354,35 @@ bool ParseCliArgs(CliOptions& outOptions) {
             outOptions.debugLayer = true;
         } else if (arg == L"--no-vsync") {
             outOptions.enableVSync = false;
+        } else if (arg == L"--lod0") {
+            outOptions.renderPath = RenderPath::Lod0Meshlet;
+        } else if (arg == L"--no-overlay") {
+            outOptions.showStatsOverlay = false;
+        } else if (arg == L"--perf-report") {
+            outOptions.perfReport = true;
+        } else if (arg == L"--warmup") {
+            if (i + 1 >= argc || !ParseUnsignedInt(argv[i + 1], outOptions.warmupFrames)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --warmup.\n");
+                ok = false;
+                break;
+            }
+            ++i;
+        } else if (arg == L"--width") {
+            if (i + 1 >= argc || !ParseUnsignedInt(argv[i + 1], outOptions.width) ||
+                outOptions.width < 320u || outOptions.width > 7680u) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --width (320-7680).\n");
+                ok = false;
+                break;
+            }
+            ++i;
+        } else if (arg == L"--height") {
+            if (i + 1 >= argc || !ParseUnsignedInt(argv[i + 1], outOptions.height) ||
+                outOptions.height < 240u || outOptions.height > 4320u) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --height (240-4320).\n");
+                ok = false;
+                break;
+            }
+            ++i;
         } else if (arg == L"--procedural") {
             outOptions.forceProcedural = true;
         } else if (arg == L"--meshlet-colors") {
@@ -468,8 +504,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
 
     constexpr wchar_t kWindowClassName[] = L"ModernRendererWindowClass";
     constexpr wchar_t kWindowTitle[] = L"Modern Renderer (DX12 Agility 1.620.1 | SM 6.9 | Meshlet Pipeline)";
-    constexpr int kInitialWidth = 1280;
-    constexpr int kInitialHeight = 720;
+    const int kInitialWidth = static_cast<int>(cli.width);
+    const int kInitialHeight = static_cast<int>(cli.height);
 
     WNDCLASSEXW wc{
         .cbSize = sizeof(WNDCLASSEXW),
@@ -504,6 +540,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     app.enableHzbCull = cli.enableHzbCull;
     app.enableSwRaster = cli.enableSwRaster;
     app.errorThresholdPx = cli.errorThresholdPx;
+    app.showStatsOverlay = cli.showStatsOverlay;
 
     HWND hwnd = CreateWindowExW(
         0,
@@ -539,7 +576,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         .streamOnDemand = cli.streamOnDemand,
     };
 
-    if (!app.dx12.Initialize(hwnd, clientWidth, clientHeight, cli.debugLayer, cli.scenePath, buildOptions)) {
+    if (!app.dx12.Initialize(hwnd, clientWidth, clientHeight, cli.debugLayer, cli.scenePath, buildOptions, cli.renderPath)) {
         ReportStartupError(
             L"Failed to initialize DirectX 12 or load scene.",
             "Failed to initialize DirectX 12 or load scene.",
@@ -549,9 +586,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     }
     app.dx12.SetVSync(cli.enableVSync);
 
+    PerfBenchmark perfBenchmark;
+    perfBenchmark.Configure(cli.perfReport, cli.warmupFrames);
+
     // Frame camera on the loaded scene's bounding sphere using Infinite Reverse-Z projection.
-    const DirectX::XMFLOAT3 sceneCenter = app.dx12.GetNanitePipeline().GetBoundsCenter();
-    const float sceneRadius = app.dx12.GetNanitePipeline().GetBoundsRadius();
+    const DirectX::XMFLOAT3 sceneCenter = (cli.renderPath == RenderPath::Nanite)
+        ? app.dx12.GetNanitePipeline().GetBoundsCenter()
+        : app.dx12.GetMeshletScene().GetBoundsCenter();
+    const float sceneRadius = (cli.renderPath == RenderPath::Nanite)
+        ? app.dx12.GetNanitePipeline().GetBoundsRadius()
+        : app.dx12.GetMeshletScene().GetBoundsRadius();
     const float aspectRatio = static_cast<float>(clientWidth) / static_cast<float>(std::max(1u, clientHeight));
     // Use a tight near plane in Infinite Reverse-Z so close-range inspection never clips
     // or clamps ComputeBoundsErrorPx distance denominators on Bistro-scale scenes.
@@ -658,11 +702,56 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         }
 
         if (frameRendered) {
+            perfBenchmark.RecordFrame(app.dx12.GetLastGpuTimings(), frameMs);
             ++renderedFrames;
             if (cli.maxFrames > 0 && renderedFrames >= cli.maxFrames) {
                 DestroyWindow(hwnd);
             }
         }
+    }
+
+    if (perfBenchmark.IsEnabled()) {
+        const std::string sceneLabel = cli.scenePath.empty()
+            ? ("procedural_icosphere_subdiv_" + std::to_string(cli.proceduralSubdivisions))
+            : cli.scenePath.filename().string();
+        PerfSceneSummary summary{
+            .pathName = (cli.renderPath == RenderPath::Nanite) ? "Nanite" : "LOD0_Meshlet",
+            .adapterName = app.dx12.GetAdapterName(),
+            .sceneName = sceneLabel,
+            .width = app.dx12.GetWidth(),
+            .height = app.dx12.GetHeight(),
+            .vsyncEnabled = app.dx12.IsVSyncEnabled(),
+            .cullingEnabled = app.cullingEnabled,
+            .hzbEnabled = (cli.renderPath == RenderPath::Nanite) && app.enableHzbCull,
+            .swRasterEnabled = (cli.renderPath == RenderPath::Nanite) && app.enableSwRaster && app.dx12.GetNanitePipeline().SupportsSwRaster(),
+            .errorThresholdPx = app.errorThresholdPx,
+        };
+        if (cli.renderPath == RenderPath::Nanite) {
+            const NaniteScene& ns = app.dx12.GetNanitePipeline().GetScene();
+            const NaniteCullingStats& cs = app.dx12.GetNanitePipeline().GetCulling().GetLastStats();
+            summary.sourceTriangles = ns.GetTotalInstancedTriangles();
+            summary.instanceCount = ns.GetInstanceCount();
+            if (cs.valid) {
+                summary.visibleTriangles = cs.visibleTriangles;
+                summary.visibleClusters = cs.visibleClusters;
+                summary.hwClusters = cs.phase1HwClusters + cs.phase2HwClusters;
+                summary.swClusters = cs.phase1SwClusters + cs.phase2SwClusters;
+                summary.maskClusters = cs.phase1AlphaMaskClusters + cs.phase2AlphaMaskClusters;
+                summary.blendClusters = cs.alphaBlendClusters;
+                summary.culledFrustumCone = cs.culledFrustumCone;
+                summary.culledHzb = cs.culledHzb;
+            }
+        } else {
+            const MeshletScene& ms = app.dx12.GetMeshletScene();
+            summary.sourceTriangles = ms.GetTotalTriangleCount();
+            summary.instanceCount = ms.GetInstanceCount();
+            summary.visibleTriangles = ms.GetTotalTriangleCount();
+            summary.visibleClusters = ms.GetMeshletCount();
+            summary.hwClusters = ms.GetOpaqueMeshletCount();
+            summary.maskClusters = ms.GetAlphaMaskMeshletCount();
+            summary.blendClusters = ms.GetAlphaBlendMeshletCount();
+        }
+        perfBenchmark.PrintReport(summary);
     }
 
     app.dx12.Shutdown();

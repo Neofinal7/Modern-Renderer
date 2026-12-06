@@ -28,6 +28,11 @@
 
 class Camera;
 
+enum class RenderPath : uint8_t {
+    Nanite = 0,
+    Lod0Meshlet = 1,
+};
+
 struct FrameDebugOptions {
     uint32_t viewMode = 0;
     bool cullingEnabled = true;
@@ -71,7 +76,8 @@ public:
         uint32_t height,
         bool enableDebugLayer = kDefaultDebugLayer,
         const std::filesystem::path& scenePath = {},
-        const NaniteSceneBuildOptions& naniteBuildOptions = {});
+        const NaniteSceneBuildOptions& naniteBuildOptions = {},
+        RenderPath renderPath = RenderPath::Nanite);
     void Shutdown();
 
     [[nodiscard]] bool Resize(uint32_t width, uint32_t height);
@@ -102,7 +108,12 @@ public:
     [[nodiscard]] GpuUploader& GetGpuUploader() noexcept { return m_gpuUploader; }
     [[nodiscard]] SamplerManager& GetSamplerManager() noexcept { return m_samplerManager; }
     [[nodiscard]] TextureManager& GetTextureManager() noexcept { return m_textureManager; }
+    [[nodiscard]] RenderPath GetRenderPath() const noexcept { return m_renderPath; }
     [[nodiscard]] const NanitePipeline& GetNanitePipeline() const noexcept { return m_nanitePipeline; }
+    [[nodiscard]] const MeshletScene& GetMeshletScene() const noexcept { return m_meshletScene; }
+    [[nodiscard]] const GpuFrameTimings& GetLastGpuTimings() const noexcept { return m_gpuProfiler.GetLastTimings(); }
+    [[nodiscard]] uint32_t GetWidth() const noexcept { return m_width; }
+    [[nodiscard]] uint32_t GetHeight() const noexcept { return m_height; }
     [[nodiscard]] const std::string& GetAdapterName() const noexcept { return m_adapterName; }
     [[nodiscard]] bool CanWaitForGpu() const noexcept { return m_commandQueue && m_fence && m_fenceEvent; }
     [[nodiscard]] bool WaitForGpu();
@@ -171,8 +182,10 @@ private:
     SceneConstants m_sceneConstants;
     SunAtmosphere m_sunAtmosphere;
     NanitePipeline m_nanitePipeline;
+    MeshletScene m_meshletScene;
     GpuProfiler m_gpuProfiler;
     DebugOverlay m_debugOverlay;
+    RenderPath m_renderPath = RenderPath::Nanite;
 
     Microsoft::WRL::ComPtr<ID3D12Fence> m_fence;
     HANDLE m_fenceEvent = nullptr;

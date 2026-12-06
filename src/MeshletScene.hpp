@@ -143,7 +143,11 @@ public:
     MeshletScene(MeshletScene&&) = delete;
     MeshletScene& operator=(MeshletScene&&) = delete;
 
-    [[nodiscard]] bool Initialize(Dx12Context& dx12, const std::filesystem::path& scenePath = {});
+    [[nodiscard]] bool Initialize(
+        Dx12Context& dx12,
+        const std::filesystem::path& scenePath = {},
+        uint32_t proceduralSubdivisions = 4u,
+        uint32_t stressGridSize = 1u);
     void Shutdown(Dx12Context& dx12);
 
     void Render(
