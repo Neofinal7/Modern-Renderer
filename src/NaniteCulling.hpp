@@ -1,5 +1,6 @@
 #pragma once
 
+#include "NaniteRadixSort.hpp"
 #include "NaniteTypes.hpp"
 
 #include <D3D12MemAlloc.h>
@@ -187,8 +188,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_phase2ClusterCullPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildIndirectArgsPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildPhase2BvhArgPso;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_sortAlphaBlendPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_hzbDownsamplePso;
+    NaniteRadixSort m_radixSort;
 
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_dispatchCmdSig;
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_dispatchMeshCmdSig;
