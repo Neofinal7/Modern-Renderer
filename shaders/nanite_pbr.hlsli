@@ -1,0 +1,296 @@
+#pragma once
+
+#include "atmosphere_common.hlsli"
+#include "nanite_common.hlsli"
+
+float3 SafeNormalize3(float3 v, float3 fallback) {
+    const float lenSq = dot(v, v);
+    return (lenSq > 1e-12f) ? (v * rsqrt(lenSq)) : fallback;
+}
+
+float4 SampleMaterialTextureUniform(
+    uint texIdx,
+    uint samplerIdx,
+    float2 uv0,
+    float2 uv0Ddx,
+    float2 uv0Ddy,
+    float2 uv1,
+    float2 uv1Ddx,
+    float2 uv1Ddy,
+    bool useUv1)
+{
+    const float2 uv = useUv1 ? uv1 : uv0;
+    const float2 duvx = useUv1 ? uv1Ddx : uv0Ddx;
+    const float2 duvy = useUv1 ? uv1Ddy : uv0Ddy;
+    Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(texIdx)];
+    SamplerState samp = SamplerDescriptorHeap[NonUniformResourceIndex(samplerIdx)];
+    return tex.SampleGrad(samp, uv, duvx, duvy);
+}
+
+float DistributionGGX(float ndoth, float alpha) {
+    const float a2 = alpha * alpha;
+    const float denom = (ndoth * ndoth) * (a2 - 1.0f) + 1.0f;
+    return a2 / max(PI * denom * denom, 1e-6f);
+}
+
+float V_SmithGGXCorrelated(float ndotv, float ndotl, float a) {
+    const float a2 = a * a;
+    const float ggxv = ndotl * sqrt(ndotv * ndotv * (1.0f - a2) + a2);
+    const float ggxl = ndotv * sqrt(ndotl * ndotl * (1.0f - a2) + a2);
+    return 0.5f / max(ggxv + ggxl, 1e-5f);
+}
+
+float2 EnvBRDFApprox(float roughness, float ndotv) {
+    const float4 c0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
+    const float4 c1 = float4(1.0f, 0.0425f, 1.04f, -0.04f);
+    const float4 r = roughness * c0 + c1;
+    const float a004 = min(r.x * r.x, exp2(-9.28f * ndotv)) * r.x + r.y;
+    return float2(-1.04f, 1.04f) * a004 + r.zw;
+}
+
+float3 FresnelSchlick(float cosTheta, float3 f0, float f90) {
+    const float m = saturate(1.0f - cosTheta);
+    const float m2 = m * m;
+    return f0 + (f90 - f0) * (m2 * m2 * m);
+}
+
+float EvaluateAlphaTest(
+    MaterialData mat,
+    float2 uv0,
+    float2 uv0Ddx,
+    float2 uv0Ddy,
+    float2 uv1,
+    float2 uv1Ddx,
+    float2 uv1Ddy)
+{
+    float alpha = mat.baseColorFactor.a;
+    if ((mat.flags & MATERIAL_FLAG_HAS_ALBEDO_MAP) != 0u) {
+        const bool useUv1 = (mat.flags & MATERIAL_FLAG_ALBEDO_UV1) != 0u;
+        alpha *= SampleMaterialTextureUniform(
+            mat.albedoTexIdx, mat.albedoSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy, useUv1).a;
+    }
+    return alpha;
+}
+
+float4 EvaluateNanitePbrSurface(
+    SceneConstants scene,
+    MaterialData mat,
+    uint materialIndex,
+    float3 worldPos,
+    float3 worldNormal,
+    float4 worldTangent,
+    float2 uv0,
+    float2 uv0Ddx,
+    float2 uv0Ddy,
+    float2 uv1,
+    float2 uv1Ddx,
+    float2 uv1Ddy,
+    bool isFrontFace,
+    uint clusterId,
+    uint clusterDepth,
+    uint pageId,
+    uint rasterMode, // 0=HW Opaque, 1=HW AlphaMask, 2=SW Opaque, 3=AlphaBlend
+    float reverseZDepth,
+    uint viewMode)
+{
+    if (viewMode == VIEW_MODE_MATERIAL_ID) {
+        return float4(HashColor(materialIndex), 1.0f);
+    }
+    if (viewMode == VIEW_MODE_DEPTH) {
+        const float visDepth = pow(saturate(reverseZDepth), 0.35f);
+        return float4(visDepth.xxx, 1.0f);
+    }
+    if (viewMode == VIEW_MODE_LOD_LEVEL) {
+        return float4(HeatMapColor(float(clusterDepth) / 7.0f), 1.0f);
+    }
+    if (viewMode == VIEW_MODE_RASTERIZER_MODE) {
+        if (rasterMode == 0u) return float4(0.10f, 0.85f, 0.35f, 1.0f); // HW Opaque: Green
+        if (rasterMode == 1u) return float4(0.95f, 0.78f, 0.12f, 1.0f); // HW AlphaMask: Gold
+        if (rasterMode == 2u) return float4(0.95f, 0.18f, 0.58f, 1.0f); // SW Compute: Magenta
+        return float4(0.15f, 0.65f, 0.98f, 1.0f);                       // AlphaBlend: Sky Blue
+    }
+    if (viewMode == VIEW_MODE_GROUP_RESIDENCY) {
+        return float4(HashColor(pageId + 17u), 1.0f);
+    }
+    if (viewMode == VIEW_MODE_UV0) {
+        const float2 checker = floor(uv0 * 16.0f);
+        const float pat = fmod(abs(checker.x + checker.y), 2.0f);
+        return float4(lerp(float3(0.18f, 0.22f, 0.28f), float3(frac(uv0.x), frac(uv0.y), 0.85f), 0.7f + 0.3f * pat), 1.0f);
+    }
+
+    float4 baseSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    float2 normalSample = float2(0.5f, 0.5f);
+    float4 roughMetalSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    float3 emissiveSample = float3(1.0f, 1.0f, 1.0f);
+    float specWeightSample = 1.0f;
+    float3 specColorSample = float3(1.0f, 1.0f, 1.0f);
+
+    if ((mat.flags & MATERIAL_FLAG_HAS_ALBEDO_MAP) != 0u) {
+        baseSample = SampleMaterialTextureUniform(
+            mat.albedoTexIdx, mat.albedoSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_ALBEDO_UV1) != 0u);
+    }
+    if ((mat.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u) {
+        normalSample = SampleMaterialTextureUniform(
+            mat.normalTexIdx, mat.normalSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_NORMAL_UV1) != 0u).xy;
+    }
+    if ((mat.flags & MATERIAL_FLAG_HAS_ROUGH_METAL) != 0u) {
+        roughMetalSample = SampleMaterialTextureUniform(
+            mat.roughnessMetalTexIdx, mat.roughnessMetalSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_ROUGH_METAL_UV1) != 0u);
+    }
+    if ((mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
+        emissiveSample = SampleMaterialTextureUniform(
+            mat.emissiveTexIdx, mat.emissiveSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_EMISSIVE_UV1) != 0u).rgb;
+    }
+    if ((mat.flags & MATERIAL_FLAG_HAS_SPECULAR_MAP) != 0u) {
+        specWeightSample = SampleMaterialTextureUniform(
+            mat.specularTexIdx, mat.specularSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_SPECULAR_UV1) != 0u).a;
+    }
+    if ((mat.flags & MATERIAL_FLAG_HAS_SPEC_COLOR_MAP) != 0u) {
+        specColorSample = SampleMaterialTextureUniform(
+            mat.specularColorTexIdx, mat.specularColorSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_SPEC_COLOR_UV1) != 0u).rgb;
+    }
+
+    const float4 albedo = float4(mat.baseColorFactor.rgb * baseSample.rgb, mat.baseColorFactor.a * baseSample.a);
+    if (viewMode == VIEW_MODE_ALBEDO) {
+        return float4(saturate(albedo.rgb), 1.0f);
+    }
+
+    float3 n = SafeNormalize3(worldNormal, float3(0.0f, 1.0f, 0.0f));
+    if ((mat.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u) {
+        float2 rawXY = normalSample;
+        if ((mat.flags & MATERIAL_FLAG_NORMAL_SNORM) == 0u) {
+            rawXY = rawXY * 2.0f - 1.0f;
+        }
+        const float tsZ = sqrt(saturate(1.0f - dot(rawXY, rawXY)));
+        const float3 tsNormal = SafeNormalize3(float3(rawXY * mat.normalScale, tsZ), float3(0.0f, 0.0f, 1.0f));
+        const float3 t = SafeNormalize3(worldTangent.xyz - n * dot(n, worldTangent.xyz), float3(1.0f, 0.0f, 0.0f));
+        const float3 b = cross(n, t) * worldTangent.w;
+        n = SafeNormalize3(t * tsNormal.x + b * tsNormal.y + n * tsNormal.z, n);
+    }
+    if (!isFrontFace) {
+        n = -n;
+    }
+
+    if (viewMode == VIEW_MODE_WORLD_NORMALS) {
+        return float4(n * 0.5f + 0.5f, 1.0f);
+    }
+
+    const float3 lightDir = normalize(scene.sun.sunDirection);
+    const float ndotl = max(dot(n, lightDir), 0.0f);
+
+    if (viewMode == VIEW_MODE_MESHLET_COLORS) {
+        return float4(HashColor(clusterId) * (0.35f + 0.65f * ndotl), albedo.a);
+    }
+
+    const bool lightingOnly = (viewMode == VIEW_MODE_LIGHTING_ONLY);
+
+    if ((mat.flags & MATERIAL_FLAG_UNLIT) != 0u && viewMode == VIEW_MODE_LIT) {
+        const float3 unlitEmissive = mat.emissiveFactor * kGltfEmissiveLuminanceNits *
+            (((mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) ? emissiveSample : float3(1.0f, 1.0f, 1.0f));
+        const float3 unlitHdr = (albedo.rgb * kGltfEmissiveLuminanceNits + unlitEmissive) * scene.preExposure;
+        return float4(min(max(unlitHdr, 0.0f), kFp16SafeMax), albedo.a);
+    }
+
+    float3 emissive = lightingOnly ? float3(0.0f, 0.0f, 0.0f) : mat.emissiveFactor * kGltfEmissiveLuminanceNits;
+    if (!lightingOnly && (mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
+        emissive *= emissiveSample;
+    }
+
+    float roughness = saturate(mat.roughnessFactor);
+    float metallic = saturate(mat.metallicFactor);
+    if ((mat.flags & MATERIAL_FLAG_HAS_ROUGH_METAL) != 0u) {
+        roughness *= roughMetalSample.g;
+        metallic *= roughMetalSample.b;
+    }
+    if (lightingOnly) {
+        roughness = 0.5f;
+        metallic = 0.0f;
+    }
+    roughness = max(roughness, 0.045f);
+
+    float3 specColor = mat.specularColorAndFactor.rgb;
+    if ((mat.flags & MATERIAL_FLAG_HAS_SPEC_COLOR_MAP) != 0u) {
+        specColor *= specColorSample;
+    }
+    float specWeight = saturate(mat.specularColorAndFactor.w);
+    if ((mat.flags & MATERIAL_FLAG_HAS_SPECULAR_MAP) != 0u) {
+        specWeight *= specWeightSample;
+    }
+    if (lightingOnly) {
+        specColor = float3(1.0f, 1.0f, 1.0f);
+        specWeight = 1.0f;
+    }
+
+    const float3 dielectricF0 = min(mat.dielectricBaseF0 * specColor, 1.0f) * specWeight;
+    const float3 f0 = lightingOnly ? float3(0.04f, 0.04f, 0.04f) : lerp(dielectricF0, albedo.rgb, metallic);
+    const float f90 = lightingOnly ? 1.0f : lerp(specWeight, 1.0f, metallic);
+    const float3 diffuseBase = lightingOnly ? float3(1.0f, 1.0f, 1.0f) : albedo.rgb * (1.0f - metallic);
+
+    const float3 toCam = scene.cameraPos.xyz - worldPos;
+    const float toCamLenSq = dot(toCam, toCam);
+    const float3 viewDir = (toCamLenSq > 1e-12f) ? (toCam * rsqrt(toCamLenSq)) : float3(0.0f, 0.0f, -1.0f);
+    const float ndotv = max(dot(n, viewDir), 1e-4f);
+
+    const float3 reflDir = reflect(-viewDir, n);
+    const float3 specLightDir = ClosestPointOnSunDisc(reflDir, lightDir, scene.sun.sunAngularRadius);
+    const float3 halfVecSum = viewDir + specLightDir;
+    const float halfVecLenSq = dot(halfVecSum, halfVecSum);
+    const float3 halfVec = (halfVecLenSq > 1e-12f) ? (halfVecSum * rsqrt(halfVecLenSq)) : float3(0.0f, 0.0f, 0.0f);
+
+    const float ndoth = saturate(dot(n, halfVec));
+    const float hdotv = saturate(dot(halfVec, viewDir));
+
+    const float alpha = roughness * roughness;
+    const float alphaSun = 0.5f * sin(scene.sun.sunAngularRadius);
+    const float alphaPrime = sqrt(alpha * alpha + alphaSun * alphaSun);
+    const float specEnergyNorm = (alpha * alpha + alphaSun * alphaSun) / max(alpha * alpha + 2.0f * alphaSun * alphaSun, 1e-10f);
+
+    const float3 F = FresnelSchlick(hdotv, f0, f90);
+    const float NDF = DistributionGGX(ndoth, alphaPrime) * specEnergyNorm;
+    const float V = V_SmithGGXCorrelated(ndotv, ndotl, alpha);
+    const float2 dfg = EnvBRDFApprox(roughness, ndotv);
+    const float singleScatterEnergy = max(dfg.x + dfg.y, 1e-4f);
+    const float3 energyCompensation = 1.0f + f0 * (1.0f / singleScatterEnergy - 1.0f);
+    const float3 specular = (NDF * V * F) * energyCompensation;
+
+    const float3 kD = saturate(1.0f - F);
+    const float3 diffuse = kD * EvaluateEonDiffuse(diffuseBase, roughness, ndotv, ndotl, dot(lightDir, viewDir));
+
+    const float observerRadiusKm = GetAtmosphereObserverRadiusKm(scene.cameraPos.y);
+    const float3 sunTransmittance = EvaluateSunTransmittance(
+        scene.transmittanceLutSrvIndex,
+        scene.linearClampSamplerIndex,
+        observerRadiusKm,
+        lightDir.y,
+        scene.sun.sunAngularRadius);
+    const float3 sunIlluminance = scene.sun.sunIlluminanceLux * scene.sun.sunColor * sunTransmittance;
+    const float3 directLight = (diffuse + specular) * sunIlluminance * ndotl;
+
+    const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f);
+    const float3 groundAmbientNits = float3(1600.0f, 1800.0f, 2000.0f) * sunHeightFactor;
+    const float3 skyAmbientNits = float3(3600.0f, 4500.0f, 6000.0f) * sunHeightFactor;
+    const float3 ambientEnv = lerp(groundAmbientNits, skyAmbientNits, n.y * 0.5f + 0.5f);
+    const float3 FssEss = f0 * dfg.x + f90 * dfg.y;
+    const float Ems = saturate(1.0f - (dfg.x + dfg.y));
+    const float3 Favg = f0 + (f90 - f0) / 21.0f;
+    const float3 FmsEms = FssEss * Favg / max(1.0f - Favg * Ems, 1e-4f) * Ems;
+    const float3 kS_env = FssEss + FmsEms;
+    const float3 kD_env = saturate(1.0f - kS_env);
+    const float3 ambient = (kD_env * diffuseBase + kS_env) * ambientEnv;
+
+    const float3 litColor = (directLight + ambient + emissive) * scene.preExposure;
+    return float4(min(max(litColor, 0.0f), kFp16SafeMax), albedo.a);
+}

@@ -47,6 +47,8 @@ bool DepthBuffer::Resize(
 
     m_allocation.Reset();
     m_currentLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+    m_currentSync = D3D12_BARRIER_SYNC_NONE;
+    m_currentAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
     return CreateTexture(device, allocator, width, height);
 }
 
@@ -54,6 +56,8 @@ void DepthBuffer::Shutdown() {
     m_allocation.Reset();
     m_dsvHeap.Reset();
     m_currentLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+    m_currentSync = D3D12_BARRIER_SYNC_NONE;
+    m_currentAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
     m_width = 0;
     m_height = 0;
 }
@@ -70,7 +74,7 @@ bool DepthBuffer::CreateTexture(
         .Height = height,
         .DepthOrArraySize = 1,
         .MipLevels = 1,
-        .Format = kFormat,
+        .Format = kResourceFormat,
         .SampleDesc = { 1, 0 },
         .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
         .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
@@ -117,20 +121,54 @@ bool DepthBuffer::CreateTexture(
     device->CreateDepthStencilView(m_allocation->GetResource(), &dsvDesc, m_dsvHeap->GetCPUDescriptorHandleForHeapStart());
 
     m_currentLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+    m_currentSync = D3D12_BARRIER_SYNC_NONE;
+    m_currentAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
     m_width = width;
     m_height = height;
     return true;
 }
 
-void DepthBuffer::TransitionToWriteAndClear(ID3D12GraphicsCommandList10* commandList) {
-    const bool fromUndefined = (m_currentLayout == D3D12_BARRIER_LAYOUT_UNDEFINED);
+void DepthBuffer::CreateDepthSrv(
+    ID3D12Device16* device,
+    D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle) const {
+    if (!device || !m_allocation) {
+        return;
+    }
+    const D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{
+        .Format = kSrvFormat,
+        .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        .Texture2D = {
+            .MostDetailedMip = 0,
+            .MipLevels = 1,
+            .PlaneSlice = 0,
+            .ResourceMinLODClamp = 0.0f,
+        },
+    };
+    device->CreateShaderResourceView(m_allocation->GetResource(), &srvDesc, cpuHandle);
+}
+
+void DepthBuffer::Transition(
+    ID3D12GraphicsCommandList10* commandList,
+    D3D12_BARRIER_LAYOUT layoutAfter,
+    D3D12_BARRIER_SYNC syncAfter,
+    D3D12_BARRIER_ACCESS accessAfter) {
+    if (!m_allocation) {
+        return;
+    }
+    if (m_currentLayout == layoutAfter &&
+        m_currentSync == syncAfter &&
+        m_currentAccess == accessAfter) {
+        return;
+    }
+
     const D3D12_TEXTURE_BARRIER depthBarrier{
-        .SyncBefore = fromUndefined ? D3D12_BARRIER_SYNC_NONE : D3D12_BARRIER_SYNC_DEPTH_STENCIL,
-        .SyncAfter = D3D12_BARRIER_SYNC_DEPTH_STENCIL,
-        .AccessBefore = fromUndefined ? D3D12_BARRIER_ACCESS_NO_ACCESS : D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
-        .AccessAfter = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+        .SyncBefore = m_currentSync,
+        .SyncAfter = syncAfter,
+        .AccessBefore = m_currentAccess,
+        .AccessAfter = accessAfter,
         .LayoutBefore = m_currentLayout,
-        .LayoutAfter = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+        .LayoutAfter = layoutAfter,
         .pResource = m_allocation->GetResource(),
         .Subresources = {
             .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -148,9 +186,30 @@ void DepthBuffer::TransitionToWriteAndClear(ID3D12GraphicsCommandList10* command
         .pTextureBarriers = &depthBarrier,
     };
     commandList->Barrier(1, &barrierGroup);
-    m_currentLayout = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE;
+    m_currentLayout = layoutAfter;
+    m_currentSync = syncAfter;
+    m_currentAccess = accessAfter;
+}
 
+void DepthBuffer::TransitionToWriteAndClear(ID3D12GraphicsCommandList10* commandList) {
+    TransitionToDepthWrite(commandList);
     commandList->ClearDepthStencilView(GetDsvHandle(), D3D12_CLEAR_FLAG_DEPTH, kClearDepth, 0, 0, nullptr);
+}
+
+void DepthBuffer::TransitionToDepthWrite(ID3D12GraphicsCommandList10* commandList) {
+    Transition(
+        commandList,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+        D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE);
+}
+
+void DepthBuffer::TransitionToShaderRead(ID3D12GraphicsCommandList10* commandList) {
+    Transition(
+        commandList,
+        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE DepthBuffer::GetDsvHandle() const noexcept {

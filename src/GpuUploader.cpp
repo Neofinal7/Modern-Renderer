@@ -606,13 +606,14 @@ void GpuUploader::QueueAcquireBufferBarrier(
         return;
     }
     for (PendingAcquireBuffer& pending : m_pendingAcquireBuffers) {
-        if (pending.resource.Get() == resource && pending.batchFenceValue == 0) {
+        if (pending.resource.Get() == resource) {
             pending.syncAfter |= syncAfter;
             if (pending.accessAfter == D3D12_BARRIER_ACCESS_NO_ACCESS) {
                 pending.accessAfter = accessAfter;
             } else if (accessAfter != D3D12_BARRIER_ACCESS_NO_ACCESS) {
                 pending.accessAfter |= accessAfter;
             }
+            pending.batchFenceValue = 0;
             return;
         }
     }
@@ -633,7 +634,7 @@ void GpuUploader::QueueAcquireTextureBarrier(
         return;
     }
     for (PendingAcquireTexture& pending : m_pendingAcquireTextures) {
-        if (pending.resource.Get() == resource && pending.batchFenceValue == 0) {
+        if (pending.resource.Get() == resource) {
             pending.layoutAfter = finalLayout;
             pending.syncAfter |= syncAfter;
             if (pending.accessAfter == D3D12_BARRIER_ACCESS_NO_ACCESS) {
@@ -641,6 +642,7 @@ void GpuUploader::QueueAcquireTextureBarrier(
             } else if (accessAfter != D3D12_BARRIER_ACCESS_NO_ACCESS) {
                 pending.accessAfter |= accessAfter;
             }
+            pending.batchFenceValue = 0;
             return;
         }
     }

@@ -44,6 +44,12 @@ public:
         ID3D12GraphicsCommandList10* commandList,
         D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle);
 
+    void TransitionHdrToUav(ID3D12GraphicsCommandList10* commandList);
+    void BindHdrRtv(
+        ID3D12GraphicsCommandList10* commandList,
+        D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle,
+        bool clear = false);
+
     // Tonemap HDR -> LDR (compute). Leaves LDR in UNORDERED_ACCESS layout.
     void ExecuteTonemap(
         ID3D12GraphicsCommandList10* commandList,
@@ -56,7 +62,12 @@ public:
         ID3D12GraphicsCommandList10* commandList,
         ID3D12Resource* backBuffer);
 
+    [[nodiscard]] uint32_t GetHdrSrvIndex() const noexcept { return m_hdrSrvIndex; }
+    [[nodiscard]] uint32_t GetHdrUavIndex() const noexcept { return m_hdrUavIndex; }
     [[nodiscard]] uint32_t GetLdrUavIndex() const noexcept { return m_ldrUavIndex; }
+    [[nodiscard]] ID3D12Resource* GetHdrResource() const noexcept {
+        return m_hdrAllocation ? m_hdrAllocation->GetResource() : nullptr;
+    }
     [[nodiscard]] ID3D12Resource* GetLdrResource() const noexcept {
         return m_ldrAllocation ? m_ldrAllocation->GetResource() : nullptr;
     }
@@ -76,9 +87,12 @@ private:
     Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_hdrAllocation;
     Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_ldrAllocation;
     uint32_t m_hdrSrvIndex = UINT32_MAX;
+    uint32_t m_hdrUavIndex = UINT32_MAX;
     uint32_t m_ldrUavIndex = UINT32_MAX;
 
     D3D12_BARRIER_LAYOUT m_hdrLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+    D3D12_BARRIER_SYNC m_hdrSync = D3D12_BARRIER_SYNC_NONE;
+    D3D12_BARRIER_ACCESS m_hdrAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
     D3D12_BARRIER_LAYOUT m_ldrLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
     uint32_t m_width = 0;
     uint32_t m_height = 0;

@@ -11,6 +11,10 @@ class Dx12Context;
 struct GpuFrameTimings {
     double frameMs = 0.0;
     double lutMs = 0.0;
+    double cullMs = 0.0;
+    double visRasterMs = 0.0;
+    double hzbMs = 0.0;
+    double visShadeMs = 0.0;
     double meshletsMs = 0.0;
     double skyMs = 0.0;
     double alphaBlendMs = 0.0;
@@ -27,6 +31,12 @@ public:
     enum TimestampSlot : uint32_t {
         SlotFrameStart = 0,
         SlotAfterLut,
+        SlotAfterCull1,
+        SlotAfterRaster1,
+        SlotAfterHzb1,
+        SlotAfterCull2,
+        SlotAfterRaster2,
+        SlotAfterHzbFinal,
         SlotAfterOpaque,
         SlotAfterSky,
         SlotAfterAlphaBlend,

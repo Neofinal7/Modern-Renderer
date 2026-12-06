@@ -13,20 +13,26 @@ enum class ViewMode : uint32_t {
     LightingOnly,
     Albedo,
     Depth,
+    LodLevel,
+    RasterizerMode,
+    GroupResidency,
     Count
 };
 
 [[nodiscard]] inline const char* GetViewModeName(uint32_t mode) noexcept {
     switch (mode) {
-    case static_cast<uint32_t>(ViewMode::Lit):           return "Lit (PBR)";
-    case static_cast<uint32_t>(ViewMode::MeshletColors): return "Meshlet Colors";
-    case static_cast<uint32_t>(ViewMode::WorldNormals):  return "World Normals";
-    case static_cast<uint32_t>(ViewMode::Uv0):           return "UV0 Checker";
-    case static_cast<uint32_t>(ViewMode::MaterialId):    return "Material ID";
-    case static_cast<uint32_t>(ViewMode::LightingOnly):  return "Lighting Only";
-    case static_cast<uint32_t>(ViewMode::Albedo):        return "Albedo";
-    case static_cast<uint32_t>(ViewMode::Depth):         return "Depth (Reverse-Z)";
-    default:                                             return "Unknown";
+    case static_cast<uint32_t>(ViewMode::Lit):            return "Lit (PBR)";
+    case static_cast<uint32_t>(ViewMode::MeshletColors):  return "Cluster Colors";
+    case static_cast<uint32_t>(ViewMode::WorldNormals):   return "World Normals";
+    case static_cast<uint32_t>(ViewMode::Uv0):            return "UV0 Checker";
+    case static_cast<uint32_t>(ViewMode::MaterialId):     return "Material ID";
+    case static_cast<uint32_t>(ViewMode::LightingOnly):   return "Lighting Only";
+    case static_cast<uint32_t>(ViewMode::Albedo):         return "Albedo";
+    case static_cast<uint32_t>(ViewMode::Depth):          return "Depth (Reverse-Z)";
+    case static_cast<uint32_t>(ViewMode::LodLevel):       return "CLOD Level";
+    case static_cast<uint32_t>(ViewMode::RasterizerMode): return "HW vs SW vs AlphaMask";
+    case static_cast<uint32_t>(ViewMode::GroupResidency): return "Group Residency";
+    default:                                              return "Unknown";
     }
 }
 

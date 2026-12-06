@@ -165,7 +165,8 @@ bool Dx12Context::Initialize(
     uint32_t width,
     uint32_t height,
     bool enableDebugLayer,
-    const std::filesystem::path& scenePath) {
+    const std::filesystem::path& scenePath,
+    const NaniteSceneBuildOptions& naniteBuildOptions) {
     if (m_initialized) {
         return true;
     }
@@ -249,7 +250,7 @@ bool Dx12Context::Initialize(
         Shutdown();
         return false;
     }
-    if (!m_meshletScene.Initialize(*this, scenePath)) {
+    if (!m_nanitePipeline.Initialize(*this, m_depthBuffer, width, height, scenePath, naniteBuildOptions)) {
         Shutdown();
         return false;
     }
@@ -271,7 +272,7 @@ void Dx12Context::Shutdown() {
     }
     m_fence.Reset();
 
-    m_meshletScene.Shutdown(*this);
+    m_nanitePipeline.Shutdown(*this);
     m_sunAtmosphere.Shutdown(*this);
     m_sceneConstants.Shutdown(*this);
     m_textureManager.Shutdown(*this);
@@ -522,13 +523,21 @@ bool Dx12Context::VerifyModernFeatures() {
         return false;
     }
 
+    D3D12_FEATURE_DATA_D3D12_OPTIONS9 options9{};
+    m_supportsAtomicInt64Typed = SUCCEEDED(m_device->CheckFeatureSupport1(
+        D3D12_FEATURE_D3D12_OPTIONS9,
+        &options9,
+        sizeof(options9),
+        D3D12_SDK_VERSION)) && (options9.AtomicInt64OnTypedResourceSupported != FALSE);
+
     char msg[256];
     std::snprintf(
         msg,
         sizeof(msg),
-        "Highest Shader Model: %s (target: 6.9), EnhancedBarriers: TRUE, MeshShaderTier: %s",
+        "Highest Shader Model: %s (target: 6.9), EnhancedBarriers: TRUE, MeshShaderTier: %s, AtomicInt64Typed: %s",
         ShaderModelToString(m_highestShaderModel),
-        MeshShaderTierToString(m_meshShaderTier));
+        MeshShaderTierToString(m_meshShaderTier),
+        m_supportsAtomicInt64Typed ? "TRUE" : "FALSE");
     LogMessage("DX12", msg);
 
     if (m_highestShaderModel < D3D_SHADER_MODEL_6_9) {
@@ -852,6 +861,10 @@ bool Dx12Context::Resize(uint32_t width, uint32_t height) {
         m_initialized = false;
         return false;
     }
+    if (!m_nanitePipeline.Resize(*this, m_depthBuffer, width, height)) {
+        m_initialized = false;
+        return false;
+    }
 
     return true;
 }
@@ -892,43 +905,76 @@ bool Dx12Context::RenderFrame(
 
     static_cast<void>(m_gpuProfiler.ReadTimings(backBufferIndex));
 
+    const NaniteRenderOptions naniteOptions{
+        .errorThresholdPx = debugOptions.errorThresholdPx,
+        .swMaxExtentPx = 48.0f,
+        .enableFrustumCull = debugOptions.cullingEnabled,
+        .enableConeCull = debugOptions.cullingEnabled,
+        .enableHzbCull = debugOptions.cullingEnabled && debugOptions.enableHzbCull,
+        .enableSwRaster = debugOptions.enableSwRaster && m_nanitePipeline.SupportsSwRaster(),
+        .viewMode = debugOptions.viewMode,
+    };
+
     std::string statsText;
     if (debugOptions.showStatsOverlay) {
         const GpuFrameTimings& timings = m_gpuProfiler.GetLastTimings();
-        AppendFormat(statsText, "Modern Renderer  |  %s\n", m_adapterName.c_str());
+        const NaniteScene& naniteScene = m_nanitePipeline.GetScene();
+        const NaniteCullingStats& cullStats = m_nanitePipeline.GetCulling().GetLastStats();
+        const NaniteStreamingStats& streamStats = naniteScene.GetStreamingStats();
+
+        AppendFormat(statsText, "Nanite Virtualized Geometry  |  %s\n", m_adapterName.c_str());
         AppendFormat(
             statsText,
-            "%ux%u  VSync: %s  Culling: %s\n",
+            "%ux%u  VSync:%s  Cull:%s  HZB:%s  SW:%s  Err<=%.2fpx\n",
             m_width,
             m_height,
             m_vsyncEnabled ? "On" : "Off",
-            debugOptions.cullingEnabled ? "On" : "Off");
+            debugOptions.cullingEnabled ? "On" : "Off",
+            naniteOptions.enableHzbCull ? "On" : "Off",
+            naniteOptions.enableSwRaster ? "On" : "Off",
+            naniteOptions.errorThresholdPx);
         AppendFormat(
             statsText,
-            "View: %s  [M] cycle  [V] hide\n",
+            "View: %s  [M] cycle [1-9,0] [+/-] Err [H] HZB [R] SW [V] hide\n",
             GetViewModeName(debugOptions.viewMode));
         AppendFormat(statsText, "FPS: %.1f  CPU: %.2f ms\n", debugOptions.fps, debugOptions.cpuFrameMs);
         if (timings.valid) {
             AppendFormat(statsText, "GPU: %.2f ms\n", timings.frameMs);
-            AppendFormat(statsText, "  Meshlets + Lighting: %.2f ms\n", timings.meshletsMs);
-            AppendFormat(statsText, "  Sky + Atmosphere:    %.2f ms\n", timings.skyMs);
-            AppendFormat(statsText, "  Alpha Blend:         %.2f ms\n", timings.alphaBlendMs);
-            AppendFormat(statsText, "  Post-processing:     %.2f ms\n", timings.postProcessMs);
-            AppendFormat(statsText, "  Debug Overlay:       %.2f ms\n", timings.overlayMs);
-            AppendFormat(statsText, "  Transmittance LUT:   %.2f ms\n", timings.lutMs);
+            AppendFormat(statsText, "  Nanite Cull (2-Phase): %.2f ms\n", timings.cullMs);
+            AppendFormat(statsText, "  VisRaster (HW + SW):   %.2f ms\n", timings.visRasterMs);
+            AppendFormat(statsText, "  HZB Pyramid Build:     %.2f ms\n", timings.hzbMs);
+            AppendFormat(statsText, "  VisShade (Wave CS):    %.2f ms\n", timings.visShadeMs);
+            AppendFormat(statsText, "  Sky + AlphaBlend:      %.2f ms\n", timings.skyMs + timings.alphaBlendMs);
+            AppendFormat(statsText, "  Tonemap + Overlay:     %.2f ms\n", timings.postProcessMs + timings.overlayMs);
         } else {
             AppendFormat(statsText, "GPU: collecting timestamps...\n");
         }
         AppendFormat(
             statsText,
-            "Meshlets: %u (%u unique)  Instances: %u\n",
-            m_meshletScene.GetMeshletCount(),
-            m_meshletScene.GetUniqueMeshletCount(),
-            m_meshletScene.GetInstanceCount());
-        AppendFormat(
-            statsText,
-            "Triangles: %llu\n",
-            static_cast<unsigned long long>(m_meshletScene.GetTotalTriangleCount()));
+            "Scene: %llu src tris (%u inst, %u groups)  Pages: %u/%u (%.1f/%.1f MB)\n",
+            static_cast<unsigned long long>(naniteScene.GetTotalInstancedTriangles()),
+            naniteScene.GetInstanceCount(),
+            naniteScene.GetGroupCount(),
+            streamStats.residentPages,
+            streamStats.totalPages,
+            static_cast<double>(streamStats.residentBytes) / (1024.0 * 1024.0),
+            static_cast<double>(streamStats.poolCapacityBytes) / (1024.0 * 1024.0));
+        if (cullStats.valid) {
+            const uint32_t hwClusters = cullStats.phase1HwClusters + cullStats.phase2HwClusters;
+            const uint32_t swClusters = cullStats.phase1SwClusters + cullStats.phase2SwClusters;
+            const uint32_t maskClusters = cullStats.phase1AlphaMaskClusters + cullStats.phase2AlphaMaskClusters;
+            AppendFormat(
+                statsText,
+                "Cut: %llu tris | %u clusters (HW:%u SW:%u Mask:%u Blend:%u) | Cull(F:%u HZB:%u)\n",
+                static_cast<unsigned long long>(cullStats.visibleTriangles),
+                cullStats.visibleClusters,
+                hwClusters,
+                swClusters,
+                maskClusters,
+                cullStats.alphaBlendClusters,
+                cullStats.culledFrustumCone,
+                cullStats.culledHzb);
+        }
     }
 
     m_sceneConstants.Update(
@@ -962,19 +1008,28 @@ bool Dx12Context::RenderFrame(
     };
     m_commandList->SetDescriptorHeaps(2, descriptorHeaps);
 
+    m_nanitePipeline.PrepareFrame(m_commandList.Get(), backBufferIndex, camera, naniteOptions);
+
     m_gpuProfiler.BeginFrame(m_commandList.Get(), backBufferIndex);
 
     // Ensure atmospheric transmittance LUT is generated before scene and sky rendering.
     m_sunAtmosphere.EnsureTransmittanceLut(m_commandList.Get(), m_universalRootSignature.Get());
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterLut);
 
-    // Clear the Infinite Reverse-Z depth buffer and offscreen HDR color target.
     const bool skyVisible = IsSkyVisibleInViewMode(debugOptions.viewMode);
     const D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle = m_depthBuffer.GetDsvHandle();
-    m_depthBuffer.TransitionToWriteAndClear(m_commandList.Get());
-    m_hdrPipeline.BeginScenePass(m_commandList.Get(), dsvHandle);
+    const uint32_t sceneCbvIndex = m_sceneConstants.GetBindlessCbvIndex(backBufferIndex);
 
-    // Draw GPU-culled meshlets into the HDR target using AS + MS + PS PSO and bindless ResourceDescriptorHeap.
+    // Nanite 2-phase HZB CLOD culling + hybrid HW/SW Visibility raster + wave-scalarized PBR shading.
+    m_nanitePipeline.RenderVisibilityAndShade(
+        m_commandList.Get(),
+        m_universalRootSignature.Get(),
+        m_depthBuffer,
+        m_hdrPipeline,
+        m_gpuProfiler,
+        sceneCbvIndex,
+        naniteOptions);
+
     const D3D12_VIEWPORT viewport{
         .TopLeftX = 0.0f,
         .TopLeftY = 0.0f,
@@ -990,21 +1045,23 @@ bool Dx12Context::RenderFrame(
         .bottom = static_cast<LONG>(m_height),
     };
 
-    const uint32_t sceneCbvIndex = m_sceneConstants.GetBindlessCbvIndex(backBufferIndex);
+    m_hdrPipeline.BindHdrRtv(m_commandList.Get(), dsvHandle, false);
     m_commandList->RSSetViewports(1, &viewport);
     m_commandList->RSSetScissorRects(1, &scissorRect);
     m_commandList->SetGraphicsRootSignature(m_universalRootSignature.Get());
-    m_meshletScene.RenderOpaqueAndAlphaMask(
-        m_commandList.Get(), sceneCbvIndex, debugOptions.viewMode, debugOptions.cullingEnabled);
-    m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterOpaque);
 
     if (skyVisible) {
         m_sunAtmosphere.RenderSkySun(m_commandList.Get(), m_universalRootSignature.Get(), sceneCbvIndex);
     }
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterSky);
 
-    m_meshletScene.RenderAlphaBlend(
-        m_commandList.Get(), sceneCbvIndex, debugOptions.viewMode, debugOptions.cullingEnabled);
+    m_nanitePipeline.RenderAlphaBlend(
+        m_commandList.Get(),
+        m_universalRootSignature.Get(),
+        m_depthBuffer,
+        m_hdrPipeline,
+        sceneCbvIndex,
+        naniteOptions);
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterAlphaBlend);
 
     // Tonemap HDR target via cs_6_9 compute, optionally blend the stats overlay,
@@ -1029,6 +1086,7 @@ bool Dx12Context::RenderFrame(
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterOverlay);
 
     m_hdrPipeline.CopyLdrToBackBuffer(m_commandList.Get(), m_backBuffers[backBufferIndex].Get());
+    m_nanitePipeline.EndFrame(m_commandList.Get(), backBufferIndex, camera);
     m_gpuProfiler.EndFrameAndResolve(m_commandList.Get(), backBufferIndex);
 
     hr = m_commandList->Close();
