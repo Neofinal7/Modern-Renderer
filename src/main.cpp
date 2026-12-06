@@ -40,6 +40,9 @@ struct AppState {
     int lastMouseY = 0;
     uint32_t viewMode = 0;
     bool cullingEnabled = true;
+    bool enableHzbCull = true;
+    bool enableSwRaster = true;
+    float errorThresholdPx = 1.0f;
     bool showStatsOverlay = true;
     float smoothedFps = 60.0f;
     float smoothedCpuMs = 16.6f;
@@ -53,6 +56,13 @@ struct CliOptions {
     bool enableVSync = true;
     bool forceProcedural = false;
     uint32_t viewMode = 0;
+    float errorThresholdPx = 1.0f;
+    uint32_t vramBudgetMb = 256u;
+    bool streamOnDemand = false;
+    bool enableHzbCull = true;
+    bool enableSwRaster = true;
+    uint32_t proceduralSubdivisions = 6u;
+    uint32_t stressGridSize = 1u;
     std::filesystem::path scenePath;
 };
 
@@ -198,12 +208,38 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == 'V' && (lParam & (1LL << 30)) == 0) {
                 app->showStatsOverlay = !app->showStatsOverlay;
             }
-            if (wParam >= '1' && wParam <= '8' && (lParam & (1LL << 30)) == 0) {
-                app->viewMode = static_cast<uint32_t>(wParam - '1');
-                std::fprintf(stderr, "[VIEW] %s\n", GetViewModeName(app->viewMode));
+            if (wParam >= '1' && wParam <= '9' && (lParam & (1LL << 30)) == 0) {
+                const uint32_t mode = static_cast<uint32_t>(wParam - '1');
+                if (mode < static_cast<uint32_t>(ViewMode::Count)) {
+                    app->viewMode = mode;
+                    std::fprintf(stderr, "[VIEW] %s\n", GetViewModeName(app->viewMode));
+                }
+            }
+            if (wParam == '0' && (lParam & (1LL << 30)) == 0) {
+                const uint32_t mode = static_cast<uint32_t>(ViewMode::RasterizerMode);
+                if (mode < static_cast<uint32_t>(ViewMode::Count)) {
+                    app->viewMode = mode;
+                    std::fprintf(stderr, "[VIEW] %s\n", GetViewModeName(app->viewMode));
+                }
             }
             if (wParam == 'C' && (lParam & (1LL << 30)) == 0) {
                 app->cullingEnabled = !app->cullingEnabled;
+            }
+            if (wParam == 'H' && (lParam & (1LL << 30)) == 0) {
+                app->enableHzbCull = !app->enableHzbCull;
+                std::fprintf(stderr, "[NANITE] HZB Occlusion: %s\n", app->enableHzbCull ? "On" : "Off");
+            }
+            if (wParam == 'R' && (lParam & (1LL << 30)) == 0) {
+                app->enableSwRaster = !app->enableSwRaster;
+                std::fprintf(stderr, "[NANITE] SW Rasterizer: %s\n", app->enableSwRaster ? "On" : "Off");
+            }
+            if (wParam == VK_OEM_PLUS && (lParam & (1LL << 30)) == 0) {
+                app->errorThresholdPx = std::min(32.0f, app->errorThresholdPx * 1.25f);
+                std::fprintf(stderr, "[NANITE] Error threshold: %.2f px\n", app->errorThresholdPx);
+            }
+            if (wParam == VK_OEM_MINUS && (lParam & (1LL << 30)) == 0) {
+                app->errorThresholdPx = std::max(0.1f, app->errorThresholdPx / 1.25f);
+                std::fprintf(stderr, "[NANITE] Error threshold: %.2f px\n", app->errorThresholdPx);
             }
         }
         return 0;
@@ -265,6 +301,21 @@ bool ParseUnsignedInt(const wchar_t* valueStart, uint32_t& outValue) noexcept {
     return true;
 }
 
+bool ParseFloatRange(const wchar_t* valueStart, float minVal, float maxVal, float& outValue) noexcept {
+    if (!valueStart || *valueStart == L'\0') {
+        return false;
+    }
+    wchar_t* endPtr = nullptr;
+    errno = 0;
+    const double parsed = std::wcstod(valueStart, &endPtr);
+    if (endPtr == valueStart || *endPtr != L'\0' || errno == ERANGE ||
+        parsed < static_cast<double>(minVal) || parsed > static_cast<double>(maxVal)) {
+        return false;
+    }
+    outValue = static_cast<float>(parsed);
+    return true;
+}
+
 bool ParseViewMode(const wchar_t* valueStart, uint32_t& outMode) noexcept {
     if (!valueStart || valueStart[0] < L'0' || valueStart[0] > L'9') {
         return false;
@@ -300,6 +351,43 @@ bool ParseCliArgs(CliOptions& outOptions) {
             outOptions.forceProcedural = true;
         } else if (arg == L"--meshlet-colors") {
             outOptions.viewMode = static_cast<uint32_t>(ViewMode::MeshletColors);
+        } else if (arg == L"--stream-on-demand") {
+            outOptions.streamOnDemand = true;
+        } else if (arg == L"--no-sw-raster") {
+            outOptions.enableSwRaster = false;
+        } else if (arg == L"--no-hzb") {
+            outOptions.enableHzbCull = false;
+        } else if (arg == L"--error-threshold") {
+            if (i + 1 >= argc || !ParseFloatRange(argv[i + 1], 0.1f, 32.0f, outOptions.errorThresholdPx)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --error-threshold (0.1-32.0).\n");
+                ok = false;
+                break;
+            }
+            ++i;
+        } else if (arg == L"--vram-budget-mb") {
+            if (i + 1 >= argc || !ParseUnsignedInt(argv[i + 1], outOptions.vramBudgetMb) ||
+                outOptions.vramBudgetMb < 8u || outOptions.vramBudgetMb > 4096u) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --vram-budget-mb (8-4096).\n");
+                ok = false;
+                break;
+            }
+            ++i;
+        } else if (arg == L"--procedural-subdiv") {
+            if (i + 1 >= argc || !ParseUnsignedInt(argv[i + 1], outOptions.proceduralSubdivisions) ||
+                outOptions.proceduralSubdivisions < 1u || outOptions.proceduralSubdivisions > 9u) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --procedural-subdiv (1-9).\n");
+                ok = false;
+                break;
+            }
+            ++i;
+        } else if (arg == L"--stress-grid") {
+            if (i + 1 >= argc || !ParseUnsignedInt(argv[i + 1], outOptions.stressGridSize) ||
+                outOptions.stressGridSize < 1u || outOptions.stressGridSize > 16u) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --stress-grid (1-16).\n");
+                ok = false;
+                break;
+            }
+            ++i;
         } else if (arg == L"--view-mode") {
             if (i + 1 >= argc || !ParseViewMode(argv[i + 1], outOptions.viewMode)) {
                 std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --view-mode (0-%u).\n",
@@ -413,6 +501,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
 
     AppState app{};
     app.viewMode = cli.viewMode;
+    app.enableHzbCull = cli.enableHzbCull;
+    app.enableSwRaster = cli.enableSwRaster;
+    app.errorThresholdPx = cli.errorThresholdPx;
 
     HWND hwnd = CreateWindowExW(
         0,
@@ -441,7 +532,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     const uint32_t clientWidth = static_cast<uint32_t>(clientRect.right - clientRect.left);
     const uint32_t clientHeight = static_cast<uint32_t>(clientRect.bottom - clientRect.top);
 
-    if (!app.dx12.Initialize(hwnd, clientWidth, clientHeight, cli.debugLayer, cli.scenePath)) {
+    const NaniteSceneBuildOptions buildOptions{
+        .vramBudgetMb = cli.vramBudgetMb,
+        .proceduralSubdivisions = cli.proceduralSubdivisions,
+        .stressGridSize = cli.stressGridSize,
+        .streamOnDemand = cli.streamOnDemand,
+    };
+
+    if (!app.dx12.Initialize(hwnd, clientWidth, clientHeight, cli.debugLayer, cli.scenePath, buildOptions)) {
         ReportStartupError(
             L"Failed to initialize DirectX 12 or load scene.",
             "Failed to initialize DirectX 12 or load scene.",
@@ -452,13 +550,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     app.dx12.SetVSync(cli.enableVSync);
 
     // Frame camera on the loaded scene's bounding sphere using Infinite Reverse-Z projection.
-    const DirectX::XMFLOAT3 sceneCenter = app.dx12.GetMeshletScene().GetBoundsCenter();
-    const float sceneRadius = app.dx12.GetMeshletScene().GetBoundsRadius();
+    const DirectX::XMFLOAT3 sceneCenter = app.dx12.GetNanitePipeline().GetBoundsCenter();
+    const float sceneRadius = app.dx12.GetNanitePipeline().GetBoundsRadius();
     const float aspectRatio = static_cast<float>(clientWidth) / static_cast<float>(std::max(1u, clientHeight));
+    // Use a tight near plane in Infinite Reverse-Z so close-range inspection never clips
+    // or clamps ComputeBoundsErrorPx distance denominators on Bistro-scale scenes.
+    const float nearPlane = std::clamp(sceneRadius * 0.0005f, 0.01f, 0.05f);
     app.camera.SetPerspective(
         DirectX::XMConvertToRadians(60.0f),
         aspectRatio,
-        std::max(0.01f, sceneRadius * 0.02f));
+        nearPlane);
     app.camera.SetMoveSpeed(std::max(1.0f, sceneRadius * 2.0f));
     app.camera.LookAt(
         DirectX::XMFLOAT3{ sceneCenter.x, sceneCenter.y, sceneCenter.z - sceneRadius * 2.5f },
@@ -513,7 +614,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             wchar_t title[256];
             swprintf_s(
                 title,
-                L"Modern Renderer (DX12 Agility 1.620.1 | SM 6.9 | Meshlet Pipeline) | %.0f FPS | %hs",
+                L"Modern Renderer (DX12 Agility 1.620.1 | SM 6.9 | Nanite Virtual Geometry) | %.0f FPS | %hs",
                 app.smoothedFps,
                 GetViewModeName(app.viewMode));
             SetWindowTextW(hwnd, title);
@@ -535,6 +636,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         const FrameDebugOptions debugOptions{
             .viewMode = app.viewMode,
             .cullingEnabled = app.cullingEnabled,
+            .enableHzbCull = app.enableHzbCull,
+            .enableSwRaster = app.enableSwRaster,
+            .errorThresholdPx = app.errorThresholdPx,
             .showStatsOverlay = app.showStatsOverlay,
             .cpuFrameMs = app.smoothedCpuMs,
             .fps = app.smoothedFps,

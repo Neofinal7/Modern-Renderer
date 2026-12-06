@@ -158,8 +158,19 @@ add_executable(ModernRenderer WIN32
     src/GpuUploader.cpp
     src/HdrPipeline.hpp
     src/HdrPipeline.cpp
+    src/ClusterLodImpl.cpp
     src/MeshletScene.hpp
     src/MeshletScene.cpp
+    src/NaniteClodHelpers.hpp
+    src/NaniteCulling.hpp
+    src/NaniteCulling.cpp
+    src/NanitePipeline.hpp
+    src/NanitePipeline.cpp
+    src/NaniteScene.hpp
+    src/NaniteScene.cpp
+    src/NaniteTypes.hpp
+    src/NaniteVisibility.hpp
+    src/NaniteVisibility.cpp
     src/SamplerManager.hpp
     src/SamplerManager.cpp
     src/SceneConstants.hpp
@@ -171,8 +182,14 @@ add_executable(ModernRenderer WIN32
     src/ViewModes.hpp
     shaders/scene_constants.hlsli
     shaders/atmosphere_common.hlsli
+    shaders/nanite_common.hlsli
+    shaders/nanite_pbr.hlsli
     shaders/debug_overlay.hlsl
     shaders/meshlet.hlsl
+    shaders/nanite_cull.hlsl
+    shaders/nanite_hzb.hlsl
+    shaders/nanite_vis_raster.hlsl
+    shaders/nanite_vis_shade.hlsl
     shaders/sky_sun.hlsl
     shaders/tonemap.hlsl
     shaders/transmittance_lut.hlsl
@@ -188,6 +205,7 @@ target_include_directories(ModernRenderer BEFORE PRIVATE
 
 target_include_directories(ModernRenderer PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${meshoptimizer_SOURCE_DIR}/demo"
 )
 
 target_compile_definitions(ModernRenderer PRIVATE
@@ -224,6 +242,10 @@ target_link_libraries(ModernRenderer PRIVATE
 # Compile HLSL shaders (Shader Model 6.9) at build time via DXC
 # ------------------------------------------------------------------------------
 set_source_files_properties(shaders/meshlet.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/nanite_cull.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/nanite_hzb.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/nanite_vis_raster.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/nanite_vis_shade.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/sky_sun.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/tonemap.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/transmittance_lut.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
@@ -231,7 +253,13 @@ set_source_files_properties(shaders/debug_overlay.hlsl PROPERTIES VS_TOOL_OVERRI
 
 set(SCENE_CONSTANTS_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene_constants.hlsli")
 set(ATMOSPHERE_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/atmosphere_common.hlsli")
+set(NANITE_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_common.hlsli")
+set(NANITE_PBR_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_pbr.hlsli")
 set(MESHLET_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/meshlet.hlsl")
+set(NANITE_HZB_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_hzb.hlsl")
+set(NANITE_CULL_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_cull.hlsl")
+set(NANITE_VIS_RASTER_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_vis_raster.hlsl")
+set(NANITE_VIS_SHADE_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_vis_shade.hlsl")
 set(SKY_SUN_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sky_sun.hlsl")
 set(TONEMAP_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/tonemap.hlsl")
 set(TRANSMITTANCE_LUT_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/transmittance_lut.hlsl")
@@ -242,6 +270,28 @@ set(MESHLET_MS_DXIL "${SHADER_STAGE_DIR}/meshlet.ms.dxil")
 set(MESHLET_PS_DXIL "${SHADER_STAGE_DIR}/meshlet.ps.dxil")
 set(MESHLET_PS_ALPHAMASK_DXIL "${SHADER_STAGE_DIR}/meshlet.alphamask.ps.dxil")
 set(MESHLET_PS_ALPHABLEND_DXIL "${SHADER_STAGE_DIR}/meshlet.alphablend.ps.dxil")
+set(NANITE_HZB_DXIL "${SHADER_STAGE_DIR}/nanite_hzb_downsample.cs.dxil")
+set(NANITE_CLEAR_FRAME_DXIL "${SHADER_STAGE_DIR}/nanite_clear_frame.cs.dxil")
+set(NANITE_RESET_PHASE2_DXIL "${SHADER_STAGE_DIR}/nanite_reset_phase2.cs.dxil")
+set(NANITE_INSTANCE_CULL_DXIL "${SHADER_STAGE_DIR}/nanite_instance_cull.cs.dxil")
+set(NANITE_P2_INSTANCE_CULL_DXIL "${SHADER_STAGE_DIR}/nanite_phase2_instance_cull.cs.dxil")
+set(NANITE_BVH_TRAVERSE_DXIL "${SHADER_STAGE_DIR}/nanite_bvh_traverse.cs.dxil")
+set(NANITE_GROUP_CUT_DXIL "${SHADER_STAGE_DIR}/nanite_group_cut.cs.dxil")
+set(NANITE_P2_CLUSTER_CULL_DXIL "${SHADER_STAGE_DIR}/nanite_phase2_cluster_cull.cs.dxil")
+set(NANITE_BUILD_INDIRECT_DXIL "${SHADER_STAGE_DIR}/nanite_build_indirect.cs.dxil")
+set(NANITE_BUILD_P2_BVH_ARG_DXIL "${SHADER_STAGE_DIR}/nanite_build_phase2_bvh_arg.cs.dxil")
+set(NANITE_CLEAR_VIS_DXIL "${SHADER_STAGE_DIR}/nanite_clear_vis.cs.dxil")
+set(NANITE_HW_VIS_MS_DXIL "${SHADER_STAGE_DIR}/nanite_hw_vis.ms.dxil")
+set(NANITE_HW_VIS_PS_DXIL "${SHADER_STAGE_DIR}/nanite_hw_vis.ps.dxil")
+set(NANITE_HW_VIS_MASK_MS_DXIL "${SHADER_STAGE_DIR}/nanite_hw_vis_mask.ms.dxil")
+set(NANITE_HW_VIS_MASK_PS_DXIL "${SHADER_STAGE_DIR}/nanite_hw_vis_mask.ps.dxil")
+set(NANITE_SW_RASTER_DXIL "${SHADER_STAGE_DIR}/nanite_sw_raster.cs.dxil")
+set(NANITE_RESOLVE_VIS_DXIL "${SHADER_STAGE_DIR}/nanite_resolve_vis.cs.dxil")
+set(NANITE_SW_DSV_MS_DXIL "${SHADER_STAGE_DIR}/nanite_sw_dsv.ms.dxil")
+set(NANITE_SW_DSV_PS_DXIL "${SHADER_STAGE_DIR}/nanite_sw_dsv.ps.dxil")
+set(NANITE_ALPHA_BLEND_MS_DXIL "${SHADER_STAGE_DIR}/nanite_alpha_blend.ms.dxil")
+set(NANITE_ALPHA_BLEND_PS_DXIL "${SHADER_STAGE_DIR}/nanite_alpha_blend.ps.dxil")
+set(NANITE_VIS_SHADE_DXIL "${SHADER_STAGE_DIR}/nanite_vis_shade.cs.dxil")
 set(SKY_SUN_MS_DXIL "${SHADER_STAGE_DIR}/sky_sun.ms.dxil")
 set(SKY_SUN_PS_DXIL "${SHADER_STAGE_DIR}/sky_sun.ps.dxil")
 set(TONEMAP_CS_DXIL "${SHADER_STAGE_DIR}/tonemap.cs.dxil")
@@ -348,6 +398,41 @@ add_custom_command(
     VERBATIM
 )
 
+function(add_nanite_shader OUT_VAR TARGET ENTRY SOURCE)
+    set(EXTRA_FLAGS ${ARGN})
+    add_custom_command(
+        OUTPUT "${${OUT_VAR}}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+        COMMAND "${DXC_EXECUTABLE}" -T ${TARGET} -E ${ENTRY} ${EXTRA_FLAGS} ${DXC_COMMON_FLAGS} -Fo "${${OUT_VAR}}" "${SOURCE}"
+        DEPENDS "${SOURCE}" "${SCENE_CONSTANTS_HLSLI}" "${ATMOSPHERE_COMMON_HLSLI}" "${NANITE_COMMON_HLSLI}" "${NANITE_PBR_HLSLI}"
+        COMMENT "Compiling ${ENTRY} (${TARGET}) with DXC"
+        VERBATIM
+    )
+endfunction()
+
+add_nanite_shader(NANITE_HZB_DXIL              cs_6_9 HzbDownsampleCS       "${NANITE_HZB_SHADER_SOURCE}")
+add_nanite_shader(NANITE_CLEAR_FRAME_DXIL      cs_6_9 ClearFrameCS          "${NANITE_CULL_SHADER_SOURCE}")
+add_nanite_shader(NANITE_RESET_PHASE2_DXIL     cs_6_9 ResetPhase2QueuesCS   "${NANITE_CULL_SHADER_SOURCE}")
+add_nanite_shader(NANITE_INSTANCE_CULL_DXIL    cs_6_9 InstanceCullCS        "${NANITE_CULL_SHADER_SOURCE}")
+add_nanite_shader(NANITE_P2_INSTANCE_CULL_DXIL cs_6_9 Phase2InstanceCullCS  "${NANITE_CULL_SHADER_SOURCE}")
+add_nanite_shader(NANITE_BVH_TRAVERSE_DXIL     cs_6_9 BvhTraverseCS         "${NANITE_CULL_SHADER_SOURCE}")
+add_nanite_shader(NANITE_GROUP_CUT_DXIL        cs_6_9 GroupCutAndClassifyCS "${NANITE_CULL_SHADER_SOURCE}")
+add_nanite_shader(NANITE_P2_CLUSTER_CULL_DXIL  cs_6_9 Phase2ClusterCullCS   "${NANITE_CULL_SHADER_SOURCE}")
+add_nanite_shader(NANITE_BUILD_INDIRECT_DXIL   cs_6_9 BuildIndirectArgsCS   "${NANITE_CULL_SHADER_SOURCE}")
+add_nanite_shader(NANITE_BUILD_P2_BVH_ARG_DXIL cs_6_9 BuildPhase2BvhArgCS   "${NANITE_CULL_SHADER_SOURCE}")
+add_nanite_shader(NANITE_CLEAR_VIS_DXIL        cs_6_9 ClearVisCS            "${NANITE_VIS_RASTER_SHADER_SOURCE}")
+add_nanite_shader(NANITE_HW_VIS_MS_DXIL        ms_6_9 HwVisMS               "${NANITE_VIS_RASTER_SHADER_SOURCE}")
+add_nanite_shader(NANITE_HW_VIS_PS_DXIL        ps_6_9 HwVisPS               "${NANITE_VIS_RASTER_SHADER_SOURCE}")
+add_nanite_shader(NANITE_HW_VIS_MASK_MS_DXIL   ms_6_9 HwVisMS               "${NANITE_VIS_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
+add_nanite_shader(NANITE_HW_VIS_MASK_PS_DXIL   ps_6_9 HwVisPS               "${NANITE_VIS_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
+add_nanite_shader(NANITE_SW_RASTER_DXIL        cs_6_9 SwRasterOpaqueCS      "${NANITE_VIS_RASTER_SHADER_SOURCE}")
+add_nanite_shader(NANITE_RESOLVE_VIS_DXIL      cs_6_9 ResolveVisAndDepthCS  "${NANITE_VIS_RASTER_SHADER_SOURCE}")
+add_nanite_shader(NANITE_SW_DSV_MS_DXIL        ms_6_9 SwDepthToDsvMS        "${NANITE_VIS_RASTER_SHADER_SOURCE}")
+add_nanite_shader(NANITE_SW_DSV_PS_DXIL        ps_6_9 SwDepthToDsvPS        "${NANITE_VIS_RASTER_SHADER_SOURCE}")
+add_nanite_shader(NANITE_ALPHA_BLEND_MS_DXIL   ms_6_9 AlphaBlendMS          "${NANITE_VIS_RASTER_SHADER_SOURCE}")
+add_nanite_shader(NANITE_ALPHA_BLEND_PS_DXIL   ps_6_9 AlphaBlendPS          "${NANITE_VIS_RASTER_SHADER_SOURCE}")
+add_nanite_shader(NANITE_VIS_SHADE_DXIL        cs_6_9 VisShadeCS            "${NANITE_VIS_SHADE_SHADER_SOURCE}")
+
 add_custom_target(CompileShaders ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ModernRenderer>/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -356,13 +441,43 @@ add_custom_target(CompileShaders ALL
         "${MESHLET_PS_DXIL}"
         "${MESHLET_PS_ALPHAMASK_DXIL}"
         "${MESHLET_PS_ALPHABLEND_DXIL}"
+        "${NANITE_HZB_DXIL}"
+        "${NANITE_CLEAR_FRAME_DXIL}"
+        "${NANITE_RESET_PHASE2_DXIL}"
+        "${NANITE_INSTANCE_CULL_DXIL}"
+        "${NANITE_P2_INSTANCE_CULL_DXIL}"
+        "${NANITE_BVH_TRAVERSE_DXIL}"
+        "${NANITE_GROUP_CUT_DXIL}"
+        "${NANITE_P2_CLUSTER_CULL_DXIL}"
+        "${NANITE_BUILD_INDIRECT_DXIL}"
+        "${NANITE_BUILD_P2_BVH_ARG_DXIL}"
+        "${NANITE_CLEAR_VIS_DXIL}"
+        "${NANITE_HW_VIS_MS_DXIL}"
+        "${NANITE_HW_VIS_PS_DXIL}"
+        "${NANITE_HW_VIS_MASK_MS_DXIL}"
+        "${NANITE_HW_VIS_MASK_PS_DXIL}"
+        "${NANITE_SW_RASTER_DXIL}"
+        "${NANITE_RESOLVE_VIS_DXIL}"
+        "${NANITE_SW_DSV_MS_DXIL}"
+        "${NANITE_SW_DSV_PS_DXIL}"
+        "${NANITE_ALPHA_BLEND_MS_DXIL}"
+        "${NANITE_ALPHA_BLEND_PS_DXIL}"
+        "${NANITE_VIS_SHADE_DXIL}"
         "${SKY_SUN_MS_DXIL}"
         "${SKY_SUN_PS_DXIL}"
         "${TONEMAP_CS_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}"
         "${DEBUG_OVERLAY_CS_DXIL}"
         "$<TARGET_FILE_DIR:ModernRenderer>/shaders/"
-    DEPENDS "${MESHLET_AS_DXIL}" "${MESHLET_MS_DXIL}" "${MESHLET_PS_DXIL}" "${MESHLET_PS_ALPHAMASK_DXIL}" "${MESHLET_PS_ALPHABLEND_DXIL}" "${SKY_SUN_MS_DXIL}" "${SKY_SUN_PS_DXIL}" "${TONEMAP_CS_DXIL}" "${TRANSMITTANCE_LUT_CS_DXIL}" "${DEBUG_OVERLAY_CS_DXIL}"
+    DEPENDS
+        "${MESHLET_AS_DXIL}" "${MESHLET_MS_DXIL}" "${MESHLET_PS_DXIL}" "${MESHLET_PS_ALPHAMASK_DXIL}" "${MESHLET_PS_ALPHABLEND_DXIL}"
+        "${NANITE_HZB_DXIL}" "${NANITE_CLEAR_FRAME_DXIL}" "${NANITE_RESET_PHASE2_DXIL}" "${NANITE_INSTANCE_CULL_DXIL}"
+        "${NANITE_P2_INSTANCE_CULL_DXIL}" "${NANITE_BVH_TRAVERSE_DXIL}" "${NANITE_GROUP_CUT_DXIL}" "${NANITE_P2_CLUSTER_CULL_DXIL}"
+        "${NANITE_BUILD_INDIRECT_DXIL}" "${NANITE_BUILD_P2_BVH_ARG_DXIL}"
+        "${NANITE_CLEAR_VIS_DXIL}" "${NANITE_HW_VIS_MS_DXIL}" "${NANITE_HW_VIS_PS_DXIL}" "${NANITE_HW_VIS_MASK_MS_DXIL}" "${NANITE_HW_VIS_MASK_PS_DXIL}"
+        "${NANITE_SW_RASTER_DXIL}" "${NANITE_RESOLVE_VIS_DXIL}" "${NANITE_SW_DSV_MS_DXIL}" "${NANITE_SW_DSV_PS_DXIL}"
+        "${NANITE_ALPHA_BLEND_MS_DXIL}" "${NANITE_ALPHA_BLEND_PS_DXIL}" "${NANITE_VIS_SHADE_DXIL}"
+        "${SKY_SUN_MS_DXIL}" "${SKY_SUN_PS_DXIL}" "${TONEMAP_CS_DXIL}" "${TRANSMITTANCE_LUT_CS_DXIL}" "${DEBUG_OVERLAY_CS_DXIL}"
     COMMENT "Staging compiled SM 6.9 shaders to $<TARGET_FILE_DIR:ModernRenderer>/shaders/"
 )
 
@@ -389,8 +504,11 @@ enable_testing()
 
 add_executable(RendererUnitTests
     tests/RendererUnitTests.cpp
+    src/ClusterLodImpl.cpp
     src/GpuUploader.hpp
     src/GpuUploader.cpp
+    src/NaniteClodHelpers.hpp
+    src/NaniteTypes.hpp
     src/SamplerManager.hpp
     src/SamplerManager.cpp
 )
@@ -404,6 +522,7 @@ target_include_directories(RendererUnitTests BEFORE PRIVATE
 
 target_include_directories(RendererUnitTests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${meshoptimizer_SOURCE_DIR}/demo"
 )
 
 target_compile_definitions(RendererUnitTests PRIVATE
@@ -426,6 +545,7 @@ endif()
 target_link_libraries(RendererUnitTests PRIVATE
     D3D12MemoryAllocator
     fastgltf::fastgltf
+    meshoptimizer
     d3d12
 )
 

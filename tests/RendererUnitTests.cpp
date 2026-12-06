@@ -1,10 +1,14 @@
 #include "GpuUploader.hpp"
 #include "HdrPipeline.hpp"
 #include "MeshletScene.hpp"
+#include "NaniteClodHelpers.hpp"
+#include "NaniteTypes.hpp"
 #include "SamplerManager.hpp"
 #include "SceneConstants.hpp"
 #include "SunAtmosphere.hpp"
 
+#include <clusterlod.h>
+#include <meshoptimizer.h>
 #include <DirectXMath.h>
 
 #include <algorithm>
@@ -410,6 +414,403 @@ void TestEonDiffuseEnergyConservation() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// 8. Nanite CLOD DAG Error Monotonicity, Cluster Bounds & Struct Layout Tests
+// -----------------------------------------------------------------------------
+static_assert(sizeof(NaniteBvhNode) == 32);
+static_assert(sizeof(NaniteGroup) == 32);
+static_assert(sizeof(NaniteCluster) == 64);
+static_assert(sizeof(NanitePrimitiveInfo) == 32);
+static_assert(sizeof(NaniteInstanceData) == 192);
+static_assert((sizeof(NaniteFrameConstantsData) % 16) == 0);
+static_assert(sizeof(NaniteQueueTable) == 48);
+
+void TestNaniteClusterLodHierarchyAndInvariants() {
+    // Build subdivided octahedron (20480 triangles) and run clodBuild + conservative error propagation + clodBuildHierarchy.
+    std::vector<DirectX::XMFLOAT3> positions = {
+        {  0.0f,  1.0f,  0.0f },
+        {  1.0f,  0.0f,  0.0f },
+        {  0.0f,  0.0f,  1.0f },
+        { -1.0f,  0.0f,  0.0f },
+        {  0.0f,  0.0f, -1.0f },
+        {  0.0f, -1.0f,  0.0f },
+    };
+    std::vector<uint32_t> indices = {
+        0, 1, 2,  0, 2, 3,  0, 3, 4,  0, 4, 1,
+        5, 2, 1,  5, 3, 2,  5, 4, 3,  5, 1, 4,
+    };
+    for (int sub = 0; sub < 5; ++sub) {
+        std::unordered_map<uint64_t, uint32_t> midpointCache;
+        std::vector<uint32_t> nextIndices;
+        nextIndices.reserve(indices.size() * 4);
+        auto getMid = [&](uint32_t a, uint32_t b) -> uint32_t {
+            const uint64_t key = (static_cast<uint64_t>(std::min(a, b)) << 32) | std::max(a, b);
+            auto it = midpointCache.find(key);
+            if (it != midpointCache.end()) return it->second;
+            const DirectX::XMFLOAT3& va = positions[a];
+            const DirectX::XMFLOAT3& vb = positions[b];
+            DirectX::XMFLOAT3 m{ 0.5f * (va.x + vb.x), 0.5f * (va.y + vb.y), 0.5f * (va.z + vb.z) };
+            const float invLen = 1.0f / std::sqrt(m.x * m.x + m.y * m.y + m.z * m.z);
+            m.x *= invLen; m.y *= invLen; m.z *= invLen;
+            const uint32_t idx = static_cast<uint32_t>(positions.size());
+            positions.push_back(m);
+            midpointCache[key] = idx;
+            return idx;
+        };
+        for (size_t i = 0; i < indices.size(); i += 3) {
+            const uint32_t a = indices[i];
+            const uint32_t b = indices[i + 1];
+            const uint32_t c = indices[i + 2];
+            const uint32_t ab = getMid(a, b);
+            const uint32_t bc = getMid(b, c);
+            const uint32_t ca = getMid(c, a);
+            nextIndices.insert(nextIndices.end(), { a, ab, ca,  ab, b, bc,  ca, bc, c,  ab, bc, ca });
+        }
+        indices.swap(nextIndices);
+    }
+
+    const clodConfig cfg = nanite_clod::MakeNaniteClodConfig();
+    CHECK(!cfg.simplify_fallback_sloppy);
+    CHECK(!cfg.simplify_permissive);
+    CHECK(cfg.simplify_fallback_permissive);
+    CHECK(cfg.simplify_preserve_folds);
+    CHECK(!cfg.simplify_error_clamped);
+
+    clodMesh mesh{};
+    mesh.indices = indices.data();
+    mesh.index_count = indices.size();
+    mesh.vertex_count = positions.size();
+    mesh.vertex_positions = &positions[0].x;
+    mesh.vertex_positions_stride = sizeof(DirectX::XMFLOAT3);
+
+    struct RecCluster {
+        int refined;
+        size_t vertCount;
+        size_t triCount;
+        std::vector<uint32_t> localVerts;
+        std::vector<uint8_t> localTris;
+    };
+    std::vector<clodGroup> groups;
+    std::vector<uint32_t> groupClusterOffsets;
+    std::vector<RecCluster> allClusters;
+
+    clodBuild(cfg, mesh, [&](clodGroup g, const clodCluster* cls, size_t count) -> int {
+        const int id = static_cast<int>(groups.size());
+        groups.push_back(g);
+        groupClusterOffsets.push_back(static_cast<uint32_t>(allClusters.size()));
+        for (size_t i = 0; i < count; ++i) {
+            CHECK(cls[i].vertex_count <= kNaniteMaxVerticesPerCluster);
+            CHECK(cls[i].index_count / 3 <= kNaniteMaxTrianglesPerCluster);
+            std::vector<uint32_t> lv(cls[i].vertex_count);
+            std::vector<uint8_t> lt(cls[i].index_count);
+            const size_t vc = clodLocalIndices(lv.data(), lt.data(), cls[i].indices, cls[i].index_count);
+            CHECK(vc == cls[i].vertex_count && vc > 0);
+            lv.resize(vc);
+            allClusters.push_back(RecCluster{
+                .refined = cls[i].refined,
+                .vertCount = vc,
+                .triCount = cls[i].index_count / 3,
+                .localVerts = std::move(lv),
+                .localTris = std::move(lt),
+            });
+        }
+        return id;
+    });
+
+    CHECK(!groups.empty());
+    std::vector<float> rawQemErrors(groups.size());
+    std::vector<nanite_clod::ErrorGroupView> errGroups(groups.size());
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        rawQemErrors[gi] = groups[gi].simplified.error;
+        const uint32_t offset = groupClusterOffsets[gi];
+        const uint32_t nextOffset = (gi + 1 < groups.size())
+            ? groupClusterOffsets[gi + 1]
+            : static_cast<uint32_t>(allClusters.size());
+        errGroups[gi] = nanite_clod::ErrorGroupView{
+            .clusterOffset = offset,
+            .clusterCount = nextOffset - offset,
+            .reportedError = rawQemErrors[gi],
+        };
+    }
+    std::vector<nanite_clod::ErrorClusterView> errClusters(allClusters.size());
+    for (size_t ci = 0; ci < allClusters.size(); ++ci) {
+        errClusters[ci] = nanite_clod::ErrorClusterView{
+            .refinedGroup = allClusters[ci].refined,
+            .primVertexIndices = allClusters[ci].localVerts,
+            .localTriangles = allClusters[ci].localTris,
+        };
+    }
+    const std::vector<float> conservativeErrors = nanite_clod::ComputeConservativeGroupErrors(
+        errGroups,
+        errClusters,
+        positions,
+        positions);
+    CHECK(conservativeErrors.size() == groups.size());
+    size_t boundedTightlyCount = 0;
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        if (rawQemErrors[gi] < 1e29f) {
+            CHECK(conservativeErrors[gi] >= rawQemErrors[gi]);
+            if (groups[gi].depth >= 2 && conservativeErrors[gi] > rawQemErrors[gi] * 1.5f) {
+                ++boundedTightlyCount;
+            }
+        }
+        groups[gi].simplified.error = conservativeErrors[gi];
+    }
+    CHECK(boundedTightlyCount > 0);
+
+    int maxDepth = 0;
+    size_t rootCount = 0;
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        maxDepth = std::max(maxDepth, groups[gi].depth);
+        if (groups[gi].simplified.error >= 1e30f) {
+            ++rootCount;
+        }
+        const uint32_t offset = errGroups[gi].clusterOffset;
+        const uint32_t count = errGroups[gi].clusterCount;
+        // Continuous cut monotonicity: every cluster's refined child group must have <= parent's error
+        for (uint32_t k = 0; k < count; ++k) {
+            const RecCluster& rc = allClusters[offset + k];
+            if (rc.refined >= 0) {
+                CHECK(static_cast<size_t>(rc.refined) < groups.size());
+                CHECK(groups[rc.refined].depth < groups[gi].depth);
+                CHECK(groups[rc.refined].simplified.error <= groups[gi].simplified.error + 1e-6f);
+            }
+        }
+    }
+    CHECK(maxDepth >= 2);
+    CHECK(rootCount >= 1);
+
+    const size_t levelCount = static_cast<size_t>(maxDepth + 1);
+    std::vector<clodNode> nodes(clodBuildHierarchyBound(groups.size(), kNaniteBvhNodeWidth, levelCount));
+    const size_t nodeCount = clodBuildHierarchy(nodes.data(), groups.data(), groups.size(), kNaniteBvhNodeWidth, levelCount);
+    CHECK(nodeCount > 0 && nodeCount <= nodes.size());
+    for (size_t ni = 0; ni < nodeCount; ++ni) {
+        const clodNode& n = nodes[ni];
+        if (n.group >= 0) {
+            CHECK(static_cast<size_t>(n.group) < groups.size());
+            CHECK(n.bounds.error == groups[static_cast<size_t>(n.group)].simplified.error);
+        } else {
+            CHECK(n.child_count > 0 && n.child_offset + n.child_count <= nodeCount);
+            for (unsigned int ci = 0; ci < n.child_count; ++ci) {
+                CHECK(nodes[n.child_offset + ci].bounds.error <= n.bounds.error + 1e-6f);
+            }
+        }
+    }
+}
+
+void TestNaniteNormalFlipErrorBound() {
+    // 10m roof triangle where a 5cm chamfer corner collapse keeps position error tiny (0.05m)
+    // but pulls a sideways wall normal (0, 0, 1) onto one corner of the flat roof.
+    const std::vector<DirectX::XMFLOAT3> positions = {
+        {  0.0f,  0.0f,  0.0f },  // 0: original roof corner
+        { 10.0f,  0.0f,  0.0f },  // 1: roof corner
+        {  0.0f,  0.0f, 10.0f },  // 2: roof corner
+        {  0.0f, -0.05f, 0.0f },  // 3: 5cm chamfer vertex below corner 0
+    };
+    const std::vector<DirectX::XMFLOAT3> normals = {
+        { 0.0f, 1.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f },
+    };
+
+    const std::vector<uint32_t> cl0Verts = { 0u, 1u, 2u };
+    const std::vector<uint8_t>  cl0Tris  = { 0u, 1u, 2u };
+    const std::vector<uint32_t> cl1Verts = { 3u, 1u, 2u };
+    const std::vector<uint8_t>  cl1Tris  = { 0u, 1u, 2u };
+
+    const std::vector<nanite_clod::ErrorGroupView> groups = {
+        { .clusterOffset = 0u, .clusterCount = 1u, .reportedError = 0.01f },
+        { .clusterOffset = 1u, .clusterCount = 1u, .reportedError = FLT_MAX },
+    };
+    const std::vector<nanite_clod::ErrorClusterView> clusters = {
+        { .refinedGroup = -1, .primVertexIndices = cl0Verts, .localTriangles = cl0Tris },
+        { .refinedGroup =  0, .primVertexIndices = cl1Verts, .localTriangles = cl1Tris },
+    };
+
+    const std::vector<float> errs = nanite_clod::ComputeConservativeGroupErrors(
+        groups, clusters, positions, normals);
+    CHECK(errs.size() == 2);
+    // Shading-normal check must price the corrupted 10m roof triangle far above raw 0.05m position drift.
+    CHECK(errs[0] > 2.0f);
+    CHECK(errs[1] >= 1e29f);
+}
+
+// -----------------------------------------------------------------------------
+// 9. SW Compute Rasterizer 24.8 Fixed-Point Top-Left Rule Shared-Edge Test
+// -----------------------------------------------------------------------------
+void TestSwRasterTopLeftSharedEdgeExclusivity() {
+    struct Tri2D { float x0, y0, x1, y1, x2, y2; };
+    auto rasterizeHits = [](const Tri2D& t, int width, int height, std::vector<int>& hits) {
+        auto toFx = [](float p) -> int {
+            return static_cast<int>(std::llround((p - 0.5f) * 256.0f));
+        };
+        const int fx0 = toFx(t.x0), fy0 = toFx(t.y0);
+        const int fx1 = toFx(t.x1), fy1 = toFx(t.y1);
+        const int fx2 = toFx(t.x2), fy2 = toFx(t.y2);
+
+        const int minPx = std::max(0, (std::min({ fx0, fx1, fx2 }) + 255) >> 8);
+        const int maxPx = std::min(width - 1, std::max({ fx0, fx1, fx2 }) >> 8);
+        const int minPy = std::max(0, (std::min({ fy0, fy1, fy2 }) + 255) >> 8);
+        const int maxPy = std::min(height - 1, std::max({ fy0, fy1, fy2 }) >> 8);
+
+        const int dx01 = fx1 - fx0, dy01 = fy1 - fy0;
+        const int dx12 = fx2 - fx1, dy12 = fy2 - fy1;
+        const int dx20 = fx0 - fx2, dy20 = fy0 - fy2;
+        const int64_t twiceArea =
+            static_cast<int64_t>(dx01) * (fy2 - fy0) - static_cast<int64_t>(dy01) * (fx2 - fx0);
+        CHECK(twiceArea > 0);
+
+        auto bias = [](int dx, int dy) -> int64_t {
+            return ((dy < 0) || (dy == 0 && dx > 0)) ? 0 : 1;
+        };
+        const int64_t b0 = bias(dx12, dy12);
+        const int64_t b1 = bias(dx20, dy20);
+        const int64_t b2 = bias(dx01, dy01);
+
+        for (int py = minPy; py <= maxPy; ++py) {
+            for (int px = minPx; px <= maxPx; ++px) {
+                const int64_t sx = static_cast<int64_t>(px) * 256;
+                const int64_t sy = static_cast<int64_t>(py) * 256;
+                const int64_t c0 = static_cast<int64_t>(dx12) * (sy - fy1) - static_cast<int64_t>(dy12) * (sx - fx1);
+                const int64_t c1 = static_cast<int64_t>(dx20) * (sy - fy2) - static_cast<int64_t>(dy20) * (sx - fx2);
+                const int64_t c2 = static_cast<int64_t>(dx01) * (sy - fy0) - static_cast<int64_t>(dy01) * (sx - fx0);
+                CHECK(c0 + c1 + c2 == twiceArea);
+                if (c0 >= b0 && c1 >= b1 && c2 >= b2) {
+                    hits[static_cast<size_t>(py) * width + px] += 1;
+                }
+            }
+        }
+    };
+
+    // Test integer-aligned & axis-aligned shared edges across [2..12) x [2..12) quad split two ways:
+    // Every strictly interior pixel center (px+0.5, py+0.5) must hit EXACTLY 1 triangle (0 cracks, 0 overdraw).
+    constexpr int W = 16;
+    constexpr int H = 16;
+    {
+        // Quad [2.5 .. 12.5] split along diagonal (12.5, 2.5) -> (2.5, 12.5) so ALL diagonal pixel centers lie strictly ON the shared edge!
+        std::vector<int> hits(W * H, 0);
+        rasterizeHits(Tri2D{ 2.5f, 2.5f, 12.5f, 2.5f, 2.5f, 12.5f }, W, H, hits);
+        rasterizeHits(Tri2D{ 12.5f, 2.5f, 12.5f, 12.5f, 2.5f, 12.5f }, W, H, hits);
+        for (int py = 3; py < 12; ++py) {
+            for (int px = 3; px < 12; ++px) {
+                CHECK(hits[static_cast<size_t>(py) * W + px] == 1);
+            }
+        }
+        // Also verify pixel center at (2, 2) on Top-Left corner hits ONCE, while Bottom-Right corner (12, 12) hits ZERO
+        CHECK(hits[2 * W + 2] == 1);
+        CHECK(hits[12 * W + 12] == 0);
+    }
+    {
+        // Vertical shared edge exactly along px = 7.5 (horizontal scanline test + left/right shared edge)
+        std::vector<int> hits(W * H, 0);
+        rasterizeHits(Tri2D{ 2.5f, 2.5f, 7.5f, 2.5f, 7.5f, 12.5f }, W, H, hits);
+        rasterizeHits(Tri2D{ 2.5f, 2.5f, 7.5f, 12.5f, 2.5f, 12.5f }, W, H, hits);
+        rasterizeHits(Tri2D{ 7.5f, 2.5f, 12.5f, 2.5f, 7.5f, 12.5f }, W, H, hits);
+        rasterizeHits(Tri2D{ 12.5f, 2.5f, 12.5f, 12.5f, 7.5f, 12.5f }, W, H, hits);
+        for (int py = 2; py < 12; ++py) {
+            for (int px = 2; px < 12; ++px) {
+                CHECK(hits[static_cast<size_t>(py) * W + px] == 1);
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 10. VisShadeCS Homogeneous Barycentrics & Analytical UV Derivatives Test
+// -----------------------------------------------------------------------------
+void TestHomogeneousBarycentricsAndUvGradients() {
+    struct Float4 { float x, y, z, w; };
+    struct Float2 { float x, y; };
+
+    auto evalAnalytic = [](
+        const Float4& cp0, const Float4& cp1, const Float4& cp2,
+        const Float2& uv0, const Float2& uv1, const Float2& uv2,
+        float px, float py, uint32_t W, uint32_t H,
+        Float2& outUv, Float2& outDdx, Float2& outDdy)
+    {
+        const float ndcX = (px + 0.5f) / static_cast<float>(W) * 2.0f - 1.0f;
+        const float ndcY = 1.0f - (py + 0.5f) / static_cast<float>(H) * 2.0f;
+
+        auto aX = [&](const Float4& c) { return c.x - ndcX * c.w; };
+        auto aY = [&](const Float4& c) { return c.y - ndcY * c.w; };
+        auto cross2 = [](float ux, float uy, float vx, float vy) { return ux * vy - uy * vx; };
+
+        const float b0 = cross2(aX(cp1), aY(cp1), aX(cp2), aY(cp2));
+        const float b1 = cross2(aX(cp2), aY(cp2), aX(cp0), aY(cp0));
+        const float b2 = cross2(aX(cp0), aY(cp0), aX(cp1), aY(cp1));
+        const float bSum = b0 + b1 + b2;
+        const float invSum = 1.0f / bSum;
+
+        const float l0 = b0 * invSum;
+        const float l1 = b1 * invSum;
+        const float l2 = b2 * invSum;
+
+        auto dTerm = [](const Float4& cA, const Float4& cB) -> Float2 {
+            return { cB.w * cA.y - cA.w * cB.y, cA.w * cB.x - cB.w * cA.x };
+        };
+        const Float2 db0 = dTerm(cp1, cp2);
+        const Float2 db1 = dTerm(cp2, cp0);
+        const Float2 db2 = dTerm(cp0, cp1);
+        const float dSumX = db0.x + db1.x + db2.x;
+        const float dSumY = db0.y + db1.y + db2.y;
+
+        const float ndcDx = 2.0f / static_cast<float>(W);
+        const float ndcDy = -2.0f / static_cast<float>(H);
+        const float lDdx[3] = {
+            (db0.x - l0 * dSumX) * invSum * ndcDx,
+            (db1.x - l1 * dSumX) * invSum * ndcDx,
+            (db2.x - l2 * dSumX) * invSum * ndcDx,
+        };
+        const float lDdy[3] = {
+            (db0.y - l0 * dSumY) * invSum * ndcDy,
+            (db1.y - l1 * dSumY) * invSum * ndcDy,
+            (db2.y - l2 * dSumY) * invSum * ndcDy,
+        };
+
+        outUv = { uv0.x * l0 + uv1.x * l1 + uv2.x * l2, uv0.y * l0 + uv1.y * l1 + uv2.y * l2 };
+        outDdx = { uv0.x * lDdx[0] + uv1.x * lDdx[1] + uv2.x * lDdx[2], uv0.y * lDdx[0] + uv1.y * lDdx[1] + uv2.y * lDdx[2] };
+        outDdy = { uv0.x * lDdy[0] + uv1.x * lDdy[1] + uv2.x * lDdy[2], uv0.y * lDdy[0] + uv1.y * lDdy[1] + uv2.y * lDdy[2] };
+
+        // Verify exact homogeneous clip-space NDC reconstruction (no w <= 0 instability!)
+        const float cx = l0 * cp0.x + l1 * cp1.x + l2 * cp2.x;
+        const float cy = l0 * cp0.y + l1 * cp1.y + l2 * cp2.y;
+        const float cw = l0 * cp0.w + l1 * cp1.w + l2 * cp2.w;
+        CHECK(cw > 0.0f);
+        CHECK(std::abs(cx / cw - ndcX) < 1e-5f);
+        CHECK(std::abs(cy / cw - ndcY) < 1e-5f);
+    };
+
+    const uint32_t W = 1280, H = 720;
+    const Float2 uv0{ 0.1f, 0.2f }, uv1{ 0.85f, 0.35f }, uv2{ 0.45f, 0.92f };
+    const struct Case { Float4 c0, c1, c2; float px, py; } cases[] = {
+        // Case A: strong perspective foreshortening, all w > 0
+        { { -0.6f, 0.4f, 0.2f, 2.0f }, { 2.4f, 1.2f, 0.6f, 6.0f }, { -1.2f, -3.6f, 1.0f, 12.0f }, 620.0f, 355.0f },
+        // Case B: vertex 0 strictly BEHIND camera (c0.w = -1.75f < 0!), triangle spans screen
+        { { 0.8f, -0.5f, -0.1f, -1.75f }, { 2.2f, 1.8f, 0.5f, 2.6f }, { -1.5f, -2.1f, 0.7f, 3.1f }, 680.0f, 380.0f },
+    };
+
+    constexpr float kEps = 1e-2f;
+    for (const Case& tc : cases) {
+        Float2 uv{}, ddx{}, ddy{}, uvXp{}, uvXm{}, uvYp{}, uvYm{}, dummy{};
+        evalAnalytic(tc.c0, tc.c1, tc.c2, uv0, uv1, uv2, tc.px, tc.py, W, H, uv, ddx, ddy);
+        evalAnalytic(tc.c0, tc.c1, tc.c2, uv0, uv1, uv2, tc.px + kEps, tc.py, W, H, uvXp, dummy, dummy);
+        evalAnalytic(tc.c0, tc.c1, tc.c2, uv0, uv1, uv2, tc.px - kEps, tc.py, W, H, uvXm, dummy, dummy);
+        evalAnalytic(tc.c0, tc.c1, tc.c2, uv0, uv1, uv2, tc.px, tc.py + kEps, W, H, uvYp, dummy, dummy);
+        evalAnalytic(tc.c0, tc.c1, tc.c2, uv0, uv1, uv2, tc.px, tc.py - kEps, W, H, uvYm, dummy, dummy);
+
+        const float fdDdxX = (uvXp.x - uvXm.x) / (2.0f * kEps);
+        const float fdDdxY = (uvXp.y - uvXm.y) / (2.0f * kEps);
+        const float fdDdyX = (uvYp.x - uvYm.x) / (2.0f * kEps);
+        const float fdDdyY = (uvYp.y - uvYm.y) / (2.0f * kEps);
+
+        CHECK(std::abs(ddx.x - fdDdxX) < 1e-4f);
+        CHECK(std::abs(ddx.y - fdDdxY) < 1e-4f);
+        CHECK(std::abs(ddy.x - fdDdyX) < 1e-4f);
+        CHECK(std::abs(ddy.y - fdDdyY) < 1e-4f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -420,6 +821,10 @@ int main() {
     TestSceneConstantsAndEv100();
     TestSunDiscRepresentativePoint();
     TestEonDiffuseEnergyConservation();
+    TestNaniteClusterLodHierarchyAndInvariants();
+    TestNaniteNormalFlipErrorBound();
+    TestSwRasterTopLeftSharedEdgeExclusivity();
+    TestHomogeneousBarycentricsAndUvGradients();
     std::printf("All ModernRenderer unit tests PASSED.\n");
     return 0;
 }

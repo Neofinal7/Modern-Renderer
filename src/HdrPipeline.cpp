@@ -111,6 +111,10 @@ void HdrPipeline::ReleaseTargets(Dx12Context& dx12) {
         dx12.FreeBindlessSlot(m_hdrSrvIndex);
         m_hdrSrvIndex = Dx12Context::kInvalidDescriptorIndex;
     }
+    if (m_hdrUavIndex != Dx12Context::kInvalidDescriptorIndex) {
+        dx12.FreeBindlessSlot(m_hdrUavIndex);
+        m_hdrUavIndex = Dx12Context::kInvalidDescriptorIndex;
+    }
     if (m_ldrUavIndex != Dx12Context::kInvalidDescriptorIndex) {
         dx12.FreeBindlessSlot(m_ldrUavIndex);
         m_ldrUavIndex = Dx12Context::kInvalidDescriptorIndex;
@@ -118,6 +122,8 @@ void HdrPipeline::ReleaseTargets(Dx12Context& dx12) {
     m_hdrAllocation.Reset();
     m_ldrAllocation.Reset();
     m_hdrLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+    m_hdrSync = D3D12_BARRIER_SYNC_NONE;
+    m_hdrAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
     m_ldrLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
     m_width = 0;
     m_height = 0;
@@ -148,7 +154,7 @@ bool HdrPipeline::CreateTargets(Dx12Context& dx12, uint32_t width, uint32_t heig
         .Format = kHdrFormat,
         .SampleDesc = { 1, 0 },
         .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
-        .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         .SamplerFeedbackMipRegion = { 0, 0, 0 },
     };
 
@@ -206,6 +212,23 @@ bool HdrPipeline::CreateTargets(Dx12Context& dx12, uint32_t width, uint32_t heig
         &srvDesc,
         dx12.GetBindlessCpuHandle(m_hdrSrvIndex));
 
+    m_hdrUavIndex = dx12.AllocateBindlessSlot();
+    if (m_hdrUavIndex == Dx12Context::kInvalidDescriptorIndex) {
+        std::fprintf(stderr, "[DX12 ERROR] Bindless descriptor heap exhausted for HdrTarget UAV.\n");
+        ReleaseTargets(dx12);
+        return false;
+    }
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC hdrUavDesc{
+        .Format = kHdrFormat,
+        .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D,
+        .Texture2D = { .MipSlice = 0, .PlaneSlice = 0 },
+    };
+    device->CreateUnorderedAccessView(
+        m_hdrAllocation->GetResource(),
+        nullptr,
+        &hdrUavDesc,
+        dx12.GetBindlessCpuHandle(m_hdrUavIndex));
+
     const D3D12_RESOURCE_DESC1 ldrDesc{
         .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         .Alignment = 0,
@@ -256,6 +279,8 @@ bool HdrPipeline::CreateTargets(Dx12Context& dx12, uint32_t width, uint32_t heig
         dx12.GetBindlessCpuHandle(m_ldrUavIndex));
 
     m_hdrLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+    m_hdrSync = D3D12_BARRIER_SYNC_NONE;
+    m_hdrAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
     m_ldrLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
     m_width = width;
     m_height = height;
@@ -299,36 +324,87 @@ bool HdrPipeline::CreatePipeline(Dx12Context& dx12) {
 void HdrPipeline::BeginScenePass(
     ID3D12GraphicsCommandList10* commandList,
     D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle) {
-    const bool fromUndefined = (m_hdrLayout == D3D12_BARRIER_LAYOUT_UNDEFINED);
-    const D3D12_TEXTURE_BARRIER toHdrRtvBarrier{
-        .SyncBefore = fromUndefined ? D3D12_BARRIER_SYNC_NONE : D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-        .SyncAfter = D3D12_BARRIER_SYNC_RENDER_TARGET,
-        .AccessBefore = fromUndefined ? D3D12_BARRIER_ACCESS_NO_ACCESS : D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-        .AccessAfter = D3D12_BARRIER_ACCESS_RENDER_TARGET,
-        .LayoutBefore = m_hdrLayout,
-        .LayoutAfter = D3D12_BARRIER_LAYOUT_RENDER_TARGET,
-        .pResource = m_hdrAllocation->GetResource(),
-        .Subresources = {
-            .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            .NumMipLevels = 0,
-            .FirstArraySlice = 0,
-            .NumArraySlices = 0,
-            .FirstPlane = 0,
-            .NumPlanes = 0,
-        },
-        .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
-    };
-    const D3D12_BARRIER_GROUP barrierGroup{
-        .Type = D3D12_BARRIER_TYPE_TEXTURE,
-        .NumBarriers = 1,
-        .pTextureBarriers = &toHdrRtvBarrier,
-    };
-    commandList->Barrier(1, &barrierGroup);
-    m_hdrLayout = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+    BindHdrRtv(commandList, dsvHandle, true);
+}
+
+void HdrPipeline::TransitionHdrToUav(ID3D12GraphicsCommandList10* commandList) {
+    if (!m_hdrAllocation) {
+        return;
+    }
+    if (m_hdrLayout != D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS ||
+        m_hdrSync != D3D12_BARRIER_SYNC_COMPUTE_SHADING ||
+        m_hdrAccess != D3D12_BARRIER_ACCESS_UNORDERED_ACCESS) {
+        const D3D12_TEXTURE_BARRIER toHdrUavBarrier{
+            .SyncBefore = m_hdrSync,
+            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .AccessBefore = m_hdrAccess,
+            .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .LayoutBefore = m_hdrLayout,
+            .LayoutAfter = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            .pResource = m_hdrAllocation->GetResource(),
+            .Subresources = {
+                .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                .NumMipLevels = 0,
+                .FirstArraySlice = 0,
+                .NumArraySlices = 0,
+                .FirstPlane = 0,
+                .NumPlanes = 0,
+            },
+            .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        const D3D12_BARRIER_GROUP barrierGroup{
+            .Type = D3D12_BARRIER_TYPE_TEXTURE,
+            .NumBarriers = 1,
+            .pTextureBarriers = &toHdrUavBarrier,
+        };
+        commandList->Barrier(1, &barrierGroup);
+        m_hdrLayout = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
+        m_hdrSync = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        m_hdrAccess = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    }
+}
+
+void HdrPipeline::BindHdrRtv(
+    ID3D12GraphicsCommandList10* commandList,
+    D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle,
+    bool clear) {
+    if (m_hdrLayout != D3D12_BARRIER_LAYOUT_RENDER_TARGET ||
+        m_hdrSync != D3D12_BARRIER_SYNC_RENDER_TARGET ||
+        m_hdrAccess != D3D12_BARRIER_ACCESS_RENDER_TARGET) {
+        const D3D12_TEXTURE_BARRIER toHdrRtvBarrier{
+            .SyncBefore = m_hdrSync,
+            .SyncAfter = D3D12_BARRIER_SYNC_RENDER_TARGET,
+            .AccessBefore = m_hdrAccess,
+            .AccessAfter = D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            .LayoutBefore = m_hdrLayout,
+            .LayoutAfter = D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            .pResource = m_hdrAllocation->GetResource(),
+            .Subresources = {
+                .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                .NumMipLevels = 0,
+                .FirstArraySlice = 0,
+                .NumArraySlices = 0,
+                .FirstPlane = 0,
+                .NumPlanes = 0,
+            },
+            .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        const D3D12_BARRIER_GROUP barrierGroup{
+            .Type = D3D12_BARRIER_TYPE_TEXTURE,
+            .NumBarriers = 1,
+            .pTextureBarriers = &toHdrRtvBarrier,
+        };
+        commandList->Barrier(1, &barrierGroup);
+        m_hdrLayout = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+        m_hdrSync = D3D12_BARRIER_SYNC_RENDER_TARGET;
+        m_hdrAccess = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+    }
 
     const D3D12_CPU_DESCRIPTOR_HANDLE hdrRtv = m_hdrRtvHeap->GetCPUDescriptorHandleForHeapStart();
-    commandList->ClearRenderTargetView(hdrRtv, kClearColor, 0, nullptr);
-    commandList->OMSetRenderTargets(1, &hdrRtv, FALSE, &dsvHandle);
+    if (clear) {
+        commandList->ClearRenderTargetView(hdrRtv, kClearColor, 0, nullptr);
+    }
+    commandList->OMSetRenderTargets(1, &hdrRtv, FALSE, (dsvHandle.ptr != 0) ? &dsvHandle : nullptr);
 }
 
 void HdrPipeline::ExecuteTonemap(
@@ -339,9 +415,9 @@ void HdrPipeline::ExecuteTonemap(
     const bool ldrFromUndefined = (m_ldrLayout == D3D12_BARRIER_LAYOUT_UNDEFINED);
     const D3D12_TEXTURE_BARRIER preComputeBarriers[2] = {
         {
-            .SyncBefore = D3D12_BARRIER_SYNC_RENDER_TARGET,
+            .SyncBefore = m_hdrSync,
             .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            .AccessBefore = D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            .AccessBefore = m_hdrAccess,
             .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             .LayoutBefore = m_hdrLayout,
             .LayoutAfter = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
@@ -382,6 +458,8 @@ void HdrPipeline::ExecuteTonemap(
     };
     commandList->Barrier(1, &preComputeGroup);
     m_hdrLayout = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+    m_hdrSync = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    m_hdrAccess = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
     m_ldrLayout = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
 
     const TonemapRootConstants rootConstants{

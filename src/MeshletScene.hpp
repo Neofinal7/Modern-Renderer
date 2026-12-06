@@ -284,7 +284,6 @@ public:
         };
     }
 
-private:
     struct CpuPrimitiveMesh {
         std::vector<DirectX::XMFLOAT3> positions;
         std::vector<DirectX::XMFLOAT3> normals;
@@ -311,6 +310,13 @@ private:
         std::vector<CpuInstance> instances;
     };
 
+    [[nodiscard]] static bool LoadGltfScene(
+        Dx12Context& dx12,
+        const std::filesystem::path& scenePath,
+        CpuSceneData& outScene);
+    [[nodiscard]] static CpuSceneData BuildProceduralIcosphere(Dx12Context& dx12, uint32_t subdivisions);
+
+private:
     struct BuiltMeshletData {
         std::vector<MeshletVertex> vertices;
         std::vector<GpuMeshlet> meshlets;
@@ -328,11 +334,6 @@ private:
         uint64_t totalTriangleCount = 0;
     };
 
-    [[nodiscard]] static bool LoadGltfScene(
-        Dx12Context& dx12,
-        const std::filesystem::path& scenePath,
-        CpuSceneData& outScene);
-    [[nodiscard]] static CpuSceneData BuildProceduralIcosphere(Dx12Context& dx12, uint32_t subdivisions);
     [[nodiscard]] static BuiltMeshletData BuildMeshlets(const CpuSceneData& cpuScene);
 
     [[nodiscard]] bool UploadBuffers(Dx12Context& dx12, const BuiltMeshletData& data);

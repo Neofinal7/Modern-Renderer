@@ -6,6 +6,7 @@
 #include "GpuUploader.hpp"
 #include "HdrPipeline.hpp"
 #include "MeshletScene.hpp"
+#include "NanitePipeline.hpp"
 #include "SamplerManager.hpp"
 #include "SceneConstants.hpp"
 #include "SunAtmosphere.hpp"
@@ -30,6 +31,9 @@ class Camera;
 struct FrameDebugOptions {
     uint32_t viewMode = 0;
     bool cullingEnabled = true;
+    bool enableHzbCull = true;
+    bool enableSwRaster = true;
+    float errorThresholdPx = 1.0f;
     bool showStatsOverlay = true;
     float cpuFrameMs = 0.0f;
     float fps = 0.0f;
@@ -66,7 +70,8 @@ public:
         uint32_t width,
         uint32_t height,
         bool enableDebugLayer = kDefaultDebugLayer,
-        const std::filesystem::path& scenePath = {});
+        const std::filesystem::path& scenePath = {},
+        const NaniteSceneBuildOptions& naniteBuildOptions = {});
     void Shutdown();
 
     [[nodiscard]] bool Resize(uint32_t width, uint32_t height);
@@ -86,6 +91,7 @@ public:
     [[nodiscard]] uint32_t GetWarningCount() const noexcept { return m_debugMessageWarningCount.load(std::memory_order_relaxed); }
     [[nodiscard]] D3D_SHADER_MODEL GetHighestShaderModel() const noexcept { return m_highestShaderModel; }
     [[nodiscard]] D3D12_MESH_SHADER_TIER GetMeshShaderTier() const noexcept { return m_meshShaderTier; }
+    [[nodiscard]] bool SupportsAtomicInt64Typed() const noexcept { return m_supportsAtomicInt64Typed; }
 
     // Minimal subsystem accessors
     [[nodiscard]] ID3D12Device16* GetDevice() const noexcept { return m_device.Get(); }
@@ -96,7 +102,7 @@ public:
     [[nodiscard]] GpuUploader& GetGpuUploader() noexcept { return m_gpuUploader; }
     [[nodiscard]] SamplerManager& GetSamplerManager() noexcept { return m_samplerManager; }
     [[nodiscard]] TextureManager& GetTextureManager() noexcept { return m_textureManager; }
-    [[nodiscard]] const MeshletScene& GetMeshletScene() const noexcept { return m_meshletScene; }
+    [[nodiscard]] const NanitePipeline& GetNanitePipeline() const noexcept { return m_nanitePipeline; }
     [[nodiscard]] const std::string& GetAdapterName() const noexcept { return m_adapterName; }
     [[nodiscard]] bool CanWaitForGpu() const noexcept { return m_commandQueue && m_fence && m_fenceEvent; }
     [[nodiscard]] bool WaitForGpu();
@@ -164,7 +170,7 @@ private:
     TextureManager m_textureManager;
     SceneConstants m_sceneConstants;
     SunAtmosphere m_sunAtmosphere;
-    MeshletScene m_meshletScene;
+    NanitePipeline m_nanitePipeline;
     GpuProfiler m_gpuProfiler;
     DebugOverlay m_debugOverlay;
 
@@ -180,6 +186,7 @@ private:
     DXGI_FORMAT m_rtvFormat = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     D3D_SHADER_MODEL m_highestShaderModel = D3D_SHADER_MODEL_NONE;
     D3D12_MESH_SHADER_TIER m_meshShaderTier = D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+    bool m_supportsAtomicInt64Typed = false;
 
     bool m_initialized = false;
     bool m_minimized = false;
