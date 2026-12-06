@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 class Dx12Context;
 
@@ -28,11 +29,68 @@ struct DebugOverlayRootConstants {
 static_assert(sizeof(DebugOverlayRootConstants) == 16 * sizeof(uint32_t),
     "DebugOverlayRootConstants must match 16 DWORDs.");
 
-// Renders a small stats/debug text overlay into an R8G8B8A8 texture on the CPU
-// (GDI) and blends it over the LDR target with a compute pass.
+enum class OverlayButtonId : uint8_t {
+    None = 0,
+    ToggleVSync,
+    ToggleCulling,
+    ToggleHzb,
+    ToggleSwRaster,
+    CycleViewMode,
+    ErrorMinus,
+    ErrorPlus,
+};
+
+struct OverlayUiData {
+    bool isNanite = true;
+    std::string adapterName;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool vsyncEnabled = true;
+    bool cullingEnabled = true;
+    bool hzbEnabled = true;
+    bool swRasterEnabled = true;
+    bool swRasterSupported = true;
+    float errorThresholdPx = 1.0f;
+    std::string viewModeName;
+
+    float fps = 0.0f;
+    float cpuFrameMs = 0.0f;
+    float cameraMoveSpeed = 0.0f;
+    bool gpuTimingsValid = false;
+    double gpuFrameMs = 0.0;
+    double cullMs = 0.0;
+    double visRasterMs = 0.0;
+    double hzbMs = 0.0;
+    double visShadeMs = 0.0;
+    double skyMs = 0.0;
+    double alphaBlendMs = 0.0;
+    double postProcessMs = 0.0;
+    double overlayMs = 0.0;
+
+    uint64_t sourceTriangles = 0;
+    uint32_t instanceCount = 0;
+    uint32_t groupOrMeshletCount = 0;
+    uint32_t residentPages = 0;
+    uint32_t totalPages = 0;
+    double residentMb = 0.0;
+    double poolCapacityMb = 0.0;
+
+    bool cullStatsValid = false;
+    uint64_t visibleTriangles = 0;
+    uint32_t visibleClusters = 0;
+    uint32_t hwClusters = 0;
+    uint32_t swClusters = 0;
+    uint32_t maskClusters = 0;
+    uint32_t blendClusters = 0;
+    uint32_t culledFrustumCone = 0;
+    uint32_t culledHzb = 0;
+};
+
+// Renders a structured, interactive stats & controls HUD into an R8G8B8A8
+// texture on the CPU (GDI) and blends it over the LDR target via compute.
 class DebugOverlay final {
 public:
-    static constexpr uint32_t kWidth = 768;
+    static constexpr uint32_t kWidth = 896;
     static constexpr uint32_t kHeight = 384;
     static constexpr uint32_t kBytesPerPixel = 4;
     static constexpr uint32_t kRowPitch = (kWidth * kBytesPerPixel + 255u) & ~255u;
@@ -54,6 +112,9 @@ public:
     void SetEnabled(bool enabled) noexcept { m_enabled = enabled; }
     [[nodiscard]] bool IsEnabled() const noexcept { return m_enabled; }
 
+    [[nodiscard]] OverlayButtonId HitTest(int32_t clientX, int32_t clientY) const noexcept;
+    void SetHoveredButton(OverlayButtonId id) noexcept { m_hoveredButton = id; }
+
     void Render(
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
@@ -62,12 +123,20 @@ public:
         uint32_t screenWidth,
         uint32_t screenHeight,
         uint32_t backBufferIndex,
-        const std::string& text);
+        const OverlayUiData& data);
 
 private:
+    struct ButtonRect {
+        OverlayButtonId id = OverlayButtonId::None;
+        int32_t x = 0;
+        int32_t y = 0;
+        int32_t w = 0;
+        int32_t h = 0;
+    };
+
     [[nodiscard]] bool CreateResources(Dx12Context& dx12);
     [[nodiscard]] bool CreatePipeline(Dx12Context& dx12);
-    void DrawTextToDib(const std::string& text);
+    void DrawUiToDib(const OverlayUiData& data);
 
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_pipelineState;
     Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_textureAllocation;
@@ -80,11 +149,15 @@ private:
     HBITMAP m_dib = nullptr;
     HGDIOBJ m_oldDib = nullptr;
     HFONT m_font = nullptr;
+    HFONT m_boldFont = nullptr;
     HGDIOBJ m_oldFont = nullptr;
     void* m_dibBits = nullptr;
     int m_lineHeight = 16;
     uint32_t m_panelWidth = 0;
     uint32_t m_panelHeight = 0;
+
+    std::vector<ButtonRect> m_buttons;
+    OverlayButtonId m_hoveredButton = OverlayButtonId::None;
 
     bool m_enabled = true;
     bool m_initialized = false;

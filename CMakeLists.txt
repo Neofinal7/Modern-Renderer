@@ -158,6 +158,8 @@ add_executable(ModernRenderer WIN32
     src/GpuUploader.cpp
     src/HdrPipeline.hpp
     src/HdrPipeline.cpp
+    src/LoadingScreen.hpp
+    src/LoadingScreen.cpp
     src/ClusterLodImpl.cpp
     src/MeshletScene.hpp
     src/MeshletScene.cpp

@@ -1129,7 +1129,8 @@ bool MeshletScene::Initialize(
     Dx12Context& dx12,
     const std::filesystem::path& scenePath,
     uint32_t proceduralSubdivisions,
-    uint32_t stressGridSize) {
+    uint32_t stressGridSize,
+    const LoadingProgressFn& onProgress) {
     static_cast<void>(dx12.WaitForGpu());
     static_cast<void>(dx12.GetGpuUploader().Flush());
     Shutdown(dx12);
@@ -1144,6 +1145,9 @@ bool MeshletScene::Initialize(
 
     CpuSceneData cpuScene{};
     if (!scenePath.empty()) {
+        if (onProgress) {
+            onProgress(0.15f, "Loading glTF scene & decoding textures...");
+        }
         if (!LoadGltfScene(dx12, scenePath, cpuScene)) {
             cleanupOnFailure();
             return false;
@@ -1224,6 +1228,9 @@ bool MeshletScene::Initialize(
         }
     }
 
+    if (onProgress) {
+        onProgress(0.50f, "Building LOD 0 meshlets...");
+    }
     const BuiltMeshletData built = BuildMeshlets(cpuScene);
     if (built.vertices.empty() || built.meshlets.empty() || built.materials.empty() || built.meshletInstances.empty()) {
         std::fprintf(stderr, "[SCENE ERROR] Scene has no renderable meshlet geometry.\n");
@@ -1252,16 +1259,25 @@ bool MeshletScene::Initialize(
         kMaxMeshletTriangles);
     std::fflush(stderr);
 
+    if (onProgress) {
+        onProgress(0.75f, "Uploading LOD 0 meshlet buffers...");
+    }
     if (!UploadBuffers(dx12, built)) {
         cleanupOnFailure();
         return false;
     }
 
+    if (onProgress) {
+        onProgress(0.88f, "Submitting GPU copy commands...");
+    }
     if (!dx12.GetGpuUploader().Submit()) {
         cleanupOnFailure();
         return false;
     }
 
+    if (onProgress) {
+        onProgress(0.94f, "Creating LOD 0 meshlet pipelines...");
+    }
     if (!CreatePipelines(dx12)) {
         cleanupOnFailure();
         return false;

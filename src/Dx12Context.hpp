@@ -5,6 +5,7 @@
 #include "GpuProfiler.hpp"
 #include "GpuUploader.hpp"
 #include "HdrPipeline.hpp"
+#include "LoadingScreen.hpp"
 #include "MeshletScene.hpp"
 #include "NanitePipeline.hpp"
 #include "SamplerManager.hpp"
@@ -42,6 +43,7 @@ struct FrameDebugOptions {
     bool showStatsOverlay = true;
     float cpuFrameMs = 0.0f;
     float fps = 0.0f;
+    float cameraMoveSpeed = 0.0f;
 };
 
 static_assert(D3D12_SDK_VERSION == 620,
@@ -77,7 +79,8 @@ public:
         bool enableDebugLayer = kDefaultDebugLayer,
         const std::filesystem::path& scenePath = {},
         const NaniteSceneBuildOptions& naniteBuildOptions = {},
-        RenderPath renderPath = RenderPath::Nanite);
+        RenderPath renderPath = RenderPath::Nanite,
+        const LoadingProgressFn& onProgress = {});
     void Shutdown();
 
     [[nodiscard]] bool Resize(uint32_t width, uint32_t height);
@@ -111,6 +114,7 @@ public:
     [[nodiscard]] RenderPath GetRenderPath() const noexcept { return m_renderPath; }
     [[nodiscard]] const NanitePipeline& GetNanitePipeline() const noexcept { return m_nanitePipeline; }
     [[nodiscard]] const MeshletScene& GetMeshletScene() const noexcept { return m_meshletScene; }
+    [[nodiscard]] DebugOverlay& GetDebugOverlay() noexcept { return m_debugOverlay; }
     [[nodiscard]] const GpuFrameTimings& GetLastGpuTimings() const noexcept { return m_gpuProfiler.GetLastTimings(); }
     [[nodiscard]] uint32_t GetWidth() const noexcept { return m_width; }
     [[nodiscard]] uint32_t GetHeight() const noexcept { return m_height; }

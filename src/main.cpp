@@ -1,5 +1,6 @@
 #include "Camera.hpp"
 #include "Dx12Context.hpp"
+#include "LoadingScreen.hpp"
 #include "PerfBenchmark.hpp"
 #include "ViewModes.hpp"
 
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
@@ -37,8 +39,8 @@ struct AppState {
     uint8_t sunLowerHeldMask = 0;
     uint8_t sunRaiseHeldMask = 0;
     bool rightMouseDragging = false;
-    int lastMouseX = 0;
-    int lastMouseY = 0;
+    bool cursorHidden = false;
+    POINT savedCursorPos{};
     uint32_t viewMode = 0;
     bool cullingEnabled = true;
     bool enableHzbCull = true;
@@ -134,6 +136,31 @@ void UpdateKeyInput(AppState& app, WPARAM key, bool isDown) noexcept {
     }
 }
 
+POINT GetWindowCenterScreen(HWND hwnd) noexcept {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    POINT center{
+        (rc.right - rc.left) / 2,
+        (rc.bottom - rc.top) / 2,
+    };
+    ClientToScreen(hwnd, &center);
+    return center;
+}
+
+void EndRightMouseDrag(AppState& app, HWND hwnd) noexcept {
+    if (app.rightMouseDragging) {
+        app.rightMouseDragging = false;
+        if (GetCapture() == hwnd) {
+            ReleaseCapture();
+        }
+        SetCursorPos(app.savedCursorPos.x, app.savedCursorPos.y);
+    }
+    if (app.cursorHidden) {
+        ShowCursor(TRUE);
+        app.cursorHidden = false;
+    }
+}
+
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* app = reinterpret_cast<AppState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
@@ -161,40 +188,97 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     }
-    case WM_RBUTTONDOWN: {
-        if (app) {
-            app->rightMouseDragging = true;
-            app->lastMouseX = GET_X_LPARAM(lParam);
-            app->lastMouseY = GET_Y_LPARAM(lParam);
-            SetCapture(hwnd);
-        }
-        return 0;
-    }
-    case WM_RBUTTONUP: {
-        if (app && app->rightMouseDragging) {
-            app->rightMouseDragging = false;
-            if (GetCapture() == hwnd) {
-                ReleaseCapture();
+    case WM_LBUTTONDOWN: {
+        if (app && app->showStatsOverlay) {
+            const int32_t x = GET_X_LPARAM(lParam);
+            const int32_t y = GET_Y_LPARAM(lParam);
+            switch (app->dx12.GetDebugOverlay().HitTest(x, y)) {
+            case OverlayButtonId::ToggleVSync:
+                app->dx12.SetVSync(!app->dx12.IsVSyncEnabled());
+                break;
+            case OverlayButtonId::ToggleCulling:
+                app->cullingEnabled = !app->cullingEnabled;
+                break;
+            case OverlayButtonId::ToggleHzb:
+                app->enableHzbCull = !app->enableHzbCull;
+                break;
+            case OverlayButtonId::ToggleSwRaster:
+                app->enableSwRaster = !app->enableSwRaster;
+                break;
+            case OverlayButtonId::CycleViewMode:
+                app->viewMode = (app->viewMode + 1u) % static_cast<uint32_t>(ViewMode::Count);
+                break;
+            case OverlayButtonId::ErrorMinus:
+                app->errorThresholdPx = std::max(0.1f, app->errorThresholdPx / 1.25f);
+                break;
+            case OverlayButtonId::ErrorPlus:
+                app->errorThresholdPx = std::min(32.0f, app->errorThresholdPx * 1.25f);
+                break;
+            case OverlayButtonId::None:
+                break;
             }
         }
         return 0;
     }
+    case WM_RBUTTONDOWN: {
+        if (app) {
+            GetCursorPos(&app->savedCursorPos);
+            app->rightMouseDragging = true;
+            SetCapture(hwnd);
+            if (!app->cursorHidden) {
+                ShowCursor(FALSE);
+                app->cursorHidden = true;
+            }
+            const POINT center = GetWindowCenterScreen(hwnd);
+            SetCursorPos(center.x, center.y);
+        }
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        if (app) {
+            EndRightMouseDrag(*app, hwnd);
+        }
+        return 0;
+    }
     case WM_MOUSEMOVE: {
-        if (app && app->rightMouseDragging) {
-            const int x = GET_X_LPARAM(lParam);
-            const int y = GET_Y_LPARAM(lParam);
-            const int dx = x - app->lastMouseX;
-            const int dy = y - app->lastMouseY;
-            app->lastMouseX = x;
-            app->lastMouseY = y;
-            app->camera.AddLookDelta(static_cast<float>(dx), static_cast<float>(dy));
+        if (app) {
+            if (app->rightMouseDragging) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                const POINT center = GetWindowCenterScreen(hwnd);
+                const int dx = pt.x - center.x;
+                const int dy = pt.y - center.y;
+                if (dx != 0 || dy != 0) {
+                    app->camera.AddLookDelta(static_cast<float>(dx), static_cast<float>(dy));
+                    SetCursorPos(center.x, center.y);
+                }
+            } else {
+                const int x = GET_X_LPARAM(lParam);
+                const int y = GET_Y_LPARAM(lParam);
+                const OverlayButtonId hovered = app->showStatsOverlay
+                    ? app->dx12.GetDebugOverlay().HitTest(x, y)
+                    : OverlayButtonId::None;
+                app->dx12.GetDebugOverlay().SetHoveredButton(hovered);
+            }
+        }
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        if (app) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            const float steps = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
+            const float newSpeed = std::clamp(
+                app->camera.GetMoveSpeed() * std::pow(1.25f, steps),
+                0.1f,
+                5000.0f);
+            app->camera.SetMoveSpeed(newSpeed);
         }
         return 0;
     }
     case WM_CAPTURECHANGED:
     case WM_KILLFOCUS: {
         if (app) {
-            app->rightMouseDragging = false;
+            EndRightMouseDrag(*app, hwnd);
             app->input = {};
             app->sunLowerHeldMask = 0;
             app->sunRaiseHeldMask = 0;
@@ -208,6 +292,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (app) {
             UpdateKeyInput(*app, wParam, true);
+            if (wParam == VK_F1 && (lParam & (1LL << 30)) == 0) {
+                app->dx12.SetVSync(!app->dx12.IsVSyncEnabled());
+            }
             if (wParam == 'M' && (lParam & (1LL << 30)) == 0) {
                 app->viewMode = (app->viewMode + 1u) % static_cast<uint32_t>(ViewMode::Count);
                 std::fprintf(stderr, "[VIEW] %s\n", GetViewModeName(app->viewMode));
@@ -569,6 +656,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     const uint32_t clientWidth = static_cast<uint32_t>(clientRect.right - clientRect.left);
     const uint32_t clientHeight = static_cast<uint32_t>(clientRect.bottom - clientRect.top);
 
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd);
+
+    LoadingScreen loadingScreen;
+    if (!skipStartupDialog) {
+        loadingScreen.Begin(hwnd);
+    }
+
     const NaniteSceneBuildOptions buildOptions{
         .vramBudgetMb = cli.vramBudgetMb,
         .proceduralSubdivisions = cli.proceduralSubdivisions,
@@ -576,7 +671,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         .streamOnDemand = cli.streamOnDemand,
     };
 
-    if (!app.dx12.Initialize(hwnd, clientWidth, clientHeight, cli.debugLayer, cli.scenePath, buildOptions, cli.renderPath)) {
+    const LoadingProgressFn progressCb = !skipStartupDialog
+        ? LoadingProgressFn([&loadingScreen](float p, const char* stage) { loadingScreen.Update(p, stage); })
+        : LoadingProgressFn{};
+
+    if (!app.dx12.Initialize(hwnd, clientWidth, clientHeight, cli.debugLayer, cli.scenePath, buildOptions, cli.renderPath, progressCb)) {
+        loadingScreen.End();
         ReportStartupError(
             L"Failed to initialize DirectX 12 or load scene.",
             "Failed to initialize DirectX 12 or load scene.",
@@ -584,6 +684,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         DestroyWindow(hwnd);
         return 1;
     }
+    loadingScreen.End();
     app.dx12.SetVSync(cli.enableVSync);
 
     PerfBenchmark perfBenchmark;
@@ -608,9 +709,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     app.camera.LookAt(
         DirectX::XMFLOAT3{ sceneCenter.x, sceneCenter.y, sceneCenter.z - sceneRadius * 2.5f },
         sceneCenter);
-
-    ShowWindow(hwnd, nCmdShow);
-    UpdateWindow(hwnd);
 
     LARGE_INTEGER freq{};
     LARGE_INTEGER prevCounter{};
@@ -686,6 +784,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             .showStatsOverlay = app.showStatsOverlay,
             .cpuFrameMs = app.smoothedCpuMs,
             .fps = app.smoothedFps,
+            .cameraMoveSpeed = app.camera.GetMoveSpeed(),
         };
 
         bool frameRendered = false;

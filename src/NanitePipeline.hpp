@@ -1,5 +1,6 @@
 #pragma once
 
+#include "LoadingScreen.hpp"
 #include "NaniteCulling.hpp"
 #include "NaniteScene.hpp"
 #include "NaniteVisibility.hpp"
@@ -32,7 +33,8 @@ public:
         uint32_t width,
         uint32_t height,
         const std::filesystem::path& scenePath = {},
-        const NaniteSceneBuildOptions& buildOptions = {});
+        const NaniteSceneBuildOptions& buildOptions = {},
+        const LoadingProgressFn& onProgress = {});
 
     [[nodiscard]] bool Resize(
         Dx12Context& dx12,
