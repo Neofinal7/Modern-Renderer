@@ -5,6 +5,7 @@
 #include <d3dx12.h>
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -15,8 +16,7 @@
 namespace {
 
 constexpr DXGI_FORMAT kOverlayFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
-constexpr int kPanelPadding = 8;
-constexpr uint8_t kPanelAlpha = 140;
+constexpr uint8_t kPanelAlpha = 155;
 
 std::filesystem::path GetExecutableDir() {
     std::wstring pathBuffer(MAX_PATH, L'\0');
@@ -88,6 +88,10 @@ DebugOverlay::~DebugOverlay() {
         DeleteObject(m_font);
         m_font = nullptr;
     }
+    if (m_boldFont) {
+        DeleteObject(m_boldFont);
+        m_boldFont = nullptr;
+    }
 }
 
 bool DebugOverlay::Initialize(Dx12Context& dx12) {
@@ -123,7 +127,11 @@ bool DebugOverlay::Initialize(Dx12Context& dx12) {
     m_oldDib = SelectObject(m_dc, m_dib);
 
     m_font = CreateFontW(
-        -16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        -15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+    m_boldFont = CreateFontW(
+        -15, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
     if (!m_font) {
@@ -189,6 +197,12 @@ void DebugOverlay::Shutdown(Dx12Context& dx12) {
         DeleteObject(m_font);
         m_font = nullptr;
     }
+    if (m_boldFont) {
+        DeleteObject(m_boldFont);
+        m_boldFont = nullptr;
+    }
+    m_buttons.clear();
+    m_hoveredButton = OverlayButtonId::None;
     m_initialized = false;
 }
 
@@ -340,64 +354,299 @@ bool DebugOverlay::CreatePipeline(Dx12Context& dx12) {
     return true;
 }
 
-void DebugOverlay::DrawTextToDib(const std::string& text) {
+OverlayButtonId DebugOverlay::HitTest(int32_t clientX, int32_t clientY) const noexcept {
+    if (!m_enabled || !m_initialized) {
+        return OverlayButtonId::None;
+    }
+    const int32_t lx = clientX - kOriginX;
+    const int32_t ly = clientY - kOriginY;
+    for (const ButtonRect& btn : m_buttons) {
+        if (lx >= btn.x && lx < btn.x + btn.w && ly >= btn.y && ly < btn.y + btn.h) {
+            return btn.id;
+        }
+    }
+    return OverlayButtonId::None;
+}
+
+void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     if (!m_dc || !m_dibBits) {
         return;
     }
 
     std::memset(m_dibBits, 0, static_cast<size_t>(kRowPitch) * kHeight);
-    m_panelWidth = 0;
-    m_panelHeight = 0;
-    if (text.empty()) {
-        return;
+    m_buttons.clear();
+
+    constexpr int32_t kPadX = 14;
+    constexpr int32_t kPadY = 12;
+    constexpr int32_t kMinPanelW = 736;
+    constexpr COLORREF kColHeader = RGB(110, 231, 255);
+    constexpr COLORREF kColLabel = RGB(168, 182, 200);
+    constexpr COLORREF kColValue = RGB(248, 250, 252);
+    constexpr COLORREF kColMuted = RGB(140, 154, 172);
+    constexpr COLORREF kColRule = RGB(72, 88, 110);
+
+    int32_t panelW = kMinPanelW;
+
+    auto measureTextWidth = [&](bool bold, const char* text) -> int32_t {
+        const std::wstring wide = Utf8ToWide(text);
+        if (bold && m_boldFont) {
+            SelectObject(m_dc, m_boldFont);
+        } else {
+            SelectObject(m_dc, m_font);
+        }
+        SIZE sz{};
+        GetTextExtentPoint32W(m_dc, wide.c_str(), static_cast<int>(wide.size()), &sz);
+        return static_cast<int32_t>(sz.cx);
+    };
+
+    auto drawTextAt = [&](int32_t x, int32_t y, COLORREF color, bool bold, const char* fmt, ...) {
+        char buf[512];
+        va_list args;
+        va_start(args, fmt);
+        std::vsnprintf(buf, sizeof(buf), fmt, args);
+        va_end(args);
+
+        const std::wstring wide = Utf8ToWide(buf);
+        if (bold && m_boldFont) {
+            SelectObject(m_dc, m_boldFont);
+        } else {
+            SelectObject(m_dc, m_font);
+        }
+        SetTextColor(m_dc, color);
+        TextOutW(m_dc, x, y, wide.c_str(), static_cast<int>(wide.size()));
+    };
+
+    auto drawRule = [&](int32_t y) {
+        RECT r{ kPadX, y, panelW - kPadX, y + 1 };
+        HBRUSH b = CreateSolidBrush(kColRule);
+        FillRect(m_dc, &r, b);
+        DeleteObject(b);
+    };
+
+    auto drawButton = [&](OverlayButtonId id, int32_t x, int32_t y, int32_t minW, int32_t h,
+                          COLORREF fillCol, COLORREF borderCol, COLORREF textCol, const char* label) -> int32_t {
+        const int32_t textW = measureTextWidth(true, label);
+        const int32_t w = std::max(minW, textW + 18);
+        const bool hovered = (m_hoveredButton == id && id != OverlayButtonId::None);
+        const RECT r{ x, y, x + w, y + h };
+        HBRUSH fillBrush = CreateSolidBrush(hovered ? RGB(68, 88, 118) : fillCol);
+        FillRect(m_dc, &r, fillBrush);
+        DeleteObject(fillBrush);
+
+        HBRUSH borderBrush = CreateSolidBrush(hovered ? RGB(190, 230, 255) : borderCol);
+        FrameRect(m_dc, &r, borderBrush);
+        DeleteObject(borderBrush);
+
+        const std::wstring wide = Utf8ToWide(label);
+        SelectObject(m_dc, m_boldFont ? m_boldFont : m_font);
+        SetTextColor(m_dc, textCol);
+        SIZE sz{};
+        GetTextExtentPoint32W(m_dc, wide.c_str(), static_cast<int>(wide.size()), &sz);
+        const int32_t tx = x + std::max(0, (w - static_cast<int32_t>(sz.cx)) / 2);
+        const int32_t ty = y + std::max(0, (h - static_cast<int32_t>(sz.cy)) / 2);
+        TextOutW(m_dc, tx, ty, wide.c_str(), static_cast<int>(wide.size()));
+
+        if (id != OverlayButtonId::None) {
+            m_buttons.push_back(ButtonRect{ id, x, y, w, h });
+        }
+        return w;
+    };
+
+    // Pre-compute required panel width so no button or header text ever clips.
+    const char* vsyncText = data.vsyncEnabled ? "VSync: ON" : "VSync: OFF";
+    const char* cullText = data.cullingEnabled ? "Cull: ON" : "Cull: OFF";
+    const char* hzbText = data.hzbEnabled ? "HZB: ON" : "HZB: OFF";
+    const bool swOn = data.swRasterEnabled && data.swRasterSupported;
+    const char* swText = swOn ? "SW: ON" : "SW: OFF";
+    char viewBuf[64];
+    std::snprintf(viewBuf, sizeof(viewBuf), "View: %s", data.viewModeName.c_str());
+    char errBuf[32];
+    std::snprintf(errBuf, sizeof(errBuf), "Err:%.2fpx", data.errorThresholdPx);
+
+    constexpr int32_t kBtnH = 26;
+    constexpr int32_t kGap = 6;
+    int32_t rowW = kPadX;
+    rowW += std::max(88, measureTextWidth(true, vsyncText) + 18) + kGap;
+    rowW += std::max(80, measureTextWidth(true, cullText) + 18) + kGap;
+    if (data.isNanite) {
+        rowW += std::max(74, measureTextWidth(true, hzbText) + 18) + kGap;
+        rowW += std::max(68, measureTextWidth(true, swText) + 18) + kGap;
+    }
+    rowW += std::max(120, measureTextWidth(true, viewBuf) + 18);
+    if (data.isNanite) {
+        rowW += kGap + 26 + 6 + measureTextWidth(false, errBuf) + 6 + 26;
+    }
+    rowW += kPadX;
+    panelW = std::clamp(rowW, kMinPanelW, static_cast<int32_t>(kWidth));
+
+    int32_t y = kPadY;
+
+    // 1. Header
+    drawTextAt(
+        kPadX, y, kColHeader, true, "%s",
+        data.isNanite ? "NANITE VIRTUAL GEOMETRY" : "LOD 0 MESHLET PIPELINE");
+    drawTextAt(
+        kPadX + 224, y, kColLabel, false, "|  %s  |  %ux%u",
+        data.adapterName.c_str(), data.width, data.height);
+    y += 22;
+    drawRule(y);
+    y += 8;
+
+    // 2. Interactive Controls Bar
+    int32_t bx = kPadX;
+
+    const COLORREF onFill = RGB(22, 68, 56);
+    const COLORREF onBorder = RGB(74, 222, 128);
+    const COLORREF onText = RGB(187, 247, 208);
+    const COLORREF offFill = RGB(68, 30, 36);
+    const COLORREF offBorder = RGB(248, 113, 113);
+    const COLORREF offText = RGB(254, 202, 202);
+    const COLORREF neuFill = RGB(36, 48, 68);
+    const COLORREF neuBorder = RGB(100, 124, 158);
+
+    bx += drawButton(
+        OverlayButtonId::ToggleVSync, bx, y, 88, kBtnH,
+        data.vsyncEnabled ? RGB(28, 56, 92) : onFill,
+        data.vsyncEnabled ? RGB(96, 165, 250) : onBorder,
+        data.vsyncEnabled ? RGB(191, 219, 254) : onText,
+        vsyncText) + kGap;
+
+    bx += drawButton(
+        OverlayButtonId::ToggleCulling, bx, y, 80, kBtnH,
+        data.cullingEnabled ? onFill : offFill,
+        data.cullingEnabled ? onBorder : offBorder,
+        data.cullingEnabled ? onText : offText,
+        cullText) + kGap;
+
+    if (data.isNanite) {
+        bx += drawButton(
+            OverlayButtonId::ToggleHzb, bx, y, 74, kBtnH,
+            data.hzbEnabled ? onFill : offFill,
+            data.hzbEnabled ? onBorder : offBorder,
+            data.hzbEnabled ? onText : offText,
+            hzbText) + kGap;
+
+        bx += drawButton(
+            OverlayButtonId::ToggleSwRaster, bx, y, 68, kBtnH,
+            swOn ? onFill : offFill,
+            swOn ? onBorder : offBorder,
+            swOn ? onText : offText,
+            swText) + kGap;
     }
 
-    std::vector<std::wstring> lines;
-    size_t start = 0;
-    for (;;) {
-        const size_t newline = text.find('\n', start);
-        const size_t end = (newline == std::string::npos) ? text.size() : newline;
-        lines.push_back(Utf8ToWide(std::string_view(text).substr(start, end - start)));
-        if (newline == std::string::npos) {
-            break;
-        }
-        start = newline + 1;
+    bx += drawButton(
+        OverlayButtonId::CycleViewMode, bx, y, 120, kBtnH,
+        neuFill, neuBorder, kColValue, viewBuf) + kGap;
+
+    if (data.isNanite) {
+        bx += drawButton(OverlayButtonId::ErrorMinus, bx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "-") + 6;
+        drawTextAt(bx, y + 5, kColValue, false, "%s", errBuf);
+        bx += measureTextWidth(false, errBuf) + 6;
+        drawButton(OverlayButtonId::ErrorPlus, bx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "+");
     }
 
-    int maxLineWidth = 0;
-    for (const std::wstring& line : lines) {
-        if (line.empty()) {
-            continue;
+    y += kBtnH + 8;
+    drawRule(y);
+    y += 8;
+
+    // 3. Performance Summary & Pass Breakdown
+    if (data.gpuTimingsValid) {
+        drawTextAt(
+            kPadX, y, kColValue, true,
+            "FPS: %.1f   |   CPU: %.2f ms   |   GPU: %.2f ms   |   Cam Speed: %.1f m/s",
+            data.fps, data.cpuFrameMs, data.gpuFrameMs, data.cameraMoveSpeed);
+        y += 22;
+
+        const int32_t col2X = kPadX + 344;
+        if (data.isNanite) {
+            drawTextAt(kPadX, y, kColLabel, false, "Cull (2-Phase):  ");
+            drawTextAt(kPadX + 168, y, kColValue, false, "%5.2f ms", data.cullMs);
+            drawTextAt(col2X, y, kColLabel, false, "VisShade (CS):   ");
+            drawTextAt(col2X + 168, y, kColValue, false, "%5.2f ms", data.visShadeMs);
+            y += 18;
+
+            drawTextAt(kPadX, y, kColLabel, false, "VisRaster (HW+SW):");
+            drawTextAt(kPadX + 168, y, kColValue, false, "%5.2f ms", data.visRasterMs);
+            drawTextAt(col2X, y, kColLabel, false, "Sky + Blend:     ");
+            drawTextAt(col2X + 168, y, kColValue, false, "%5.2f ms", data.skyMs + data.alphaBlendMs);
+            y += 18;
+
+            drawTextAt(kPadX, y, kColLabel, false, "HZB Build:       ");
+            drawTextAt(kPadX + 168, y, kColValue, false, "%5.2f ms", data.hzbMs);
+            drawTextAt(col2X, y, kColLabel, false, "Tonemap + UI:    ");
+            drawTextAt(col2X + 168, y, kColValue, false, "%5.2f ms", data.postProcessMs + data.overlayMs);
+            y += 20;
+        } else {
+            drawTextAt(kPadX, y, kColLabel, false, "LOD0 Opaque+Mask:");
+            drawTextAt(kPadX + 168, y, kColValue, false, "%5.2f ms", data.visShadeMs);
+            drawTextAt(col2X, y, kColLabel, false, "Sky + Blend:     ");
+            drawTextAt(col2X + 168, y, kColValue, false, "%5.2f ms", data.skyMs + data.alphaBlendMs);
+            y += 18;
+
+            drawTextAt(kPadX, y, kColLabel, false, "Tonemap + UI:    ");
+            drawTextAt(kPadX + 168, y, kColValue, false, "%5.2f ms", data.postProcessMs + data.overlayMs);
+            y += 20;
         }
-        SIZE extent{};
-        if (GetTextExtentPoint32W(m_dc, line.c_str(), static_cast<int>(line.size()), &extent)) {
-            maxLineWidth = std::max(maxLineWidth, static_cast<int>(extent.cx));
-        }
+    } else {
+        drawTextAt(
+            kPadX, y, kColValue, true,
+            "FPS: %.1f   |   CPU: %.2f ms   |   GPU: collecting...   |   Cam Speed: %.1f m/s",
+            data.fps, data.cpuFrameMs, data.cameraMoveSpeed);
+        y += 24;
     }
 
-    const int lineCount = static_cast<int>(lines.size());
-    const int panelWidth = std::min(static_cast<int>(kWidth), maxLineWidth + kPanelPadding * 2);
-    const int panelHeight = std::min(
-        static_cast<int>(kHeight),
-        lineCount * m_lineHeight + kPanelPadding * 2);
-    m_panelWidth = static_cast<uint32_t>(std::max(panelWidth, 0));
-    m_panelHeight = static_cast<uint32_t>(std::max(panelHeight, 0));
+    drawRule(y);
+    y += 8;
 
-    for (int i = 0; i < lineCount; ++i) {
-        const std::wstring& line = lines[static_cast<size_t>(i)];
-        if (line.empty()) {
-            continue;
+    // 4. Scene & Cut Stats
+    if (data.isNanite) {
+        drawTextAt(
+            kPadX, y, kColLabel, false,
+            "Scene: %llu src tris (%u inst, %u groups)  |  Pages: %u/%u (%.1f/%.1f MB)",
+            static_cast<unsigned long long>(data.sourceTriangles),
+            data.instanceCount,
+            data.groupOrMeshletCount,
+            data.residentPages,
+            data.totalPages,
+            data.residentMb,
+            data.poolCapacityMb);
+        y += 18;
+
+        if (data.cullStatsValid) {
+            drawTextAt(
+                kPadX, y, kColLabel, false,
+                "Cut:   %llu tris | %u cl (HW:%u SW:%u Mask:%u Blend:%u) | Cull(F:%u HZB:%u)",
+                static_cast<unsigned long long>(data.visibleTriangles),
+                data.visibleClusters,
+                data.hwClusters,
+                data.swClusters,
+                data.maskClusters,
+                data.blendClusters,
+                data.culledFrustumCone,
+                data.culledHzb);
+            y += 20;
         }
-        const int y = kPanelPadding + i * m_lineHeight;
-        if (y + m_lineHeight > static_cast<int>(kHeight)) {
-            break;
-        }
-        TextOutW(m_dc, kPanelPadding, y, line.c_str(), static_cast<int>(line.size()));
+    } else {
+        drawTextAt(
+            kPadX, y, kColLabel, false,
+            "Scene: %llu tris  |  %u inst  |  %u meshlets (HW:%u Mask:%u Blend:%u)",
+            static_cast<unsigned long long>(data.sourceTriangles),
+            data.instanceCount,
+            data.groupOrMeshletCount,
+            data.hwClusters,
+            data.maskClusters,
+            data.blendClusters);
+        y += 20;
     }
 
-    // The DIB now holds white text coverage in RGB (GDI leaves the cleared
-    // alpha untouched). The overlay compute shader derives panel alpha from
-    // the panel rect and combines it with text coverage: A_out = P + T - P*T.
+    // 5. Footer Hint
+    drawTextAt(
+        kPadX, y, kColMuted, false,
+        "Click buttons | [F1] VSync [M/1-0] View [V] Hide | [RMB+WASDQE] Move [Scroll] Speed [Esc] Quit");
+    y += 20;
+
+    m_panelWidth = static_cast<uint32_t>(panelW);
+    m_panelHeight = static_cast<uint32_t>(std::min<int32_t>(static_cast<int32_t>(kHeight), y + kPadY - 4));
 }
 
 void DebugOverlay::Render(
@@ -408,13 +657,13 @@ void DebugOverlay::Render(
     uint32_t screenWidth,
     uint32_t screenHeight,
     uint32_t backBufferIndex,
-    const std::string& text) {
+    const OverlayUiData& data) {
     if (!m_initialized || !m_enabled || !m_pipelineState || !m_textureAllocation ||
         backBufferIndex >= kUploadBufferCount || !ldrResource) {
         return;
     }
 
-    DrawTextToDib(text);
+    DrawUiToDib(data);
 
     const uint8_t* srcRows = static_cast<const uint8_t*>(m_dibBits);
     uint8_t* dstRows = m_uploadMapped[backBufferIndex];

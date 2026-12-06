@@ -1,5 +1,7 @@
 #pragma once
 
+#include "LoadingScreen.hpp"
+
 #include <DirectXMath.h>
 #include <D3D12MemAlloc.h>
 #include <d3d12.h>
@@ -147,7 +149,8 @@ public:
         Dx12Context& dx12,
         const std::filesystem::path& scenePath = {},
         uint32_t proceduralSubdivisions = 4u,
-        uint32_t stressGridSize = 1u);
+        uint32_t stressGridSize = 1u,
+        const LoadingProgressFn& onProgress = {});
     void Shutdown(Dx12Context& dx12);
 
     void Render(

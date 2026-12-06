@@ -12,21 +12,28 @@ bool NanitePipeline::Initialize(
     uint32_t width,
     uint32_t height,
     const std::filesystem::path& scenePath,
-    const NaniteSceneBuildOptions& buildOptions) {
+    const NaniteSceneBuildOptions& buildOptions,
+    const LoadingProgressFn& onProgress) {
     Shutdown(dx12);
 
     const bool supportsSwRaster = dx12.SupportsAtomicInt64Typed();
 
-    if (!m_scene.Initialize(dx12, scenePath, buildOptions)) {
+    if (!m_scene.Initialize(dx12, scenePath, buildOptions, onProgress)) {
         Shutdown(dx12);
         return false;
     }
 
+    if (onProgress) {
+        onProgress(0.90f, "Initializing Nanite 2-phase HZB culling pipelines...");
+    }
     if (!m_culling.Initialize(dx12, m_scene, width, height, supportsSwRaster)) {
         Shutdown(dx12);
         return false;
     }
 
+    if (onProgress) {
+        onProgress(0.96f, "Initializing Nanite visibility raster & shading pipelines...");
+    }
     if (!m_visibility.Initialize(dx12, depthBuffer, width, height, supportsSwRaster)) {
         Shutdown(dx12);
         return false;

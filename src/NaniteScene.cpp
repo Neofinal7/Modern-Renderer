@@ -929,7 +929,8 @@ bool NaniteScene::BuildNaniteSceneData(
 bool NaniteScene::Initialize(
     Dx12Context& dx12,
     const std::filesystem::path& scenePath,
-    const NaniteSceneBuildOptions& options) {
+    const NaniteSceneBuildOptions& options,
+    const LoadingProgressFn& onProgress) {
     static_cast<void>(dx12.WaitForGpu());
     static_cast<void>(dx12.GetGpuUploader().Flush());
     Shutdown(dx12);
@@ -944,6 +945,9 @@ bool NaniteScene::Initialize(
 
     MeshletScene::CpuSceneData cpuScene{};
     if (!scenePath.empty()) {
+        if (onProgress) {
+            onProgress(0.15f, "Loading glTF scene & decoding textures...");
+        }
         if (!MeshletScene::LoadGltfScene(dx12, scenePath, cpuScene)) {
             cleanupOnFailure();
             return false;
@@ -957,6 +961,9 @@ bool NaniteScene::Initialize(
             cpuScene.instances.size());
         std::fflush(stderr);
     } else {
+        if (onProgress) {
+            onProgress(0.15f, "Generating procedural geometry...");
+        }
         const uint32_t subdiv = std::clamp(options.proceduralSubdivisions, 1u, 8u);
         cpuScene = MeshletScene::BuildProceduralIcosphere(dx12, subdiv);
         std::fprintf(
@@ -968,6 +975,9 @@ bool NaniteScene::Initialize(
         std::fflush(stderr);
     }
 
+    if (onProgress) {
+        onProgress(0.45f, "Building Nanite CLOD DAG & virtual geometry pages...");
+    }
     BuiltSceneData builtData{};
     if (!BuildNaniteSceneData(cpuScene, options.stressGridSize, builtData)) {
         std::fprintf(stderr, "[NANITE ERROR] Failed to build Nanite CLOD DAG & Virtual Pages.\n");
@@ -987,11 +997,17 @@ bool NaniteScene::Initialize(
     m_sourceUniqueTriangles = builtData.sourceUniqueTriangles;
     m_totalInstancedTriangles = builtData.totalInstancedTriangles;
 
+    if (onProgress) {
+        onProgress(0.75f, "Uploading Nanite GPU buffers & page pool...");
+    }
     if (!CreateAndUploadBuffers(dx12, std::move(builtData), options)) {
         cleanupOnFailure();
         return false;
     }
 
+    if (onProgress) {
+        onProgress(0.86f, "Submitting GPU copy commands...");
+    }
     if (!dx12.GetGpuUploader().Submit()) {
         cleanupOnFailure();
         return false;

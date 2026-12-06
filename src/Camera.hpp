@@ -22,6 +22,7 @@ public:
     void SetAspectRatio(float aspectRatio) noexcept;
     void SetPosition(const DirectX::XMFLOAT3& position) noexcept;
     void SetMoveSpeed(float unitsPerSecond) noexcept { m_moveSpeed = unitsPerSecond; }
+    [[nodiscard]] float GetMoveSpeed() const noexcept { return m_moveSpeed; }
     void LookAt(const DirectX::XMFLOAT3& position, const DirectX::XMFLOAT3& target) noexcept;
 
     void AddLookDelta(float deltaPixelsX, float deltaPixelsY) noexcept;

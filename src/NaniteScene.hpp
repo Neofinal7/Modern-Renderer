@@ -1,5 +1,6 @@
 #pragma once
 
+#include "LoadingScreen.hpp"
 #include "MeshletScene.hpp"
 #include "NaniteTypes.hpp"
 
@@ -49,7 +50,8 @@ public:
     [[nodiscard]] bool Initialize(
         Dx12Context& dx12,
         const std::filesystem::path& scenePath = {},
-        const NaniteSceneBuildOptions& options = {});
+        const NaniteSceneBuildOptions& options = {},
+        const LoadingProgressFn& onProgress = {});
     void Shutdown(Dx12Context& dx12);
 
     // Must be called BEFORE RecordStreamingCopies each frame (after backBufferIndex fence completed).
