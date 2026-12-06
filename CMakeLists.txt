@@ -168,6 +168,8 @@ add_executable(ModernRenderer WIN32
     src/NaniteCulling.cpp
     src/NanitePipeline.hpp
     src/NanitePipeline.cpp
+    src/NaniteRadixSort.hpp
+    src/NaniteRadixSort.cpp
     src/NaniteScene.hpp
     src/NaniteScene.cpp
     src/NaniteTypes.hpp
@@ -192,6 +194,7 @@ add_executable(ModernRenderer WIN32
     shaders/meshlet.hlsl
     shaders/nanite_cull.hlsl
     shaders/nanite_hzb.hlsl
+    shaders/nanite_radix_sort.hlsl
     shaders/nanite_vis_raster.hlsl
     shaders/nanite_vis_shade.hlsl
     shaders/sky_sun.hlsl
@@ -248,6 +251,7 @@ target_link_libraries(ModernRenderer PRIVATE
 set_source_files_properties(shaders/meshlet.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/nanite_cull.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/nanite_hzb.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/nanite_radix_sort.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/nanite_vis_raster.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/nanite_vis_shade.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/sky_sun.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
@@ -262,6 +266,7 @@ set(NANITE_PBR_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_pbr.hlsli")
 set(MESHLET_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/meshlet.hlsl")
 set(NANITE_HZB_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_hzb.hlsl")
 set(NANITE_CULL_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_cull.hlsl")
+set(NANITE_RADIX_SORT_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_radix_sort.hlsl")
 set(NANITE_VIS_RASTER_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_vis_raster.hlsl")
 set(NANITE_VIS_SHADE_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_vis_shade.hlsl")
 set(SKY_SUN_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sky_sun.hlsl")
@@ -284,7 +289,12 @@ set(NANITE_GROUP_CUT_DXIL "${SHADER_STAGE_DIR}/nanite_group_cut.cs.dxil")
 set(NANITE_P2_CLUSTER_CULL_DXIL "${SHADER_STAGE_DIR}/nanite_phase2_cluster_cull.cs.dxil")
 set(NANITE_BUILD_INDIRECT_DXIL "${SHADER_STAGE_DIR}/nanite_build_indirect.cs.dxil")
 set(NANITE_BUILD_P2_BVH_ARG_DXIL "${SHADER_STAGE_DIR}/nanite_build_phase2_bvh_arg.cs.dxil")
-set(NANITE_SORT_ALPHA_BLEND_DXIL "${SHADER_STAGE_DIR}/nanite_sort_alpha_blend.cs.dxil")
+set(NANITE_RADIX_BUILD_ARGS_DXIL "${SHADER_STAGE_DIR}/nanite_radix_build_args.cs.dxil")
+set(NANITE_RADIX_BUILD_KEYS_DXIL "${SHADER_STAGE_DIR}/nanite_radix_build_keys.cs.dxil")
+set(NANITE_RADIX_HISTOGRAM_DXIL "${SHADER_STAGE_DIR}/nanite_radix_histogram.cs.dxil")
+set(NANITE_RADIX_SCAN_BUCKETS_DXIL "${SHADER_STAGE_DIR}/nanite_radix_scan_buckets.cs.dxil")
+set(NANITE_RADIX_SCATTER_DXIL "${SHADER_STAGE_DIR}/nanite_radix_scatter.cs.dxil")
+set(NANITE_RADIX_WRITE_BACK_DXIL "${SHADER_STAGE_DIR}/nanite_radix_write_back.cs.dxil")
 set(NANITE_CLEAR_VIS_DXIL "${SHADER_STAGE_DIR}/nanite_clear_vis.cs.dxil")
 set(NANITE_HW_VIS_MS_DXIL "${SHADER_STAGE_DIR}/nanite_hw_vis.ms.dxil")
 set(NANITE_HW_VIS_PS_DXIL "${SHADER_STAGE_DIR}/nanite_hw_vis.ps.dxil")
@@ -425,7 +435,12 @@ add_nanite_shader(NANITE_GROUP_CUT_DXIL        cs_6_9 GroupCutAndClassifyCS "${N
 add_nanite_shader(NANITE_P2_CLUSTER_CULL_DXIL  cs_6_9 Phase2ClusterCullCS   "${NANITE_CULL_SHADER_SOURCE}")
 add_nanite_shader(NANITE_BUILD_INDIRECT_DXIL   cs_6_9 BuildIndirectArgsCS   "${NANITE_CULL_SHADER_SOURCE}")
 add_nanite_shader(NANITE_BUILD_P2_BVH_ARG_DXIL cs_6_9 BuildPhase2BvhArgCS   "${NANITE_CULL_SHADER_SOURCE}")
-add_nanite_shader(NANITE_SORT_ALPHA_BLEND_DXIL cs_6_9 SortAlphaBlendCS      "${NANITE_CULL_SHADER_SOURCE}")
+add_nanite_shader(NANITE_RADIX_BUILD_ARGS_DXIL   cs_6_9 RadixBuildArgsCS      "${NANITE_RADIX_SORT_SHADER_SOURCE}")
+add_nanite_shader(NANITE_RADIX_BUILD_KEYS_DXIL   cs_6_9 RadixBuildKeysCS      "${NANITE_RADIX_SORT_SHADER_SOURCE}")
+add_nanite_shader(NANITE_RADIX_HISTOGRAM_DXIL    cs_6_9 RadixHistogramCS      "${NANITE_RADIX_SORT_SHADER_SOURCE}")
+add_nanite_shader(NANITE_RADIX_SCAN_BUCKETS_DXIL cs_6_9 RadixScanBucketsCS    "${NANITE_RADIX_SORT_SHADER_SOURCE}")
+add_nanite_shader(NANITE_RADIX_SCATTER_DXIL      cs_6_9 RadixScatterCS        "${NANITE_RADIX_SORT_SHADER_SOURCE}")
+add_nanite_shader(NANITE_RADIX_WRITE_BACK_DXIL   cs_6_9 RadixWriteBackCS      "${NANITE_RADIX_SORT_SHADER_SOURCE}")
 add_nanite_shader(NANITE_CLEAR_VIS_DXIL        cs_6_9 ClearVisCS            "${NANITE_VIS_RASTER_SHADER_SOURCE}")
 add_nanite_shader(NANITE_HW_VIS_MS_DXIL        ms_6_9 HwVisMS               "${NANITE_VIS_RASTER_SHADER_SOURCE}")
 add_nanite_shader(NANITE_HW_VIS_PS_DXIL        ps_6_9 HwVisPS               "${NANITE_VIS_RASTER_SHADER_SOURCE}")
@@ -457,7 +472,12 @@ add_custom_target(CompileShaders ALL
         "${NANITE_P2_CLUSTER_CULL_DXIL}"
         "${NANITE_BUILD_INDIRECT_DXIL}"
         "${NANITE_BUILD_P2_BVH_ARG_DXIL}"
-        "${NANITE_SORT_ALPHA_BLEND_DXIL}"
+        "${NANITE_RADIX_BUILD_ARGS_DXIL}"
+        "${NANITE_RADIX_BUILD_KEYS_DXIL}"
+        "${NANITE_RADIX_HISTOGRAM_DXIL}"
+        "${NANITE_RADIX_SCAN_BUCKETS_DXIL}"
+        "${NANITE_RADIX_SCATTER_DXIL}"
+        "${NANITE_RADIX_WRITE_BACK_DXIL}"
         "${NANITE_CLEAR_VIS_DXIL}"
         "${NANITE_HW_VIS_MS_DXIL}"
         "${NANITE_HW_VIS_PS_DXIL}"
@@ -480,7 +500,9 @@ add_custom_target(CompileShaders ALL
         "${MESHLET_AS_DXIL}" "${MESHLET_MS_DXIL}" "${MESHLET_PS_DXIL}" "${MESHLET_PS_ALPHAMASK_DXIL}" "${MESHLET_PS_ALPHABLEND_DXIL}"
         "${NANITE_HZB_DXIL}" "${NANITE_CLEAR_FRAME_DXIL}" "${NANITE_RESET_PHASE2_DXIL}" "${NANITE_INSTANCE_CULL_DXIL}"
         "${NANITE_P2_INSTANCE_CULL_DXIL}" "${NANITE_BVH_TRAVERSE_DXIL}" "${NANITE_GROUP_CUT_DXIL}" "${NANITE_P2_CLUSTER_CULL_DXIL}"
-        "${NANITE_BUILD_INDIRECT_DXIL}" "${NANITE_BUILD_P2_BVH_ARG_DXIL}" "${NANITE_SORT_ALPHA_BLEND_DXIL}"
+        "${NANITE_BUILD_INDIRECT_DXIL}" "${NANITE_BUILD_P2_BVH_ARG_DXIL}"
+        "${NANITE_RADIX_BUILD_ARGS_DXIL}" "${NANITE_RADIX_BUILD_KEYS_DXIL}" "${NANITE_RADIX_HISTOGRAM_DXIL}"
+        "${NANITE_RADIX_SCAN_BUCKETS_DXIL}" "${NANITE_RADIX_SCATTER_DXIL}" "${NANITE_RADIX_WRITE_BACK_DXIL}"
         "${NANITE_CLEAR_VIS_DXIL}" "${NANITE_HW_VIS_MS_DXIL}" "${NANITE_HW_VIS_PS_DXIL}" "${NANITE_HW_VIS_MASK_MS_DXIL}" "${NANITE_HW_VIS_MASK_PS_DXIL}"
         "${NANITE_SW_RASTER_DXIL}" "${NANITE_RESOLVE_VIS_DXIL}" "${NANITE_SW_DSV_MS_DXIL}" "${NANITE_SW_DSV_PS_DXIL}"
         "${NANITE_ALPHA_BLEND_MS_DXIL}" "${NANITE_ALPHA_BLEND_PS_DXIL}" "${NANITE_VIS_SHADE_DXIL}"

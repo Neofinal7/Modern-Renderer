@@ -611,8 +611,11 @@ bool NaniteCulling::CreatePipelinesAndSignatures(Dx12Context& dx12) {
         !CreateComputePso(dx12, shaderDir / L"nanite_phase2_cluster_cull.cs.dxil", L"NanitePhase2ClusterCullPSO", m_phase2ClusterCullPso) ||
         !CreateComputePso(dx12, shaderDir / L"nanite_build_indirect.cs.dxil", L"NaniteBuildIndirectArgsPSO", m_buildIndirectArgsPso) ||
         !CreateComputePso(dx12, shaderDir / L"nanite_build_phase2_bvh_arg.cs.dxil", L"NaniteBuildPhase2BvhArgPSO", m_buildPhase2BvhArgPso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_sort_alpha_blend.cs.dxil", L"NaniteSortAlphaBlendPSO", m_sortAlphaBlendPso) ||
         !CreateComputePso(dx12, shaderDir / L"nanite_hzb_downsample.cs.dxil", L"NaniteHzbDownsamplePSO", m_hzbDownsamplePso)) {
+        return false;
+    }
+
+    if (!m_radixSort.Initialize(dx12, kMaxDrawQueueCapacity)) {
         return false;
     }
 
@@ -1299,11 +1302,51 @@ void NaniteCulling::ExecutePhase2Cull(
     commandList->Dispatch(1, 1, 1);
     TransitionIndirectArgs(commandList, true);
 
-    commandList->SetPipelineState(m_sortAlphaBlendPso.Get());
-    SetCullRootConstants(commandList, scene, m_queueTableCbvIndices[kTableNoReset], m_phase2Clusters.uavIndex, currHzb.fullSrvIndex);
-    commandList->Dispatch(1, 1, 1);
-
     TransitionDrawQueuesForPhase(commandList, 1u, true);
+
+    ID3D12Resource* blendQueueRes = m_alphaBlendQueue.allocation->GetResource();
+    const D3D12_BUFFER_BARRIER toSortBarrier{
+        .SyncBefore = D3D12_BARRIER_SYNC_ALL_SHADING,
+        .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        .AccessBefore = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        .pResource = blendQueueRes,
+        .Offset = 0,
+        .Size = UINT64_MAX,
+    };
+    const D3D12_BARRIER_GROUP toSortGroup{
+        .Type = D3D12_BARRIER_TYPE_BUFFER,
+        .NumBarriers = 1,
+        .pBufferBarriers = &toSortBarrier,
+    };
+    commandList->Barrier(1, &toSortGroup);
+
+    m_radixSort.Sort(
+        commandList,
+        m_dispatchCmdSig.Get(),
+        m_currentCbvIndex,
+        m_countersBuffer.srvIndex,
+        m_alphaBlendQueue.uavIndex,
+        blendQueueRes,
+        m_visibleClustersBuffer.srvIndex,
+        scene.GetClustersSrvIndex(),
+        scene.GetInstancesSrvIndex());
+
+    const D3D12_BUFFER_BARRIER toDrawBarrier{
+        .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        .SyncAfter = D3D12_BARRIER_SYNC_ALL_SHADING,
+        .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        .pResource = blendQueueRes,
+        .Offset = 0,
+        .Size = UINT64_MAX,
+    };
+    const D3D12_BARRIER_GROUP toDrawGroup{
+        .Type = D3D12_BARRIER_TYPE_BUFFER,
+        .NumBarriers = 1,
+        .pBufferBarriers = &toDrawBarrier,
+    };
+    commandList->Barrier(1, &toDrawGroup);
 }
 
 void NaniteCulling::EndFrame(
@@ -1395,9 +1438,9 @@ void NaniteCulling::Shutdown(Dx12Context& dx12) {
     m_bvhTraversePso.Reset();
     m_groupCutPso.Reset();
     m_phase2ClusterCullPso.Reset();
+    m_radixSort.Shutdown(dx12);
     m_buildIndirectArgsPso.Reset();
     m_buildPhase2BvhArgPso.Reset();
-    m_sortAlphaBlendPso.Reset();
     m_hzbDownsamplePso.Reset();
     m_dispatchCmdSig.Reset();
     m_dispatchMeshCmdSig.Reset();
