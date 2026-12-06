@@ -1125,7 +1125,11 @@ MeshletScene::~MeshletScene() {
     m_meshletInstancesBuffer.allocation.Reset();
 }
 
-bool MeshletScene::Initialize(Dx12Context& dx12, const std::filesystem::path& scenePath) {
+bool MeshletScene::Initialize(
+    Dx12Context& dx12,
+    const std::filesystem::path& scenePath,
+    uint32_t proceduralSubdivisions,
+    uint32_t stressGridSize) {
     static_cast<void>(dx12.WaitForGpu());
     static_cast<void>(dx12.GetGpuUploader().Flush());
     Shutdown(dx12);
@@ -1153,13 +1157,71 @@ bool MeshletScene::Initialize(Dx12Context& dx12, const std::filesystem::path& sc
             cpuScene.instances.size());
         std::fflush(stderr);
     } else {
-        cpuScene = BuildProceduralIcosphere(dx12, 4);
+        const uint32_t subdiv = std::clamp(proceduralSubdivisions, 1u, 8u);
+        cpuScene = BuildProceduralIcosphere(dx12, subdiv);
         std::fprintf(
             stderr,
-            "[SCENE] Generated procedural icosphere: %zu vertices, %zu triangles.\n",
+            "[SCENE] Generated procedural icosphere (subdiv %u): %zu vertices, %zu triangles.\n",
+            subdiv,
             cpuScene.primitives[0].positions.size(),
             cpuScene.primitives[0].indices.size() / 3);
         std::fflush(stderr);
+    }
+
+    const uint32_t gridN = std::max(1u, stressGridSize);
+    if (gridN > 1u && !cpuScene.instances.empty()) {
+        DirectX::XMFLOAT3 minWorld{
+            std::numeric_limits<float>::max(),
+            std::numeric_limits<float>::max(),
+            std::numeric_limits<float>::max()
+        };
+        DirectX::XMFLOAT3 maxWorld{
+            std::numeric_limits<float>::lowest(),
+            std::numeric_limits<float>::lowest(),
+            std::numeric_limits<float>::lowest()
+        };
+        for (const CpuInstance& ci : cpuScene.instances) {
+            if (ci.primitiveIndex >= cpuScene.primitives.size()) {
+                continue;
+            }
+            const CpuPrimitiveMesh& prim = cpuScene.primitives[ci.primitiveIndex];
+            const DirectX::XMMATRIX worldMat = DirectX::XMLoadFloat4x4(&ci.worldMatrix);
+            for (uint32_t corner = 0; corner < 8u; ++corner) {
+                const DirectX::XMFLOAT3 lc{
+                    prim.posOffset.x + ((corner & 1u) ? prim.posScale.x : 0.0f),
+                    prim.posOffset.y + ((corner & 2u) ? prim.posScale.y : 0.0f),
+                    prim.posOffset.z + ((corner & 4u) ? prim.posScale.z : 0.0f),
+                };
+                const DirectX::XMVECTOR wcv = DirectX::XMVector3TransformCoord(DirectX::XMLoadFloat3(&lc), worldMat);
+                DirectX::XMFLOAT3 wcf{};
+                DirectX::XMStoreFloat3(&wcf, wcv);
+                minWorld.x = std::min(minWorld.x, wcf.x);
+                minWorld.y = std::min(minWorld.y, wcf.y);
+                minWorld.z = std::min(minWorld.z, wcf.z);
+                maxWorld.x = std::max(maxWorld.x, wcf.x);
+                maxWorld.y = std::max(maxWorld.y, wcf.y);
+                maxWorld.z = std::max(maxWorld.z, wcf.z);
+            }
+        }
+        const float spanX = std::max(maxWorld.x - minWorld.x, 1.0f) * 1.15f;
+        const float spanZ = std::max(maxWorld.z - minWorld.z, 1.0f) * 1.15f;
+        const std::vector<CpuInstance> baseInstances = std::move(cpuScene.instances);
+        cpuScene.instances.reserve(baseInstances.size() * gridN * gridN);
+        for (uint32_t gz = 0; gz < gridN; ++gz) {
+            for (uint32_t gx = 0; gx < gridN; ++gx) {
+                const float ox = (static_cast<float>(gx) - 0.5f * static_cast<float>(gridN - 1)) * spanX;
+                const float oz = (static_cast<float>(gz) - 0.5f * static_cast<float>(gridN - 1)) * spanZ;
+                const DirectX::XMMATRIX offsetMat = DirectX::XMMatrixTranslation(ox, 0.0f, oz);
+                for (const CpuInstance& base : baseInstances) {
+                    CpuInstance inst = base;
+                    const DirectX::XMMATRIX w = DirectX::XMMatrixMultiply(
+                        DirectX::XMLoadFloat4x4(&base.worldMatrix),
+                        offsetMat);
+                    DirectX::XMStoreFloat4x4(&inst.worldMatrix, w);
+                    cpuScene.instances.push_back(inst);
+                }
+            }
+        }
     }
 
     const BuiltMeshletData built = BuildMeshlets(cpuScene);
