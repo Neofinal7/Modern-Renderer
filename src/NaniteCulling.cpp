@@ -611,6 +611,7 @@ bool NaniteCulling::CreatePipelinesAndSignatures(Dx12Context& dx12) {
         !CreateComputePso(dx12, shaderDir / L"nanite_phase2_cluster_cull.cs.dxil", L"NanitePhase2ClusterCullPSO", m_phase2ClusterCullPso) ||
         !CreateComputePso(dx12, shaderDir / L"nanite_build_indirect.cs.dxil", L"NaniteBuildIndirectArgsPSO", m_buildIndirectArgsPso) ||
         !CreateComputePso(dx12, shaderDir / L"nanite_build_phase2_bvh_arg.cs.dxil", L"NaniteBuildPhase2BvhArgPSO", m_buildPhase2BvhArgPso) ||
+        !CreateComputePso(dx12, shaderDir / L"nanite_sort_alpha_blend.cs.dxil", L"NaniteSortAlphaBlendPSO", m_sortAlphaBlendPso) ||
         !CreateComputePso(dx12, shaderDir / L"nanite_hzb_downsample.cs.dxil", L"NaniteHzbDownsamplePSO", m_hzbDownsamplePso)) {
         return false;
     }
@@ -1298,6 +1299,10 @@ void NaniteCulling::ExecutePhase2Cull(
     commandList->Dispatch(1, 1, 1);
     TransitionIndirectArgs(commandList, true);
 
+    commandList->SetPipelineState(m_sortAlphaBlendPso.Get());
+    SetCullRootConstants(commandList, scene, m_queueTableCbvIndices[kTableNoReset], m_phase2Clusters.uavIndex, currHzb.fullSrvIndex);
+    commandList->Dispatch(1, 1, 1);
+
     TransitionDrawQueuesForPhase(commandList, 1u, true);
 }
 
@@ -1392,6 +1397,7 @@ void NaniteCulling::Shutdown(Dx12Context& dx12) {
     m_phase2ClusterCullPso.Reset();
     m_buildIndirectArgsPso.Reset();
     m_buildPhase2BvhArgPso.Reset();
+    m_sortAlphaBlendPso.Reset();
     m_hzbDownsamplePso.Reset();
     m_dispatchCmdSig.Reset();
     m_dispatchMeshCmdSig.Reset();
