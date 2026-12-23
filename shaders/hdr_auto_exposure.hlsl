@@ -8,8 +8,8 @@ cbuffer RootConstants : register(b0) {
     uint  height;
     float minLogLum;
     float invLogLumRange;
-    float lowPercentile;
-    float highPercentile;
+    float minEv100;
+    float maxEv100;
     float deltaSeconds;
     float adaptSpeedUp;
     float adaptSpeedDown;
@@ -77,8 +77,8 @@ void ExposureAdaptCS(uint gidx : SV_GroupIndex) {
     }
 
     const float logLumRange = 1.0f / max(invLogLumRange, 1e-6f);
-    const float lowCount = float(totalWeight) * saturate(lowPercentile);
-    const float highCount = float(totalWeight) * saturate(highPercentile);
+    const float lowCount = float(totalWeight) * kHdrLowPercentile;
+    const float highCount = float(totalWeight) * kHdrHighPercentile;
 
     float cumulative = 0.0f;
     float keptWeight = 0.0f;
@@ -115,7 +115,12 @@ void ExposureAdaptCS(uint gidx : SV_GroupIndex) {
 
     const float biasMult = exp2(exposureCompensationEv);
     const bool autoEnabled = (flags & kAutoExposureFlagEnabled) != 0u;
-    const float autoMult = clamp(keyValue / max(adaptedLum, 1e-4f), kHdrMinAutoExposure, kHdrMaxAutoExposure);
+    const float loEv = min(minEv100, maxEv100);
+    const float hiEv = max(minEv100, maxEv100);
+    const float rawAutoMult = keyValue / max(adaptedLum, 1e-4f);
+    const float rawEv100 = baseEv100 - log2(max(rawAutoMult, 1e-6f));
+    const float clampedEv100 = clamp(rawEv100, loEv, hiEv);
+    const float autoMult = exp2(baseEv100 - clampedEv100);
     const float finalMult = autoEnabled ? (autoMult * biasMult) : biasMult;
     const float effectiveEv100 = baseEv100 - log2(max(finalMult, 1e-6f));
 

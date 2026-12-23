@@ -491,6 +491,64 @@ void TestSceneConstantsAndEv100() {
         const float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
         CHECK(std::abs(len - 1.0f) < 1e-5f);
     }
+
+    // Verify PhysicalCameraExposure stop stepping, EV deltas, formatting, and reset
+    {
+        PhysicalCameraExposure cam{};
+        // Aperture stops: f/1.4 -> f/22 (~1 EV per stop, clamped at ends)
+        cam.aperture = 1.4f;
+        cam.StepAperture(-5);
+        CHECK(cam.aperture == 1.4f);
+        for (size_t i = 1; i < PhysicalCameraExposure::kApertureStops.size(); ++i) {
+            const float prevEv = cam.GetEv100();
+            cam.StepAperture(1);
+            CHECK(cam.aperture == PhysicalCameraExposure::kApertureStops[i]);
+            const float evDelta = cam.GetEv100() - prevEv;
+            CHECK(evDelta > 0.90f && evDelta < 1.10f);
+        }
+        cam.StepAperture(5);
+        CHECK(cam.aperture == 22.0f);
+
+        // Shutter stops: 1/4000s -> 1.0s (clamped at ends)
+        cam.shutterSpeed = 1.0f / 4000.0f;
+        cam.StepShutter(-5);
+        CHECK(cam.shutterSpeed == 1.0f / 4000.0f);
+        for (size_t i = 1; i < PhysicalCameraExposure::kShutterStops.size(); ++i) {
+            const float prevEv = cam.GetEv100();
+            cam.StepShutter(1);
+            CHECK(cam.shutterSpeed == PhysicalCameraExposure::kShutterStops[i]);
+            CHECK(cam.GetEv100() < prevEv);
+        }
+        cam.StepShutter(5);
+        CHECK(cam.shutterSpeed == 1.0f);
+
+        char shBuf[32]{};
+        PhysicalCameraExposure::FormatShutterSpeed(1.0f / 4000.0f, shBuf, sizeof(shBuf));
+        CHECK(std::strcmp(shBuf, "1/4000s") == 0);
+        PhysicalCameraExposure::FormatShutterSpeed(1.0f / 100.0f, shBuf, sizeof(shBuf));
+        CHECK(std::strcmp(shBuf, "1/100s") == 0);
+        PhysicalCameraExposure::FormatShutterSpeed(1.0f, shBuf, sizeof(shBuf));
+        CHECK(std::strcmp(shBuf, "1.0s") == 0);
+
+        // ISO stops: 50 -> 6400 (exact -1.0 EV per stop, clamped at ends)
+        cam.iso = 50.0f;
+        cam.StepIso(-5);
+        CHECK(cam.iso == 50.0f);
+        for (size_t i = 1; i < PhysicalCameraExposure::kIsoStops.size(); ++i) {
+            const float prevEv = cam.GetEv100();
+            cam.StepIso(1);
+            CHECK(cam.iso == PhysicalCameraExposure::kIsoStops[i]);
+            CHECK(std::abs((cam.GetEv100() - prevEv) - (-1.0f)) < 1e-4f);
+        }
+        cam.StepIso(5);
+        CHECK(cam.iso == 6400.0f);
+
+        // Reset restores exact Sunny 16 defaults
+        cam.ResetToDefault();
+        CHECK(cam.aperture == PhysicalCameraExposure::kDefaultAperture);
+        CHECK(cam.shutterSpeed == PhysicalCameraExposure::kDefaultShutterSpeed);
+        CHECK(cam.iso == PhysicalCameraExposure::kDefaultIso);
+    }
 }
 
 // -----------------------------------------------------------------------------

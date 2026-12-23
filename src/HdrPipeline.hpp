@@ -32,6 +32,8 @@ struct HdrPostProcessSettings {
     bool autoExposureEnabled = true;
     bool bloomEnabled = true;
     float exposureCompensationEv = 0.0f;
+    float autoExposureMinEv100 = 10.0f;
+    float autoExposureMaxEv100 = 18.0f;
     float bloomIntensity = 0.04f;
     float bloomScatter = 0.65f;
     float adaptSpeedUp = 3.0f;
@@ -69,8 +71,8 @@ struct HdrAutoExposureRootConstants {
     uint32_t height;
     float minLogLum;
     float invLogLumRange;
-    float lowPercentile;
-    float highPercentile;
+    float minEv100;
+    float maxEv100;
     float deltaSeconds;
     float adaptSpeedUp;
     float adaptSpeedDown;
@@ -129,6 +131,10 @@ public:
     static constexpr float kMinLogLum = -10.0f;
     static constexpr float kMaxLogLum = 6.0f;
     static constexpr float kKeyValue = 0.18f;
+    static constexpr float kDefaultMinEv100 = 10.0f;
+    static constexpr float kDefaultMaxEv100 = 18.0f;
+    static constexpr float kMinEv100Limit = -4.0f;
+    static constexpr float kMaxEv100Limit = 20.0f;
     static constexpr float kFireflyMax = 16.0f;
     // Optimized clear color. The sky covers the full background in Lit mode;
     // debug views use this same black clear so ClearRenderTargetView never

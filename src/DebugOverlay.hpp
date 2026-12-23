@@ -43,6 +43,17 @@ enum class OverlayButtonId : uint8_t {
     ToggleBloom,
     ExposureMinus,
     ExposurePlus,
+    ApertureMinus,
+    AperturePlus,
+    ShutterMinus,
+    ShutterPlus,
+    IsoMinus,
+    IsoPlus,
+    ResetExposure,
+    AutoExpMinEvMinus,
+    AutoExpMinEvPlus,
+    AutoExpMaxEvMinus,
+    AutoExpMaxEvPlus,
 };
 
 struct OverlayUiData {
@@ -65,6 +76,12 @@ struct OverlayUiData {
     bool exposureTelemetryValid = false;
     float exposureMultiplier = 1.0f;
     float effectiveEv100 = 14.64f;
+    float cameraAperture = 16.0f;
+    float cameraShutterSpeed = 1.0f / 100.0f;
+    float cameraIso = 100.0f;
+    float cameraBaseEv100 = 14.64f;
+    float autoExpMinEv100 = 10.0f;
+    float autoExpMaxEv100 = 18.0f;
 
     float fps = 0.0f;
     float cpuFrameMs = 0.0f;

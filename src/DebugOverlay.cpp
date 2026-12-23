@@ -1,6 +1,7 @@
 #include "DebugOverlay.hpp"
 
 #include "Dx12Context.hpp"
+#include "SceneConstants.hpp"
 
 #include <d3dx12.h>
 
@@ -474,6 +475,27 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         std::snprintf(adapBuf, sizeof(adapBuf), "Adap: %.2fx (EV%.1f)", data.exposureMultiplier, data.effectiveEv100);
     }
 
+    char apBuf[32];
+    if (data.cameraAperture >= 4.0f && std::abs(data.cameraAperture - std::round(data.cameraAperture)) < 0.05f) {
+        std::snprintf(apBuf, sizeof(apBuf), "f/%.0f", data.cameraAperture);
+    } else {
+        std::snprintf(apBuf, sizeof(apBuf), "f/%.1f", data.cameraAperture);
+    }
+    char shBuf[32];
+    PhysicalCameraExposure::FormatShutterSpeed(data.cameraShutterSpeed, shBuf, sizeof(shBuf));
+    char isoBuf[32];
+    std::snprintf(isoBuf, sizeof(isoBuf), "ISO %.0f", data.cameraIso);
+    char camEvBuf[48];
+    std::snprintf(
+        camEvBuf, sizeof(camEvBuf),
+        "%s EV%.1f",
+        data.autoExposureEnabled ? "Base" : "Manual",
+        data.cameraBaseEv100);
+    char minEvBuf[32];
+    std::snprintf(minEvBuf, sizeof(minEvBuf), "MinEV:%.1f", data.autoExpMinEv100);
+    char maxEvBuf[32];
+    std::snprintf(maxEvBuf, sizeof(maxEvBuf), "MaxEV:%.1f", data.autoExpMaxEv100);
+
     constexpr int32_t kBtnH = 26;
     constexpr int32_t kGap = 6;
     int32_t rowW = kPadX;
@@ -499,7 +521,21 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     }
     row2W += kPadX;
 
-    panelW = std::clamp(std::max(rowW, row2W), kMinPanelW, static_cast<int32_t>(kWidth));
+    int32_t row3W = kPadX;
+    row3W += 26 + 6 + measureTextWidth(false, apBuf) + 6 + 26 + 10;
+    row3W += 26 + 6 + measureTextWidth(false, shBuf) + 6 + 26 + 10;
+    row3W += 26 + 6 + measureTextWidth(false, isoBuf) + 6 + 26 + 10;
+    row3W += std::max(60, measureTextWidth(true, "Reset") + 18) + 12;
+    row3W += measureTextWidth(false, camEvBuf);
+    row3W += kPadX;
+
+    int32_t row4W = kPadX;
+    row4W += 26 + 6 + measureTextWidth(false, minEvBuf) + 6 + 26 + 10;
+    row4W += 26 + 6 + measureTextWidth(false, maxEvBuf) + 6 + 26 + 12;
+    row4W += measureTextWidth(false, "(Auto-Exp EV100 Range)");
+    row4W += kPadX;
+
+    panelW = std::clamp(std::max({ rowW, row2W, row3W, row4W }), kMinPanelW, static_cast<int32_t>(kWidth));
 
     int32_t y = kPadY;
 
@@ -596,6 +632,43 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     if (data.exposureTelemetryValid) {
         drawTextAt(hbx + 12, y + 5, kColLabel, false, "%s", adapBuf);
     }
+
+    y += kBtnH + 6;
+
+    // 2c. Physical Camera Exposure Controls Bar
+    int32_t cbx = kPadX;
+    cbx += drawButton(OverlayButtonId::ApertureMinus, cbx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "-") + 6;
+    drawTextAt(cbx, y + 5, kColValue, false, "%s", apBuf);
+    cbx += measureTextWidth(false, apBuf) + 6;
+    cbx += drawButton(OverlayButtonId::AperturePlus, cbx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "+") + 10;
+
+    cbx += drawButton(OverlayButtonId::ShutterMinus, cbx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "-") + 6;
+    drawTextAt(cbx, y + 5, kColValue, false, "%s", shBuf);
+    cbx += measureTextWidth(false, shBuf) + 6;
+    cbx += drawButton(OverlayButtonId::ShutterPlus, cbx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "+") + 10;
+
+    cbx += drawButton(OverlayButtonId::IsoMinus, cbx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "-") + 6;
+    drawTextAt(cbx, y + 5, kColValue, false, "%s", isoBuf);
+    cbx += measureTextWidth(false, isoBuf) + 6;
+    cbx += drawButton(OverlayButtonId::IsoPlus, cbx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "+") + 10;
+
+    cbx += drawButton(OverlayButtonId::ResetExposure, cbx, y, 60, kBtnH, neuFill, neuBorder, kColValue, "Reset");
+    drawTextAt(cbx + 12, y + 5, data.autoExposureEnabled ? kColLabel : kColValue, false, "%s", camEvBuf);
+
+    y += kBtnH + 6;
+
+    // 2d. Auto-Exposure EV100 Clamp Controls Bar (Min/Max EV100)
+    int32_t ebx = kPadX;
+    ebx += drawButton(OverlayButtonId::AutoExpMinEvMinus, ebx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "-") + 6;
+    drawTextAt(ebx, y + 5, kColValue, false, "%s", minEvBuf);
+    ebx += measureTextWidth(false, minEvBuf) + 6;
+    ebx += drawButton(OverlayButtonId::AutoExpMinEvPlus, ebx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "+") + 10;
+
+    ebx += drawButton(OverlayButtonId::AutoExpMaxEvMinus, ebx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "-") + 6;
+    drawTextAt(ebx, y + 5, kColValue, false, "%s", maxEvBuf);
+    ebx += measureTextWidth(false, maxEvBuf) + 6;
+    ebx += drawButton(OverlayButtonId::AutoExpMaxEvPlus, ebx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "+") + 12;
+    drawTextAt(ebx, y + 5, data.autoExposureEnabled ? kColLabel : kColMuted, false, "(Auto-Exp EV100 Range)");
 
     y += kBtnH + 8;
     drawRule(y);
@@ -694,7 +767,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     // 5. Footer Hint
     drawTextAt(
         kPadX, y, kColMuted, false,
-        "[F1] VSync [M/1-0] View [T] TM [X] AutoExp [B] Bloom [,/.] EV [V] Hide | [RMB+WASDQE] Move [Esc] Quit");
+        "[T] TM [X] Auto [B] Bloom [,/.] EV [F2/F3] MinEV [F4/F5] MaxEV [Bksp] Reset [V] Hide");
     y += 20;
 
     m_panelWidth = static_cast<uint32_t>(panelW);

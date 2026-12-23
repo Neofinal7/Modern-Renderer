@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 class Camera;
 class Dx12Context;
@@ -48,9 +49,26 @@ static_assert(offsetof(SceneConstantsData, linearClampSamplerIndex) == 284);
 static_assert(offsetof(SceneConstantsData, atmosphereScales) == 288);
 
 struct PhysicalCameraExposure {
-    float aperture = 16.0f;             // f-stop (Sunny 16 default)
-    float shutterSpeed = 1.0f / 100.0f; // seconds
-    float iso = 100.0f;                 // ISO speed
+    static constexpr float kDefaultAperture = 16.0f;             // f-stop (Sunny 16 default)
+    static constexpr float kDefaultShutterSpeed = 1.0f / 100.0f; // seconds
+    static constexpr float kDefaultIso = 100.0f;                 // ISO speed
+
+    static constexpr std::array<float, 9> kApertureStops{
+        1.4f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f, 11.0f, 16.0f, 22.0f
+    };
+    static constexpr std::array<float, 13> kShutterStops{
+        1.0f / 4000.0f, 1.0f / 2000.0f, 1.0f / 1000.0f, 1.0f / 500.0f,
+        1.0f / 250.0f,  1.0f / 100.0f,  1.0f / 60.0f,   1.0f / 30.0f,
+        1.0f / 15.0f,   1.0f / 8.0f,    1.0f / 4.0f,    1.0f / 2.0f,
+        1.0f
+    };
+    static constexpr std::array<float, 8> kIsoStops{
+        50.0f, 100.0f, 200.0f, 400.0f, 800.0f, 1600.0f, 3200.0f, 6400.0f
+    };
+
+    float aperture = kDefaultAperture;
+    float shutterSpeed = kDefaultShutterSpeed;
+    float iso = kDefaultIso;
 
     [[nodiscard]] static inline float ComputeEv100(float apertureValue, float shutterSeconds, float isoValue) noexcept {
         const float safeAperture = std::max(apertureValue, 0.5f);
@@ -69,6 +87,60 @@ struct PhysicalCameraExposure {
 
     [[nodiscard]] inline float GetPreExposure() const noexcept {
         return ComputePreExposure(GetEv100());
+    }
+
+    void ResetToDefault() noexcept {
+        aperture = kDefaultAperture;
+        shutterSpeed = kDefaultShutterSpeed;
+        iso = kDefaultIso;
+    }
+
+    template <size_t N>
+    [[nodiscard]] static inline float StepLogStop(
+        float current,
+        const std::array<float, N>& stops,
+        int deltaSteps) noexcept {
+        const float safeCurrent = std::max(current, 1e-6f);
+        const float logCur = std::log2(safeCurrent);
+        size_t bestIdx = 0;
+        float bestDist = std::abs(std::log2(stops[0]) - logCur);
+        for (size_t i = 1; i < N; ++i) {
+            const float dist = std::abs(std::log2(stops[i]) - logCur);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestIdx = i;
+            }
+        }
+        const int targetIdx = std::clamp(
+            static_cast<int>(bestIdx) + deltaSteps,
+            0,
+            static_cast<int>(N) - 1);
+        return stops[static_cast<size_t>(targetIdx)];
+    }
+
+    void StepAperture(int deltaSteps) noexcept {
+        aperture = StepLogStop(aperture, kApertureStops, deltaSteps);
+    }
+
+    void StepShutter(int deltaSteps) noexcept {
+        shutterSpeed = StepLogStop(shutterSpeed, kShutterStops, deltaSteps);
+    }
+
+    void StepIso(int deltaSteps) noexcept {
+        iso = StepLogStop(iso, kIsoStops, deltaSteps);
+    }
+
+    static inline void FormatShutterSpeed(float shutterSeconds, char* outBuf, size_t outSize) noexcept {
+        if (!outBuf || outSize == 0) {
+            return;
+        }
+        const float safeShutter = std::max(shutterSeconds, 1e-6f);
+        if (safeShutter < 0.5f) {
+            const unsigned int denom = std::max(1u, static_cast<unsigned int>(std::lround(1.0f / safeShutter)));
+            std::snprintf(outBuf, outSize, "1/%us", denom);
+        } else {
+            std::snprintf(outBuf, outSize, "%.1fs", safeShutter);
+        }
     }
 };
 

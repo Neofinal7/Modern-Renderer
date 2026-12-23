@@ -1,8 +1,10 @@
 #pragma once
 
 static const uint kHdrHistogramBins = 256u;
-static const float kHdrMinAutoExposure = 0.0625f; // -4 EV relative to base Sunny 16
-static const float kHdrMaxAutoExposure = 16.0f;   // +4 EV relative to base Sunny 16
+static const float kHdrLowPercentile = 0.10f;
+static const float kHdrHighPercentile = 0.90f;
+static const float kHdrDefaultMinEv100 = 10.0f;
+static const float kHdrDefaultMaxEv100 = 18.0f;
 
 static const uint kAutoExposureFlagEnabled     = 1u << 0u;
 static const uint kAutoExposureFlagSnapInstant = 1u << 1u;

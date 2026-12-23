@@ -75,6 +75,13 @@ struct CliOptions {
     bool autoExposureEnabled = true;
     bool bloomEnabled = true;
     float exposureCompensationEv = 0.0f;
+    float minEv100 = HdrPipeline::kDefaultMinEv100;
+    float maxEv100 = HdrPipeline::kDefaultMaxEv100;
+    float aperture = PhysicalCameraExposure::kDefaultAperture;
+    float shutterSpeed = PhysicalCameraExposure::kDefaultShutterSpeed;
+    float iso = PhysicalCameraExposure::kDefaultIso;
+    bool manualCameraCliSpecified = false;
+    bool explicitAutoExposureCli = false;
     uint32_t proceduralSubdivisions = 6u;
     uint32_t stressGridSize = 1u;
     std::filesystem::path scenePath;
@@ -232,10 +239,71 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->hdrSettings.bloomEnabled = !app->hdrSettings.bloomEnabled;
                 break;
             case OverlayButtonId::ExposureMinus:
-                app->hdrSettings.exposureCompensationEv = std::max(-4.0f, app->hdrSettings.exposureCompensationEv - 0.25f);
+                app->hdrSettings.exposureCompensationEv = std::max(-6.0f, app->hdrSettings.exposureCompensationEv - 0.25f);
                 break;
             case OverlayButtonId::ExposurePlus:
-                app->hdrSettings.exposureCompensationEv = std::min(4.0f, app->hdrSettings.exposureCompensationEv + 0.25f);
+                app->hdrSettings.exposureCompensationEv = std::min(6.0f, app->hdrSettings.exposureCompensationEv + 0.25f);
+                break;
+            case OverlayButtonId::ApertureMinus:
+                app->cameraExposure.StepAperture(-1);
+                app->hdrSettings.autoExposureEnabled = false;
+                break;
+            case OverlayButtonId::AperturePlus:
+                app->cameraExposure.StepAperture(1);
+                app->hdrSettings.autoExposureEnabled = false;
+                break;
+            case OverlayButtonId::ShutterMinus:
+                app->cameraExposure.StepShutter(-1);
+                app->hdrSettings.autoExposureEnabled = false;
+                break;
+            case OverlayButtonId::ShutterPlus:
+                app->cameraExposure.StepShutter(1);
+                app->hdrSettings.autoExposureEnabled = false;
+                break;
+            case OverlayButtonId::IsoMinus:
+                app->cameraExposure.StepIso(-1);
+                app->hdrSettings.autoExposureEnabled = false;
+                break;
+            case OverlayButtonId::IsoPlus:
+                app->cameraExposure.StepIso(1);
+                app->hdrSettings.autoExposureEnabled = false;
+                break;
+            case OverlayButtonId::ResetExposure:
+                app->cameraExposure.ResetToDefault();
+                app->hdrSettings.exposureCompensationEv = 0.0f;
+                app->hdrSettings.autoExposureMinEv100 = HdrPipeline::kDefaultMinEv100;
+                app->hdrSettings.autoExposureMaxEv100 = HdrPipeline::kDefaultMaxEv100;
+                app->hdrSettings.autoExposureEnabled = true;
+                break;
+            case OverlayButtonId::AutoExpMinEvMinus:
+                app->hdrSettings.autoExposureMinEv100 = std::max(
+                    HdrPipeline::kMinEv100Limit,
+                    app->hdrSettings.autoExposureMinEv100 - 0.5f);
+                app->hdrSettings.autoExposureEnabled = true;
+                break;
+            case OverlayButtonId::AutoExpMinEvPlus:
+                app->hdrSettings.autoExposureMinEv100 = std::min(
+                    HdrPipeline::kMaxEv100Limit,
+                    app->hdrSettings.autoExposureMinEv100 + 0.5f);
+                if (app->hdrSettings.autoExposureMinEv100 > app->hdrSettings.autoExposureMaxEv100) {
+                    app->hdrSettings.autoExposureMaxEv100 = app->hdrSettings.autoExposureMinEv100;
+                }
+                app->hdrSettings.autoExposureEnabled = true;
+                break;
+            case OverlayButtonId::AutoExpMaxEvMinus:
+                app->hdrSettings.autoExposureMaxEv100 = std::max(
+                    HdrPipeline::kMinEv100Limit,
+                    app->hdrSettings.autoExposureMaxEv100 - 0.5f);
+                if (app->hdrSettings.autoExposureMaxEv100 < app->hdrSettings.autoExposureMinEv100) {
+                    app->hdrSettings.autoExposureMinEv100 = app->hdrSettings.autoExposureMaxEv100;
+                }
+                app->hdrSettings.autoExposureEnabled = true;
+                break;
+            case OverlayButtonId::AutoExpMaxEvPlus:
+                app->hdrSettings.autoExposureMaxEv100 = std::min(
+                    HdrPipeline::kMaxEv100Limit,
+                    app->hdrSettings.autoExposureMaxEv100 + 0.5f);
+                app->hdrSettings.autoExposureEnabled = true;
                 break;
             case OverlayButtonId::None:
                 break;
@@ -373,12 +441,71 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 std::fprintf(stderr, "[HDR] Bloom: %s\n", app->hdrSettings.bloomEnabled ? "On" : "Off");
             }
             if (wParam == VK_OEM_COMMA && (lParam & (1LL << 30)) == 0) {
-                app->hdrSettings.exposureCompensationEv = std::max(-4.0f, app->hdrSettings.exposureCompensationEv - 0.25f);
+                app->hdrSettings.exposureCompensationEv = std::max(-6.0f, app->hdrSettings.exposureCompensationEv - 0.25f);
                 std::fprintf(stderr, "[HDR] EV Bias: %+.2f\n", app->hdrSettings.exposureCompensationEv);
             }
             if (wParam == VK_OEM_PERIOD && (lParam & (1LL << 30)) == 0) {
-                app->hdrSettings.exposureCompensationEv = std::min(4.0f, app->hdrSettings.exposureCompensationEv + 0.25f);
+                app->hdrSettings.exposureCompensationEv = std::min(6.0f, app->hdrSettings.exposureCompensationEv + 0.25f);
                 std::fprintf(stderr, "[HDR] EV Bias: %+.2f\n", app->hdrSettings.exposureCompensationEv);
+            }
+            if ((wParam == 'U' || wParam == 'I') && (lParam & (1LL << 30)) == 0) {
+                app->cameraExposure.StepAperture((wParam == 'I') ? 1 : -1);
+                app->hdrSettings.autoExposureEnabled = false;
+                char shBuf[32];
+                PhysicalCameraExposure::FormatShutterSpeed(app->cameraExposure.shutterSpeed, shBuf, sizeof(shBuf));
+                std::fprintf(stderr, "[CAMERA] f/%.1f  %s  ISO %.0f  (EV100=%.2f, Manual)\n",
+                    app->cameraExposure.aperture, shBuf, app->cameraExposure.iso, app->cameraExposure.GetEv100());
+            }
+            if ((wParam == 'O' || wParam == 'P') && (lParam & (1LL << 30)) == 0) {
+                app->cameraExposure.StepShutter((wParam == 'P') ? 1 : -1);
+                app->hdrSettings.autoExposureEnabled = false;
+                char shBuf[32];
+                PhysicalCameraExposure::FormatShutterSpeed(app->cameraExposure.shutterSpeed, shBuf, sizeof(shBuf));
+                std::fprintf(stderr, "[CAMERA] f/%.1f  %s  ISO %.0f  (EV100=%.2f, Manual)\n",
+                    app->cameraExposure.aperture, shBuf, app->cameraExposure.iso, app->cameraExposure.GetEv100());
+            }
+            if ((wParam == 'J' || wParam == 'K') && (lParam & (1LL << 30)) == 0) {
+                app->cameraExposure.StepIso((wParam == 'K') ? 1 : -1);
+                app->hdrSettings.autoExposureEnabled = false;
+                char shBuf[32];
+                PhysicalCameraExposure::FormatShutterSpeed(app->cameraExposure.shutterSpeed, shBuf, sizeof(shBuf));
+                std::fprintf(stderr, "[CAMERA] f/%.1f  %s  ISO %.0f  (EV100=%.2f, Manual)\n",
+                    app->cameraExposure.aperture, shBuf, app->cameraExposure.iso, app->cameraExposure.GetEv100());
+            }
+            if (wParam == VK_BACK && (lParam & (1LL << 30)) == 0) {
+                app->cameraExposure.ResetToDefault();
+                app->hdrSettings.exposureCompensationEv = 0.0f;
+                app->hdrSettings.autoExposureMinEv100 = HdrPipeline::kDefaultMinEv100;
+                app->hdrSettings.autoExposureMaxEv100 = HdrPipeline::kDefaultMaxEv100;
+                app->hdrSettings.autoExposureEnabled = true;
+                std::fprintf(stderr, "[CAMERA] Reset to Sunny 16 (f/16, 1/100s, ISO 100, EV bias +0.00, Min/Max EV100 %.1f/%.1f, Auto-Exp On)\n",
+                    app->hdrSettings.autoExposureMinEv100, app->hdrSettings.autoExposureMaxEv100);
+            }
+            if ((wParam == VK_F2 || wParam == VK_F3) && (lParam & (1LL << 30)) == 0) {
+                const float delta = (wParam == VK_F3) ? 0.5f : -0.5f;
+                app->hdrSettings.autoExposureMinEv100 = std::clamp(
+                    app->hdrSettings.autoExposureMinEv100 + delta,
+                    HdrPipeline::kMinEv100Limit,
+                    HdrPipeline::kMaxEv100Limit);
+                if (app->hdrSettings.autoExposureMinEv100 > app->hdrSettings.autoExposureMaxEv100) {
+                    app->hdrSettings.autoExposureMaxEv100 = app->hdrSettings.autoExposureMinEv100;
+                }
+                app->hdrSettings.autoExposureEnabled = true;
+                std::fprintf(stderr, "[HDR] Auto-Exp EV100 range: [%.1f, %.1f]\n",
+                    app->hdrSettings.autoExposureMinEv100, app->hdrSettings.autoExposureMaxEv100);
+            }
+            if ((wParam == VK_F4 || wParam == VK_F5) && (lParam & (1LL << 30)) == 0) {
+                const float delta = (wParam == VK_F5) ? 0.5f : -0.5f;
+                app->hdrSettings.autoExposureMaxEv100 = std::clamp(
+                    app->hdrSettings.autoExposureMaxEv100 + delta,
+                    HdrPipeline::kMinEv100Limit,
+                    HdrPipeline::kMaxEv100Limit);
+                if (app->hdrSettings.autoExposureMaxEv100 < app->hdrSettings.autoExposureMinEv100) {
+                    app->hdrSettings.autoExposureMinEv100 = app->hdrSettings.autoExposureMaxEv100;
+                }
+                app->hdrSettings.autoExposureEnabled = true;
+                std::fprintf(stderr, "[HDR] Auto-Exp EV100 range: [%.1f, %.1f]\n",
+                    app->hdrSettings.autoExposureMinEv100, app->hdrSettings.autoExposureMaxEv100);
             }
         }
         return 0;
@@ -455,6 +582,32 @@ bool ParseFloatRange(const wchar_t* valueStart, float minVal, float maxVal, floa
     return true;
 }
 
+bool ParseShutterSpeed(const wchar_t* valueStart, float& outSeconds) noexcept {
+    if (!valueStart || *valueStart == L'\0') {
+        return false;
+    }
+    const wchar_t* slash = std::wcschr(valueStart, L'/');
+    if (slash) {
+        if (slash == valueStart || slash[1] == L'\0') {
+            return false;
+        }
+        std::wstring numStr(valueStart, slash);
+        float num = 0.0f;
+        float den = 0.0f;
+        if (!ParseFloatRange(numStr.c_str(), 1e-4f, 1e6f, num) ||
+            !ParseFloatRange(slash + 1, 1e-4f, 1e6f, den)) {
+            return false;
+        }
+        const float seconds = num / den;
+        if (seconds < 0.0001f || seconds > 10.0f) {
+            return false;
+        }
+        outSeconds = seconds;
+        return true;
+    }
+    return ParseFloatRange(valueStart, 0.0001f, 10.0f, outSeconds);
+}
+
 bool ParseViewMode(const wchar_t* valueStart, uint32_t& outMode) noexcept {
     if (!valueStart || valueStart[0] < L'0' || valueStart[0] > L'9') {
         return false;
@@ -525,13 +678,55 @@ bool ParseCliArgs(CliOptions& outOptions) {
             outOptions.enableSwRaster = false;
         } else if (arg == L"--no-hzb") {
             outOptions.enableHzbCull = false;
+        } else if (arg == L"--auto-exposure") {
+            outOptions.autoExposureEnabled = true;
+            outOptions.explicitAutoExposureCli = true;
         } else if (arg == L"--no-auto-exposure") {
             outOptions.autoExposureEnabled = false;
+            outOptions.explicitAutoExposureCli = true;
+        } else if (arg == L"--aperture") {
+            if (i + 1 >= argc || !ParseFloatRange(argv[i + 1], 1.0f, 32.0f, outOptions.aperture)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --aperture (1.0-32.0).\n");
+                ok = false;
+                break;
+            }
+            outOptions.manualCameraCliSpecified = true;
+            ++i;
+        } else if (arg == L"--shutter") {
+            if (i + 1 >= argc || !ParseShutterSpeed(argv[i + 1], outOptions.shutterSpeed)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --shutter (0.0001-10.0 or 1/N).\n");
+                ok = false;
+                break;
+            }
+            outOptions.manualCameraCliSpecified = true;
+            ++i;
+        } else if (arg == L"--iso") {
+            if (i + 1 >= argc || !ParseFloatRange(argv[i + 1], 25.0f, 25600.0f, outOptions.iso)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --iso (25-25600).\n");
+                ok = false;
+                break;
+            }
+            outOptions.manualCameraCliSpecified = true;
+            ++i;
         } else if (arg == L"--no-bloom") {
             outOptions.bloomEnabled = false;
         } else if (arg == L"--ev-bias") {
-            if (i + 1 >= argc || !ParseFloatRange(argv[i + 1], -4.0f, 4.0f, outOptions.exposureCompensationEv)) {
-                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --ev-bias (-4.0 to 4.0).\n");
+            if (i + 1 >= argc || !ParseFloatRange(argv[i + 1], -6.0f, 6.0f, outOptions.exposureCompensationEv)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --ev-bias (-6.0 to 6.0).\n");
+                ok = false;
+                break;
+            }
+            ++i;
+        } else if (arg == L"--min-ev") {
+            if (i + 1 >= argc || !ParseFloatRange(argv[i + 1], HdrPipeline::kMinEv100Limit, HdrPipeline::kMaxEv100Limit, outOptions.minEv100)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --min-ev (-4.0 to 20.0).\n");
+                ok = false;
+                break;
+            }
+            ++i;
+        } else if (arg == L"--max-ev") {
+            if (i + 1 >= argc || !ParseFloatRange(argv[i + 1], HdrPipeline::kMinEv100Limit, HdrPipeline::kMaxEv100Limit, outOptions.maxEv100)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --max-ev (-4.0 to 20.0).\n");
                 ok = false;
                 break;
             }
@@ -638,6 +833,12 @@ bool ParseCliArgs(CliOptions& outOptions) {
     }
 
     LocalFree(argv);
+    if (ok && outOptions.minEv100 > outOptions.maxEv100) {
+        std::swap(outOptions.minEv100, outOptions.maxEv100);
+    }
+    if (ok && outOptions.manualCameraCliSpecified && !outOptions.explicitAutoExposureCli) {
+        outOptions.autoExposureEnabled = false;
+    }
     return ok;
 }
 
@@ -708,6 +909,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     app.hdrSettings.autoExposureEnabled = cli.autoExposureEnabled;
     app.hdrSettings.bloomEnabled = cli.bloomEnabled;
     app.hdrSettings.exposureCompensationEv = cli.exposureCompensationEv;
+    app.hdrSettings.autoExposureMinEv100 = cli.minEv100;
+    app.hdrSettings.autoExposureMaxEv100 = cli.maxEv100;
+    app.cameraExposure.aperture = cli.aperture;
+    app.cameraExposure.shutterSpeed = cli.shutterSpeed;
+    app.cameraExposure.iso = cli.iso;
 
     HWND hwnd = CreateWindowExW(
         0,

@@ -962,6 +962,12 @@ bool Dx12Context::RenderFrame(
         uiData.autoExposureEnabled = debugOptions.hdrSettings.autoExposureEnabled;
         uiData.bloomEnabled = debugOptions.hdrSettings.bloomEnabled;
         uiData.exposureCompensationEv = debugOptions.hdrSettings.exposureCompensationEv;
+        uiData.cameraAperture = cameraExposure.aperture;
+        uiData.cameraShutterSpeed = cameraExposure.shutterSpeed;
+        uiData.cameraIso = cameraExposure.iso;
+        uiData.cameraBaseEv100 = cameraExposure.GetEv100();
+        uiData.autoExpMinEv100 = debugOptions.hdrSettings.autoExposureMinEv100;
+        uiData.autoExpMaxEv100 = debugOptions.hdrSettings.autoExposureMaxEv100;
         {
             const HdrExposureTelemetry& expTel = m_hdrPipeline.GetExposureTelemetry();
             uiData.exposureTelemetryValid = expTel.valid;
