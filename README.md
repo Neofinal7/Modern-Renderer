@@ -10,6 +10,7 @@ A modern GPU-driven DX12 renderer. It runs well and has no major bugs that I've 
 - **PBR materials** with specular and **BC5** normal maps
 - **Mesh instancing**
 - **Sky atmosphere**
+- **HDR & Tone Mapping pipeline** (GPU luminance histogram auto-exposure with temporal eye adaptation, energy-conserving multi-mip compute bloom with Karis anti-firefly weighting, selectable **AgX**, **AgX Punchy**, **Khronos PBR Neutral**, and **ACES** operators, and triangular-PDF dithering)
 
 ## Incomplete / TODO
-- HDR and tone mapping (tone mapping is currently rough and needs proper work)
+- Sun shadows

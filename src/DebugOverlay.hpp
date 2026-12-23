@@ -38,6 +38,11 @@ enum class OverlayButtonId : uint8_t {
     CycleViewMode,
     ErrorMinus,
     ErrorPlus,
+    CycleTonemapper,
+    ToggleAutoExposure,
+    ToggleBloom,
+    ExposureMinus,
+    ExposurePlus,
 };
 
 struct OverlayUiData {
@@ -52,6 +57,14 @@ struct OverlayUiData {
     bool swRasterSupported = true;
     float errorThresholdPx = 1.0f;
     std::string viewModeName;
+
+    std::string tonemapOperatorName;
+    bool autoExposureEnabled = true;
+    bool bloomEnabled = true;
+    float exposureCompensationEv = 0.0f;
+    bool exposureTelemetryValid = false;
+    float exposureMultiplier = 1.0f;
+    float effectiveEv100 = 14.64f;
 
     float fps = 0.0f;
     float cpuFrameMs = 0.0f;

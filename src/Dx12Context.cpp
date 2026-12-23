@@ -930,6 +930,7 @@ bool Dx12Context::RenderFrame(
     }
 
     static_cast<void>(m_gpuProfiler.ReadTimings(backBufferIndex));
+    static_cast<void>(m_hdrPipeline.ReadExposureTelemetry(backBufferIndex));
 
     const bool isNanite = (m_renderPath == RenderPath::Nanite);
 
@@ -957,6 +958,18 @@ bool Dx12Context::RenderFrame(
         uiData.swRasterSupported = isNanite && m_nanitePipeline.SupportsSwRaster();
         uiData.errorThresholdPx = naniteOptions.errorThresholdPx;
         uiData.viewModeName = GetViewModeName(debugOptions.viewMode);
+        uiData.tonemapOperatorName = GetTonemapOperatorName(debugOptions.hdrSettings.tonemapOperator);
+        uiData.autoExposureEnabled = debugOptions.hdrSettings.autoExposureEnabled;
+        uiData.bloomEnabled = debugOptions.hdrSettings.bloomEnabled;
+        uiData.exposureCompensationEv = debugOptions.hdrSettings.exposureCompensationEv;
+        {
+            const HdrExposureTelemetry& expTel = m_hdrPipeline.GetExposureTelemetry();
+            uiData.exposureTelemetryValid = expTel.valid;
+            if (expTel.valid) {
+                uiData.exposureMultiplier = expTel.exposureMultiplier;
+                uiData.effectiveEv100 = expTel.effectiveEv100;
+            }
+        }
         uiData.fps = debugOptions.fps;
         uiData.cpuFrameMs = debugOptions.cpuFrameMs;
         uiData.cameraMoveSpeed = debugOptions.cameraMoveSpeed;
@@ -1123,12 +1136,16 @@ bool Dx12Context::RenderFrame(
     }
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterAlphaBlend);
 
-    // Tonemap HDR target via cs_6_9 compute, optionally blend the stats overlay,
-    // then copy to the swapchain backbuffer (ends in PRESENT layout).
+    // Tonemap HDR target via cs_6_9 compute (auto-exposure + bloom + tonemap),
+    // optionally blend the stats overlay, then copy to the swapchain backbuffer.
     m_hdrPipeline.ExecuteTonemap(
         m_commandList.Get(),
         m_universalRootSignature.Get(),
-        !IsHdrViewMode(debugOptions.viewMode));
+        !IsHdrViewMode(debugOptions.viewMode),
+        debugOptions.hdrSettings,
+        m_samplerManager.GetDefaultLinearClampIndex(),
+        cameraExposure.GetEv100(),
+        backBufferIndex);
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterTonemap);
 
     if (debugOptions.showStatsOverlay) {

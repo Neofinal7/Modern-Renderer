@@ -47,6 +47,7 @@ struct AppState {
     bool enableSwRaster = true;
     float errorThresholdPx = 1.0f;
     bool showStatsOverlay = true;
+    HdrPostProcessSettings hdrSettings{};
     float smoothedFps = 60.0f;
     float smoothedCpuMs = 16.6f;
     bool running = true;
@@ -70,6 +71,10 @@ struct CliOptions {
     bool streamOnDemand = false;
     bool enableHzbCull = true;
     bool enableSwRaster = true;
+    TonemapOperator tonemapOperator = TonemapOperator::AgX;
+    bool autoExposureEnabled = true;
+    bool bloomEnabled = true;
+    float exposureCompensationEv = 0.0f;
     uint32_t proceduralSubdivisions = 6u;
     uint32_t stressGridSize = 1u;
     std::filesystem::path scenePath;
@@ -214,6 +219,24 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             case OverlayButtonId::ErrorPlus:
                 app->errorThresholdPx = std::min(32.0f, app->errorThresholdPx * 1.25f);
                 break;
+            case OverlayButtonId::CycleTonemapper: {
+                const uint32_t next = (static_cast<uint32_t>(app->hdrSettings.tonemapOperator) + 1u) %
+                    static_cast<uint32_t>(TonemapOperator::Count);
+                app->hdrSettings.tonemapOperator = static_cast<TonemapOperator>(next);
+                break;
+            }
+            case OverlayButtonId::ToggleAutoExposure:
+                app->hdrSettings.autoExposureEnabled = !app->hdrSettings.autoExposureEnabled;
+                break;
+            case OverlayButtonId::ToggleBloom:
+                app->hdrSettings.bloomEnabled = !app->hdrSettings.bloomEnabled;
+                break;
+            case OverlayButtonId::ExposureMinus:
+                app->hdrSettings.exposureCompensationEv = std::max(-4.0f, app->hdrSettings.exposureCompensationEv - 0.25f);
+                break;
+            case OverlayButtonId::ExposurePlus:
+                app->hdrSettings.exposureCompensationEv = std::min(4.0f, app->hdrSettings.exposureCompensationEv + 0.25f);
+                break;
             case OverlayButtonId::None:
                 break;
             }
@@ -334,6 +357,28 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == VK_OEM_MINUS && (lParam & (1LL << 30)) == 0) {
                 app->errorThresholdPx = std::max(0.1f, app->errorThresholdPx / 1.25f);
                 std::fprintf(stderr, "[NANITE] Error threshold: %.2f px\n", app->errorThresholdPx);
+            }
+            if (wParam == 'T' && (lParam & (1LL << 30)) == 0) {
+                const uint32_t next = (static_cast<uint32_t>(app->hdrSettings.tonemapOperator) + 1u) %
+                    static_cast<uint32_t>(TonemapOperator::Count);
+                app->hdrSettings.tonemapOperator = static_cast<TonemapOperator>(next);
+                std::fprintf(stderr, "[HDR] Tonemapper: %s\n", GetTonemapOperatorName(app->hdrSettings.tonemapOperator));
+            }
+            if (wParam == 'X' && (lParam & (1LL << 30)) == 0) {
+                app->hdrSettings.autoExposureEnabled = !app->hdrSettings.autoExposureEnabled;
+                std::fprintf(stderr, "[HDR] Auto-Exposure: %s\n", app->hdrSettings.autoExposureEnabled ? "On" : "Off");
+            }
+            if (wParam == 'B' && (lParam & (1LL << 30)) == 0) {
+                app->hdrSettings.bloomEnabled = !app->hdrSettings.bloomEnabled;
+                std::fprintf(stderr, "[HDR] Bloom: %s\n", app->hdrSettings.bloomEnabled ? "On" : "Off");
+            }
+            if (wParam == VK_OEM_COMMA && (lParam & (1LL << 30)) == 0) {
+                app->hdrSettings.exposureCompensationEv = std::max(-4.0f, app->hdrSettings.exposureCompensationEv - 0.25f);
+                std::fprintf(stderr, "[HDR] EV Bias: %+.2f\n", app->hdrSettings.exposureCompensationEv);
+            }
+            if (wParam == VK_OEM_PERIOD && (lParam & (1LL << 30)) == 0) {
+                app->hdrSettings.exposureCompensationEv = std::min(4.0f, app->hdrSettings.exposureCompensationEv + 0.25f);
+                std::fprintf(stderr, "[HDR] EV Bias: %+.2f\n", app->hdrSettings.exposureCompensationEv);
             }
         }
         return 0;
@@ -480,6 +525,37 @@ bool ParseCliArgs(CliOptions& outOptions) {
             outOptions.enableSwRaster = false;
         } else if (arg == L"--no-hzb") {
             outOptions.enableHzbCull = false;
+        } else if (arg == L"--no-auto-exposure") {
+            outOptions.autoExposureEnabled = false;
+        } else if (arg == L"--no-bloom") {
+            outOptions.bloomEnabled = false;
+        } else if (arg == L"--ev-bias") {
+            if (i + 1 >= argc || !ParseFloatRange(argv[i + 1], -4.0f, 4.0f, outOptions.exposureCompensationEv)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --ev-bias (-4.0 to 4.0).\n");
+                ok = false;
+                break;
+            }
+            ++i;
+        } else if (arg == L"--tonemap") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[CLI ERROR] Missing value for --tonemap (agx|agx-punchy|pbr-neutral|aces).\n");
+                ok = false;
+                break;
+            }
+            const std::wstring_view tm(argv[++i]);
+            if (tm == L"agx") {
+                outOptions.tonemapOperator = TonemapOperator::AgX;
+            } else if (tm == L"agx-punchy") {
+                outOptions.tonemapOperator = TonemapOperator::AgXPunchy;
+            } else if (tm == L"pbr-neutral") {
+                outOptions.tonemapOperator = TonemapOperator::KhronosPbrNeutral;
+            } else if (tm == L"aces") {
+                outOptions.tonemapOperator = TonemapOperator::AcesFitted;
+            } else {
+                std::fprintf(stderr, "[CLI ERROR] Invalid value for --tonemap (agx|agx-punchy|pbr-neutral|aces).\n");
+                ok = false;
+                break;
+            }
         } else if (arg == L"--error-threshold") {
             if (i + 1 >= argc || !ParseFloatRange(argv[i + 1], 0.1f, 32.0f, outOptions.errorThresholdPx)) {
                 std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --error-threshold (0.1-32.0).\n");
@@ -628,6 +704,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     app.enableSwRaster = cli.enableSwRaster;
     app.errorThresholdPx = cli.errorThresholdPx;
     app.showStatsOverlay = cli.showStatsOverlay;
+    app.hdrSettings.tonemapOperator = cli.tonemapOperator;
+    app.hdrSettings.autoExposureEnabled = cli.autoExposureEnabled;
+    app.hdrSettings.bloomEnabled = cli.bloomEnabled;
+    app.hdrSettings.exposureCompensationEv = cli.exposureCompensationEv;
 
     HWND hwnd = CreateWindowExW(
         0,
@@ -775,6 +855,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
                 SunLightSettings::kMaxElevationRadians);
         }
 
+        app.hdrSettings.deltaSeconds = deltaSeconds;
+
         const FrameDebugOptions debugOptions{
             .viewMode = app.viewMode,
             .cullingEnabled = app.cullingEnabled,
@@ -785,6 +867,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             .cpuFrameMs = app.smoothedCpuMs,
             .fps = app.smoothedFps,
             .cameraMoveSpeed = app.camera.GetMoveSpeed(),
+            .hdrSettings = app.hdrSettings,
         };
 
         bool frameRendered = false;

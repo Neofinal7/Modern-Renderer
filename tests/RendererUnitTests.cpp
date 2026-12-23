@@ -218,10 +218,163 @@ void TestProductionStagingRing() {
 }
 
 // -----------------------------------------------------------------------------
-// 4. Production HdrPipeline Dispatch & Root Constants Tests
+// 4. Production HdrPipeline Dispatch, Root Constants, Tonemappers & Auto-Exposure Tests
 // -----------------------------------------------------------------------------
+struct Vec3 { float r, g, b; };
+
+Vec3 Mul3x3(const float m[3][3], Vec3 v) noexcept {
+    return Vec3{
+        m[0][0] * v.r + m[0][1] * v.g + m[0][2] * v.b,
+        m[1][0] * v.r + m[1][1] * v.g + m[1][2] * v.b,
+        m[2][0] * v.r + m[2][1] * v.g + m[2][2] * v.b,
+    };
+}
+
+float Rec709Lum(Vec3 c) noexcept {
+    return c.r * 0.2126f + c.g * 0.7152f + c.b * 0.0722f;
+}
+
+Vec3 AgxDefaultContrastHlsl(Vec3 x) noexcept {
+    auto poly = [](float v) noexcept {
+        const float x2 = v * v;
+        const float x4 = x2 * x2;
+        return 15.5f * x4 * x2 - 40.14f * x4 * v + 31.96f * x4
+             - 6.868f * x2 * v + 0.4298f * x2 + 0.1191f * v - 0.00232f;
+    };
+    return Vec3{
+        std::clamp(poly(x.r), 0.0f, 1.0f),
+        std::clamp(poly(x.g), 0.0f, 1.0f),
+        std::clamp(poly(x.b), 0.0f, 1.0f),
+    };
+}
+
+Vec3 AgxTonemapHlsl(Vec3 color, bool punchy) noexcept {
+    static constexpr float kInset[3][3] = {
+        { 0.842479062253094f,  0.0784335999999992f, 0.0792237451477643f },
+        { 0.0423282422610123f, 0.878468636469772f,  0.0791661274605434f },
+        { 0.0423756549057051f, 0.0784336f,          0.879142973793104f  },
+    };
+    static constexpr float kOutset[3][3] = {
+        {  1.19687900512017f,   -0.0980208811401368f, -0.0990297440797205f },
+        { -0.0528968517574562f,  1.15190312990417f,   -0.0989611768448433f },
+        { -0.0529716355144438f, -0.0980434501171241f,  1.15107367264116f   },
+    };
+    static constexpr float kMinEv = -12.47393f;
+    static constexpr float kMaxEv =   4.026069f;
+
+    Vec3 val = Mul3x3(kInset, Vec3{ std::max(color.r, 0.0f), std::max(color.g, 0.0f), std::max(color.b, 0.0f) });
+    auto logEnc = [](float v) noexcept {
+        const float lv = std::clamp(std::log2(std::max(v, 1e-10f)), kMinEv, kMaxEv);
+        return (lv - kMinEv) / (kMaxEv - kMinEv);
+    };
+    val = AgxDefaultContrastHlsl(Vec3{ logEnc(val.r), logEnc(val.g), logEnc(val.b) });
+    if (punchy) {
+        val.r = std::pow(std::max(val.r, 0.0f), 1.35f);
+        val.g = std::pow(std::max(val.g, 0.0f), 1.35f);
+        val.b = std::pow(std::max(val.b, 0.0f), 1.35f);
+        const float luma = Rec709Lum(val);
+        val.r = luma + 1.4f * (val.r - luma);
+        val.g = luma + 1.4f * (val.g - luma);
+        val.b = luma + 1.4f * (val.b - luma);
+    }
+    val = Mul3x3(kOutset, val);
+    return Vec3{
+        std::clamp(std::pow(std::max(val.r, 0.0f), 2.2f), 0.0f, 1.0f),
+        std::clamp(std::pow(std::max(val.g, 0.0f), 2.2f), 0.0f, 1.0f),
+        std::clamp(std::pow(std::max(val.b, 0.0f), 2.2f), 0.0f, 1.0f),
+    };
+}
+
+Vec3 KhronosPbrNeutralHlsl(Vec3 color) noexcept {
+    color = Vec3{ std::max(color.r, 0.0f), std::max(color.g, 0.0f), std::max(color.b, 0.0f) };
+    constexpr float startCompression = 0.8f - 0.04f;
+    constexpr float desaturation = 0.15f;
+
+    const float x = std::min({ color.r, color.g, color.b });
+    const float offset = (x < 0.08f) ? (x - 6.25f * x * x) : 0.04f;
+    color = Vec3{ color.r - offset, color.g - offset, color.b - offset };
+
+    const float peak = std::max({ color.r, color.g, color.b });
+    if (peak < startCompression) {
+        return Vec3{ std::clamp(color.r, 0.0f, 1.0f), std::clamp(color.g, 0.0f, 1.0f), std::clamp(color.b, 0.0f, 1.0f) };
+    }
+    const float d = 1.0f - startCompression;
+    const float newPeak = 1.0f - d * d / (peak + d - startCompression);
+    color = Vec3{ color.r * (newPeak / peak), color.g * (newPeak / peak), color.b * (newPeak / peak) };
+    const float g = 1.0f - 1.0f / (desaturation * (peak - newPeak) + 1.0f);
+    return Vec3{
+        std::clamp(color.r + (newPeak - color.r) * g, 0.0f, 1.0f),
+        std::clamp(color.g + (newPeak - color.g) * g, 0.0f, 1.0f),
+        std::clamp(color.b + (newPeak - color.b) * g, 0.0f, 1.0f),
+    };
+}
+
+Vec3 AcesFittedHlsl(Vec3 color) noexcept {
+    static constexpr float kIn[3][3] = {
+        { 0.59719f, 0.35458f, 0.04823f },
+        { 0.07600f, 0.90834f, 0.01566f },
+        { 0.02840f, 0.13383f, 0.83777f },
+    };
+    static constexpr float kOut[3][3] = {
+        {  1.60475f, -0.53108f, -0.07367f },
+        { -0.10208f,  1.10813f, -0.00605f },
+        { -0.00327f, -0.07276f,  1.07602f },
+    };
+    Vec3 v = Mul3x3(kIn, Vec3{ std::max(color.r, 0.0f), std::max(color.g, 0.0f), std::max(color.b, 0.0f) });
+    auto rrt = [](float x) noexcept {
+        return (x * (x + 0.0245786f) - 0.000090537f) / (x * (0.983729f * x + 0.4329510f) + 0.238081f);
+    };
+    v = Mul3x3(kOut, Vec3{ rrt(v.r), rrt(v.g), rrt(v.b) });
+    return Vec3{ std::clamp(v.r, 0.0f, 1.0f), std::clamp(v.g, 0.0f, 1.0f), std::clamp(v.b, 0.0f, 1.0f) };
+}
+
+float ComputeHistogramExposureMult(const std::vector<float>& lumas) noexcept {
+    constexpr uint32_t kBins = HdrPipeline::kHistogramBinCount;
+    constexpr float kMinLog = HdrPipeline::kMinLogLum;
+    constexpr float kLogRange = HdrPipeline::kMaxLogLum - HdrPipeline::kMinLogLum;
+    constexpr float kInvRange = 1.0f / kLogRange;
+
+    std::array<uint32_t, kBins> hist{};
+    for (float luma : lumas) {
+        uint32_t bin = 0u;
+        if (luma >= std::exp2(kMinLog)) {
+            const float norm = std::clamp((std::log2(luma) - kMinLog) * kInvRange, 0.0f, 1.0f);
+            bin = std::clamp(static_cast<uint32_t>(norm * 254.0f + 1.0f), 1u, 255u);
+        }
+        hist[bin] += 1u;
+    }
+
+    uint32_t totalWeight = 0u;
+    for (uint32_t b = 1u; b < kBins; ++b) {
+        totalWeight += hist[b];
+    }
+    const float lowCount = static_cast<float>(totalWeight) * 0.10f;
+    const float highCount = static_cast<float>(totalWeight) * 0.90f;
+    float cumulative = 0.0f;
+    float keptWeight = 0.0f;
+    float weightedLogSum = 0.0f;
+    for (uint32_t b = 1u; b < kBins; ++b) {
+        const float bw = static_cast<float>(hist[b]);
+        const float bStart = cumulative;
+        const float bEnd = cumulative + bw;
+        cumulative = bEnd;
+        const float overlap = std::max(0.0f, std::min(bEnd, highCount) - std::max(bStart, lowCount));
+        if (overlap > 0.0f) {
+            const float binLogLum = (static_cast<float>(b - 1u) / 254.0f) * kLogRange + kMinLog;
+            weightedLogSum += binLogLum * overlap;
+            keptWeight += overlap;
+        }
+    }
+    const float targetLum = (keptWeight > 0.0f) ? std::exp2(weightedLogSum / keptWeight) : HdrPipeline::kKeyValue;
+    return std::clamp(HdrPipeline::kKeyValue / std::max(targetLum, 1e-4f), 0.0625f, 16.0f);
+}
+
 void TestProductionHdrPipeline() {
     static_assert(sizeof(TonemapRootConstants) == 16 * sizeof(uint32_t));
+    static_assert(sizeof(HdrAutoExposureRootConstants) == 16 * sizeof(uint32_t));
+    static_assert(sizeof(HdrBloomRootConstants) == 16 * sizeof(uint32_t));
+    static_assert(sizeof(GpuExposureState) == 32);
+    static_assert(alignof(GpuExposureState) == 16);
     static_assert(HdrPipeline::kHdrFormat == DXGI_FORMAT_R16G16B16A16_FLOAT);
     static_assert(HdrPipeline::kLdrFormat == DXGI_FORMAT_R8G8B8A8_UNORM);
     CHECK(HdrPipeline::ComputeThreadGroups(0) == 0);
@@ -230,6 +383,68 @@ void TestProductionHdrPipeline() {
     CHECK(HdrPipeline::ComputeThreadGroups(9) == 2);
     CHECK(HdrPipeline::ComputeThreadGroups(1280) == 160);
     CHECK(HdrPipeline::ComputeThreadGroups(720) == 90);
+
+    // Bloom mip chain calculation
+    CHECK(HdrPipeline::ComputeBloomMipCount(0, 0) == 0);
+    CHECK(HdrPipeline::ComputeBloomMipCount(1, 1) == 1);
+    CHECK(HdrPipeline::ComputeBloomMipCount(2, 2) == 1);
+    CHECK(HdrPipeline::ComputeBloomMipCount(8, 8) == 2);
+    CHECK(HdrPipeline::ComputeBloomMipCount(320, 240) == 6);
+    CHECK(HdrPipeline::ComputeBloomMipCount(1280, 720) == 6);
+    CHECK(HdrPipeline::ComputeBloomMipCount(1920, 1080) == 6);
+
+    // Verify all 4 tone mapping operators across black, gray ramp, and intense highlight
+    auto checkOperator = [](auto fn, const char* /*name*/) {
+        const Vec3 black = fn(Vec3{ 0.0f, 0.0f, 0.0f });
+        CHECK(black.r == 0.0f && black.g == 0.0f && black.b == 0.0f);
+
+        float prevLuma = -1.0f;
+        const std::array<float, 9> ramp = { 0.0f, 0.01f, 0.05f, 0.18f, 0.5f, 1.0f, 4.0f, 16.0f, 1000.0f };
+        for (float v : ramp) {
+            const Vec3 out = fn(Vec3{ v, v, v });
+            CHECK(std::isfinite(out.r) && std::isfinite(out.g) && std::isfinite(out.b));
+            CHECK(out.r >= 0.0f && out.r <= 1.0f);
+            CHECK(out.g >= 0.0f && out.g <= 1.0f);
+            CHECK(out.b >= 0.0f && out.b <= 1.0f);
+            // Neutral gray must remain achromatic
+            CHECK(std::abs(out.r - out.g) < 1e-3f);
+            CHECK(std::abs(out.g - out.b) < 1e-3f);
+            const float luma = Rec709Lum(out);
+            CHECK(luma >= prevLuma - 1e-5f);
+            prevLuma = luma;
+        }
+
+        const Vec3 hot = fn(Vec3{ 50.0f, 2.0f, 0.5f });
+        CHECK(std::isfinite(hot.r) && std::isfinite(hot.g) && std::isfinite(hot.b));
+        CHECK(hot.r >= 0.0f && hot.r <= 1.0f && hot.g >= 0.0f && hot.g <= 1.0f && hot.b >= 0.0f && hot.b <= 1.0f);
+        CHECK(hot.r >= hot.g && hot.g >= hot.b);
+    };
+    checkOperator([](Vec3 c) { return AgxTonemapHlsl(c, false); }, "AgX");
+    checkOperator([](Vec3 c) { return AgxTonemapHlsl(c, true); }, "AgX Punchy");
+    checkOperator([](Vec3 c) { return KhronosPbrNeutralHlsl(c); }, "PBR Neutral");
+    checkOperator([](Vec3 c) { return AcesFittedHlsl(c); }, "ACES");
+
+    // Verify AgX smoothly desaturates intense saturated highlight toward white
+    const Vec3 agxHot = AgxTonemapHlsl(Vec3{ 50.0f, 2.0f, 0.5f }, false);
+    CHECK(agxHot.b > 0.3f && agxHot.g > 0.4f);
+
+    // Histogram auto-exposure convergence & outlier rejection
+    {
+        std::vector<float> midGray(1000, 0.18f);
+        const float mult = ComputeHistogramExposureMult(midGray);
+        CHECK(std::abs(mult - 1.0f) < 0.08f);
+    }
+    {
+        std::vector<float> dimScene(1000, 0.0225f); // -3 EV below 0.18
+        const float mult = ComputeHistogramExposureMult(dimScene);
+        CHECK(mult > 7.2f && mult < 8.8f);
+    }
+    {
+        std::vector<float> outlierScene(950, 0.18f);
+        outlierScene.resize(1000, 1000.0f); // 5% extreme sun pixels
+        const float mult = ComputeHistogramExposureMult(outlierScene);
+        CHECK(std::abs(mult - 1.0f) < 0.10f);
+    }
 }
 
 // -----------------------------------------------------------------------------

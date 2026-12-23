@@ -188,9 +188,12 @@ add_executable(ModernRenderer WIN32
     src/ViewModes.hpp
     shaders/scene_constants.hlsli
     shaders/atmosphere_common.hlsli
+    shaders/hdr_common.hlsli
     shaders/nanite_common.hlsli
     shaders/nanite_pbr.hlsli
     shaders/debug_overlay.hlsl
+    shaders/hdr_auto_exposure.hlsl
+    shaders/hdr_bloom.hlsl
     shaders/meshlet.hlsl
     shaders/nanite_cull.hlsl
     shaders/nanite_hzb.hlsl
@@ -248,6 +251,8 @@ target_link_libraries(ModernRenderer PRIVATE
 # ------------------------------------------------------------------------------
 # Compile HLSL shaders (Shader Model 6.9) at build time via DXC
 # ------------------------------------------------------------------------------
+set_source_files_properties(shaders/hdr_auto_exposure.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/hdr_bloom.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/meshlet.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/nanite_cull.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/nanite_hzb.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
@@ -261,8 +266,11 @@ set_source_files_properties(shaders/debug_overlay.hlsl PROPERTIES VS_TOOL_OVERRI
 
 set(SCENE_CONSTANTS_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene_constants.hlsli")
 set(ATMOSPHERE_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/atmosphere_common.hlsli")
+set(HDR_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hdr_common.hlsli")
 set(NANITE_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_common.hlsli")
 set(NANITE_PBR_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_pbr.hlsli")
+set(HDR_AUTO_EXPOSURE_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hdr_auto_exposure.hlsl")
+set(HDR_BLOOM_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hdr_bloom.hlsl")
 set(MESHLET_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/meshlet.hlsl")
 set(NANITE_HZB_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_hzb.hlsl")
 set(NANITE_CULL_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_cull.hlsl")
@@ -310,6 +318,11 @@ set(NANITE_VIS_SHADE_DXIL "${SHADER_STAGE_DIR}/nanite_vis_shade.cs.dxil")
 set(SKY_SUN_MS_DXIL "${SHADER_STAGE_DIR}/sky_sun.ms.dxil")
 set(SKY_SUN_PS_DXIL "${SHADER_STAGE_DIR}/sky_sun.ps.dxil")
 set(TONEMAP_CS_DXIL "${SHADER_STAGE_DIR}/tonemap.cs.dxil")
+set(HDR_HISTOGRAM_CLEAR_CS_DXIL "${SHADER_STAGE_DIR}/hdr_histogram_clear.cs.dxil")
+set(HDR_EXPOSURE_HISTOGRAM_CS_DXIL "${SHADER_STAGE_DIR}/hdr_exposure_histogram.cs.dxil")
+set(HDR_EXPOSURE_ADAPT_CS_DXIL "${SHADER_STAGE_DIR}/hdr_exposure_adapt.cs.dxil")
+set(HDR_BLOOM_DOWNSAMPLE_CS_DXIL "${SHADER_STAGE_DIR}/hdr_bloom_downsample.cs.dxil")
+set(HDR_BLOOM_UPSAMPLE_CS_DXIL "${SHADER_STAGE_DIR}/hdr_bloom_upsample.cs.dxil")
 set(TRANSMITTANCE_LUT_CS_DXIL "${SHADER_STAGE_DIR}/transmittance_lut.cs.dxil")
 set(DEBUG_OVERLAY_CS_DXIL "${SHADER_STAGE_DIR}/debug_overlay.cs.dxil")
 
@@ -390,8 +403,53 @@ add_custom_command(
     OUTPUT "${TONEMAP_CS_DXIL}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
     COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E CSMain ${DXC_COMMON_FLAGS} -Fo "${TONEMAP_CS_DXIL}" "${TONEMAP_SHADER_SOURCE}"
-    DEPENDS "${TONEMAP_SHADER_SOURCE}"
+    DEPENDS "${TONEMAP_SHADER_SOURCE}" "${HDR_COMMON_HLSLI}"
     COMMENT "Compiling tonemap.hlsl (CSMain -> cs_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${HDR_HISTOGRAM_CLEAR_CS_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E HistogramClearCS ${DXC_COMMON_FLAGS} -Fo "${HDR_HISTOGRAM_CLEAR_CS_DXIL}" "${HDR_AUTO_EXPOSURE_SHADER_SOURCE}"
+    DEPENDS "${HDR_AUTO_EXPOSURE_SHADER_SOURCE}" "${HDR_COMMON_HLSLI}"
+    COMMENT "Compiling hdr_auto_exposure.hlsl (HistogramClearCS -> cs_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${HDR_EXPOSURE_HISTOGRAM_CS_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E ExposureHistogramCS ${DXC_COMMON_FLAGS} -Fo "${HDR_EXPOSURE_HISTOGRAM_CS_DXIL}" "${HDR_AUTO_EXPOSURE_SHADER_SOURCE}"
+    DEPENDS "${HDR_AUTO_EXPOSURE_SHADER_SOURCE}" "${HDR_COMMON_HLSLI}"
+    COMMENT "Compiling hdr_auto_exposure.hlsl (ExposureHistogramCS -> cs_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${HDR_EXPOSURE_ADAPT_CS_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E ExposureAdaptCS ${DXC_COMMON_FLAGS} -Fo "${HDR_EXPOSURE_ADAPT_CS_DXIL}" "${HDR_AUTO_EXPOSURE_SHADER_SOURCE}"
+    DEPENDS "${HDR_AUTO_EXPOSURE_SHADER_SOURCE}" "${HDR_COMMON_HLSLI}"
+    COMMENT "Compiling hdr_auto_exposure.hlsl (ExposureAdaptCS -> cs_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${HDR_BLOOM_DOWNSAMPLE_CS_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E BloomDownsampleCS ${DXC_COMMON_FLAGS} -Fo "${HDR_BLOOM_DOWNSAMPLE_CS_DXIL}" "${HDR_BLOOM_SHADER_SOURCE}"
+    DEPENDS "${HDR_BLOOM_SHADER_SOURCE}" "${HDR_COMMON_HLSLI}"
+    COMMENT "Compiling hdr_bloom.hlsl (BloomDownsampleCS -> cs_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${HDR_BLOOM_UPSAMPLE_CS_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E BloomUpsampleCS ${DXC_COMMON_FLAGS} -Fo "${HDR_BLOOM_UPSAMPLE_CS_DXIL}" "${HDR_BLOOM_SHADER_SOURCE}"
+    DEPENDS "${HDR_BLOOM_SHADER_SOURCE}" "${HDR_COMMON_HLSLI}"
+    COMMENT "Compiling hdr_bloom.hlsl (BloomUpsampleCS -> cs_6_9) with DXC"
     VERBATIM
 )
 
@@ -493,6 +551,11 @@ add_custom_target(CompileShaders ALL
         "${SKY_SUN_MS_DXIL}"
         "${SKY_SUN_PS_DXIL}"
         "${TONEMAP_CS_DXIL}"
+        "${HDR_HISTOGRAM_CLEAR_CS_DXIL}"
+        "${HDR_EXPOSURE_HISTOGRAM_CS_DXIL}"
+        "${HDR_EXPOSURE_ADAPT_CS_DXIL}"
+        "${HDR_BLOOM_DOWNSAMPLE_CS_DXIL}"
+        "${HDR_BLOOM_UPSAMPLE_CS_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}"
         "${DEBUG_OVERLAY_CS_DXIL}"
         "$<TARGET_FILE_DIR:ModernRenderer>/shaders/"
@@ -506,7 +569,10 @@ add_custom_target(CompileShaders ALL
         "${NANITE_CLEAR_VIS_DXIL}" "${NANITE_HW_VIS_MS_DXIL}" "${NANITE_HW_VIS_PS_DXIL}" "${NANITE_HW_VIS_MASK_MS_DXIL}" "${NANITE_HW_VIS_MASK_PS_DXIL}"
         "${NANITE_SW_RASTER_DXIL}" "${NANITE_RESOLVE_VIS_DXIL}" "${NANITE_SW_DSV_MS_DXIL}" "${NANITE_SW_DSV_PS_DXIL}"
         "${NANITE_ALPHA_BLEND_MS_DXIL}" "${NANITE_ALPHA_BLEND_PS_DXIL}" "${NANITE_VIS_SHADE_DXIL}"
-        "${SKY_SUN_MS_DXIL}" "${SKY_SUN_PS_DXIL}" "${TONEMAP_CS_DXIL}" "${TRANSMITTANCE_LUT_CS_DXIL}" "${DEBUG_OVERLAY_CS_DXIL}"
+        "${SKY_SUN_MS_DXIL}" "${SKY_SUN_PS_DXIL}" "${TONEMAP_CS_DXIL}"
+        "${HDR_HISTOGRAM_CLEAR_CS_DXIL}" "${HDR_EXPOSURE_HISTOGRAM_CS_DXIL}" "${HDR_EXPOSURE_ADAPT_CS_DXIL}"
+        "${HDR_BLOOM_DOWNSAMPLE_CS_DXIL}" "${HDR_BLOOM_UPSAMPLE_CS_DXIL}"
+        "${TRANSMITTANCE_LUT_CS_DXIL}" "${DEBUG_OVERLAY_CS_DXIL}"
     COMMENT "Staging compiled SM 6.9 shaders to $<TARGET_FILE_DIR:ModernRenderer>/shaders/"
 )
 

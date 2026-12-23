@@ -463,6 +463,17 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     char errBuf[32];
     std::snprintf(errBuf, sizeof(errBuf), "Err:%.2fpx", data.errorThresholdPx);
 
+    char tmBuf[48];
+    std::snprintf(tmBuf, sizeof(tmBuf), "TM: %s", data.tonemapOperatorName.c_str());
+    const char* autoExpText = data.autoExposureEnabled ? "AutoExp: ON" : "AutoExp: OFF";
+    const char* bloomText = data.bloomEnabled ? "Bloom: ON" : "Bloom: OFF";
+    char evBuf[32];
+    std::snprintf(evBuf, sizeof(evBuf), "EV:%+.2f", data.exposureCompensationEv);
+    char adapBuf[64]{};
+    if (data.exposureTelemetryValid) {
+        std::snprintf(adapBuf, sizeof(adapBuf), "Adap: %.2fx (EV%.1f)", data.exposureMultiplier, data.effectiveEv100);
+    }
+
     constexpr int32_t kBtnH = 26;
     constexpr int32_t kGap = 6;
     int32_t rowW = kPadX;
@@ -477,7 +488,18 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         rowW += kGap + 26 + 6 + measureTextWidth(false, errBuf) + 6 + 26;
     }
     rowW += kPadX;
-    panelW = std::clamp(rowW, kMinPanelW, static_cast<int32_t>(kWidth));
+
+    int32_t row2W = kPadX;
+    row2W += std::max(108, measureTextWidth(true, tmBuf) + 18) + kGap;
+    row2W += std::max(104, measureTextWidth(true, autoExpText) + 18) + kGap;
+    row2W += std::max(88, measureTextWidth(true, bloomText) + 18) + kGap;
+    row2W += 26 + 6 + measureTextWidth(false, evBuf) + 6 + 26;
+    if (data.exposureTelemetryValid) {
+        row2W += 12 + measureTextWidth(false, adapBuf);
+    }
+    row2W += kPadX;
+
+    panelW = std::clamp(std::max(rowW, row2W), kMinPanelW, static_cast<int32_t>(kWidth));
 
     int32_t y = kPadY;
 
@@ -543,6 +565,36 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         drawTextAt(bx, y + 5, kColValue, false, "%s", errBuf);
         bx += measureTextWidth(false, errBuf) + 6;
         drawButton(OverlayButtonId::ErrorPlus, bx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "+");
+    }
+
+    y += kBtnH + 6;
+
+    // 2b. HDR Post-Processing Controls Bar
+    int32_t hbx = kPadX;
+    hbx += drawButton(
+        OverlayButtonId::CycleTonemapper, hbx, y, 108, kBtnH,
+        neuFill, neuBorder, kColValue, tmBuf) + kGap;
+
+    hbx += drawButton(
+        OverlayButtonId::ToggleAutoExposure, hbx, y, 104, kBtnH,
+        data.autoExposureEnabled ? onFill : offFill,
+        data.autoExposureEnabled ? onBorder : offBorder,
+        data.autoExposureEnabled ? onText : offText,
+        autoExpText) + kGap;
+
+    hbx += drawButton(
+        OverlayButtonId::ToggleBloom, hbx, y, 88, kBtnH,
+        data.bloomEnabled ? onFill : offFill,
+        data.bloomEnabled ? onBorder : offBorder,
+        data.bloomEnabled ? onText : offText,
+        bloomText) + kGap;
+
+    hbx += drawButton(OverlayButtonId::ExposureMinus, hbx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "-") + 6;
+    drawTextAt(hbx, y + 5, kColValue, false, "%s", evBuf);
+    hbx += measureTextWidth(false, evBuf) + 6;
+    hbx += drawButton(OverlayButtonId::ExposurePlus, hbx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "+");
+    if (data.exposureTelemetryValid) {
+        drawTextAt(hbx + 12, y + 5, kColLabel, false, "%s", adapBuf);
     }
 
     y += kBtnH + 8;
@@ -642,7 +694,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     // 5. Footer Hint
     drawTextAt(
         kPadX, y, kColMuted, false,
-        "Click buttons | [F1] VSync [M/1-0] View [V] Hide | [RMB+WASDQE] Move [Scroll] Speed [Esc] Quit");
+        "[F1] VSync [M/1-0] View [T] TM [X] AutoExp [B] Bloom [,/.] EV [V] Hide | [RMB+WASDQE] Move [Esc] Quit");
     y += 20;
 
     m_panelWidth = static_cast<uint32_t>(panelW);

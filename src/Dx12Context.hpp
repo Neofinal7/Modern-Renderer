@@ -44,6 +44,7 @@ struct FrameDebugOptions {
     float cpuFrameMs = 0.0f;
     float fps = 0.0f;
     float cameraMoveSpeed = 0.0f;
+    HdrPostProcessSettings hdrSettings{};
 };
 
 static_assert(D3D12_SDK_VERSION == 620,
