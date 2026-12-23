@@ -186,11 +186,14 @@ add_executable(ModernRenderer WIN32
     src/TextureManager.hpp
     src/TextureManager.cpp
     src/ViewModes.hpp
+    src/VirtualShadowMap.hpp
+    src/VirtualShadowMap.cpp
     shaders/scene_constants.hlsli
     shaders/atmosphere_common.hlsli
     shaders/hdr_common.hlsli
     shaders/nanite_common.hlsli
     shaders/nanite_pbr.hlsli
+    shaders/vsm_common.hlsli
     shaders/debug_overlay.hlsl
     shaders/hdr_auto_exposure.hlsl
     shaders/hdr_bloom.hlsl
@@ -203,6 +206,9 @@ add_executable(ModernRenderer WIN32
     shaders/sky_sun.hlsl
     shaders/tonemap.hlsl
     shaders/transmittance_lut.hlsl
+    shaders/vsm_pages.hlsl
+    shaders/vsm_cull.hlsl
+    shaders/vsm_raster.hlsl
 )
 
 target_compile_features(ModernRenderer PRIVATE cxx_std_20)
@@ -263,12 +269,16 @@ set_source_files_properties(shaders/sky_sun.hlsl PROPERTIES VS_TOOL_OVERRIDE "No
 set_source_files_properties(shaders/tonemap.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/transmittance_lut.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/debug_overlay.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/vsm_pages.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/vsm_cull.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/vsm_raster.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 
 set(SCENE_CONSTANTS_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene_constants.hlsli")
 set(ATMOSPHERE_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/atmosphere_common.hlsli")
 set(HDR_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hdr_common.hlsli")
 set(NANITE_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_common.hlsli")
 set(NANITE_PBR_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_pbr.hlsli")
+set(VSM_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_common.hlsli")
 set(HDR_AUTO_EXPOSURE_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hdr_auto_exposure.hlsl")
 set(HDR_BLOOM_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hdr_bloom.hlsl")
 set(MESHLET_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/meshlet.hlsl")
@@ -281,6 +291,9 @@ set(SKY_SUN_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sky_sun.hlsl")
 set(TONEMAP_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/tonemap.hlsl")
 set(TRANSMITTANCE_LUT_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/transmittance_lut.hlsl")
 set(DEBUG_OVERLAY_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/debug_overlay.hlsl")
+set(VSM_PAGES_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_pages.hlsl")
+set(VSM_CULL_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_cull.hlsl")
+set(VSM_RASTER_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_raster.hlsl")
 set(SHADER_STAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>")
 set(MESHLET_AS_DXIL "${SHADER_STAGE_DIR}/meshlet.as.dxil")
 set(MESHLET_MS_DXIL "${SHADER_STAGE_DIR}/meshlet.ms.dxil")
@@ -323,6 +336,22 @@ set(HDR_EXPOSURE_HISTOGRAM_CS_DXIL "${SHADER_STAGE_DIR}/hdr_exposure_histogram.c
 set(HDR_EXPOSURE_ADAPT_CS_DXIL "${SHADER_STAGE_DIR}/hdr_exposure_adapt.cs.dxil")
 set(HDR_BLOOM_DOWNSAMPLE_CS_DXIL "${SHADER_STAGE_DIR}/hdr_bloom_downsample.cs.dxil")
 set(HDR_BLOOM_UPSAMPLE_CS_DXIL "${SHADER_STAGE_DIR}/hdr_bloom_upsample.cs.dxil")
+set(VSM_CLEAR_COUNTERS_DXIL "${SHADER_STAGE_DIR}/vsm_clear_counters.cs.dxil")
+set(VSM_CACHE_SHIFT_DXIL "${SHADER_STAGE_DIR}/vsm_cache_shift.cs.dxil")
+set(VSM_MARK_PAGES_DXIL "${SHADER_STAGE_DIR}/vsm_mark_pages.cs.dxil")
+set(VSM_BUILD_FREE_LIST_DXIL "${SHADER_STAGE_DIR}/vsm_build_free_list.cs.dxil")
+set(VSM_ASSIGN_PAGES_DXIL "${SHADER_STAGE_DIR}/vsm_assign_pages.cs.dxil")
+set(VSM_BUILD_CLEAR_IND_DXIL "${SHADER_STAGE_DIR}/vsm_build_clear_indirect.cs.dxil")
+set(VSM_CLEAR_DIRTY_DXIL "${SHADER_STAGE_DIR}/vsm_clear_dirty_pages.cs.dxil")
+set(VSM_BUILD_DIRTY_MASK_DXIL "${SHADER_STAGE_DIR}/vsm_build_dirty_mask.cs.dxil")
+set(VSM_INSTANCE_CULL_DXIL "${SHADER_STAGE_DIR}/vsm_instance_cull.cs.dxil")
+set(VSM_BVH_TRAVERSE_DXIL "${SHADER_STAGE_DIR}/vsm_bvh_traverse.cs.dxil")
+set(VSM_GROUP_CUT_DXIL "${SHADER_STAGE_DIR}/vsm_group_cut.cs.dxil")
+set(VSM_BUILD_INDIRECT_DXIL "${SHADER_STAGE_DIR}/vsm_build_indirect.cs.dxil")
+set(VSM_RASTER_MS_DXIL "${SHADER_STAGE_DIR}/vsm_raster.ms.dxil")
+set(VSM_RASTER_PS_DXIL "${SHADER_STAGE_DIR}/vsm_raster.ps.dxil")
+set(VSM_RASTER_MASK_MS_DXIL "${SHADER_STAGE_DIR}/vsm_raster_mask.ms.dxil")
+set(VSM_RASTER_MASK_PS_DXIL "${SHADER_STAGE_DIR}/vsm_raster_mask.ps.dxil")
 set(TRANSMITTANCE_LUT_CS_DXIL "${SHADER_STAGE_DIR}/transmittance_lut.cs.dxil")
 set(DEBUG_OVERLAY_CS_DXIL "${SHADER_STAGE_DIR}/debug_overlay.cs.dxil")
 
@@ -477,7 +506,7 @@ function(add_nanite_shader OUT_VAR TARGET ENTRY SOURCE)
         OUTPUT "${${OUT_VAR}}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
         COMMAND "${DXC_EXECUTABLE}" -T ${TARGET} -E ${ENTRY} ${EXTRA_FLAGS} ${DXC_COMMON_FLAGS} -Fo "${${OUT_VAR}}" "${SOURCE}"
-        DEPENDS "${SOURCE}" "${SCENE_CONSTANTS_HLSLI}" "${ATMOSPHERE_COMMON_HLSLI}" "${NANITE_COMMON_HLSLI}" "${NANITE_PBR_HLSLI}"
+        DEPENDS "${SOURCE}" "${SCENE_CONSTANTS_HLSLI}" "${ATMOSPHERE_COMMON_HLSLI}" "${NANITE_COMMON_HLSLI}" "${NANITE_PBR_HLSLI}" "${VSM_COMMON_HLSLI}"
         COMMENT "Compiling ${ENTRY} (${TARGET}) with DXC"
         VERBATIM
     )
@@ -511,6 +540,22 @@ add_nanite_shader(NANITE_SW_DSV_PS_DXIL        ps_6_9 SwDepthToDsvPS        "${N
 add_nanite_shader(NANITE_ALPHA_BLEND_MS_DXIL   ms_6_9 AlphaBlendMS          "${NANITE_VIS_RASTER_SHADER_SOURCE}")
 add_nanite_shader(NANITE_ALPHA_BLEND_PS_DXIL   ps_6_9 AlphaBlendPS          "${NANITE_VIS_RASTER_SHADER_SOURCE}")
 add_nanite_shader(NANITE_VIS_SHADE_DXIL        cs_6_9 VisShadeCS            "${NANITE_VIS_SHADE_SHADER_SOURCE}")
+add_nanite_shader(VSM_CLEAR_COUNTERS_DXIL      cs_6_9 VsmClearCountersCS    "${VSM_PAGES_SHADER_SOURCE}")
+add_nanite_shader(VSM_CACHE_SHIFT_DXIL         cs_6_9 VsmCacheShiftCS       "${VSM_PAGES_SHADER_SOURCE}")
+add_nanite_shader(VSM_MARK_PAGES_DXIL          cs_6_9 VsmMarkPagesCS        "${VSM_PAGES_SHADER_SOURCE}")
+add_nanite_shader(VSM_BUILD_FREE_LIST_DXIL     cs_6_9 VsmBuildFreeListCS    "${VSM_PAGES_SHADER_SOURCE}")
+add_nanite_shader(VSM_ASSIGN_PAGES_DXIL        cs_6_9 VsmAssignPagesCS      "${VSM_PAGES_SHADER_SOURCE}")
+add_nanite_shader(VSM_BUILD_CLEAR_IND_DXIL     cs_6_9 VsmBuildClearIndirectCS "${VSM_PAGES_SHADER_SOURCE}")
+add_nanite_shader(VSM_CLEAR_DIRTY_DXIL         cs_6_9 VsmClearDirtyPagesCS  "${VSM_PAGES_SHADER_SOURCE}")
+add_nanite_shader(VSM_BUILD_DIRTY_MASK_DXIL    cs_6_9 VsmBuildDirtyMaskCS   "${VSM_PAGES_SHADER_SOURCE}")
+add_nanite_shader(VSM_INSTANCE_CULL_DXIL       cs_6_9 VsmInstanceCullCS     "${VSM_CULL_SHADER_SOURCE}")
+add_nanite_shader(VSM_BVH_TRAVERSE_DXIL        cs_6_9 VsmBvhTraverseCS      "${VSM_CULL_SHADER_SOURCE}")
+add_nanite_shader(VSM_GROUP_CUT_DXIL           cs_6_9 VsmGroupCutCS         "${VSM_CULL_SHADER_SOURCE}")
+add_nanite_shader(VSM_BUILD_INDIRECT_DXIL      cs_6_9 VsmBuildIndirectCS    "${VSM_CULL_SHADER_SOURCE}")
+add_nanite_shader(VSM_RASTER_MS_DXIL           ms_6_9 VsmRasterMS           "${VSM_RASTER_SHADER_SOURCE}")
+add_nanite_shader(VSM_RASTER_PS_DXIL           ps_6_9 VsmRasterPS           "${VSM_RASTER_SHADER_SOURCE}")
+add_nanite_shader(VSM_RASTER_MASK_MS_DXIL      ms_6_9 VsmRasterMS           "${VSM_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
+add_nanite_shader(VSM_RASTER_MASK_PS_DXIL      ps_6_9 VsmRasterPS           "${VSM_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
 
 add_custom_target(CompileShaders ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ModernRenderer>/shaders"
@@ -556,6 +601,22 @@ add_custom_target(CompileShaders ALL
         "${HDR_EXPOSURE_ADAPT_CS_DXIL}"
         "${HDR_BLOOM_DOWNSAMPLE_CS_DXIL}"
         "${HDR_BLOOM_UPSAMPLE_CS_DXIL}"
+        "${VSM_CLEAR_COUNTERS_DXIL}"
+        "${VSM_CACHE_SHIFT_DXIL}"
+        "${VSM_MARK_PAGES_DXIL}"
+        "${VSM_BUILD_FREE_LIST_DXIL}"
+        "${VSM_ASSIGN_PAGES_DXIL}"
+        "${VSM_BUILD_CLEAR_IND_DXIL}"
+        "${VSM_CLEAR_DIRTY_DXIL}"
+        "${VSM_BUILD_DIRTY_MASK_DXIL}"
+        "${VSM_INSTANCE_CULL_DXIL}"
+        "${VSM_BVH_TRAVERSE_DXIL}"
+        "${VSM_GROUP_CUT_DXIL}"
+        "${VSM_BUILD_INDIRECT_DXIL}"
+        "${VSM_RASTER_MS_DXIL}"
+        "${VSM_RASTER_PS_DXIL}"
+        "${VSM_RASTER_MASK_MS_DXIL}"
+        "${VSM_RASTER_MASK_PS_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}"
         "${DEBUG_OVERLAY_CS_DXIL}"
         "$<TARGET_FILE_DIR:ModernRenderer>/shaders/"
@@ -572,6 +633,11 @@ add_custom_target(CompileShaders ALL
         "${SKY_SUN_MS_DXIL}" "${SKY_SUN_PS_DXIL}" "${TONEMAP_CS_DXIL}"
         "${HDR_HISTOGRAM_CLEAR_CS_DXIL}" "${HDR_EXPOSURE_HISTOGRAM_CS_DXIL}" "${HDR_EXPOSURE_ADAPT_CS_DXIL}"
         "${HDR_BLOOM_DOWNSAMPLE_CS_DXIL}" "${HDR_BLOOM_UPSAMPLE_CS_DXIL}"
+        "${VSM_CLEAR_COUNTERS_DXIL}" "${VSM_CACHE_SHIFT_DXIL}" "${VSM_MARK_PAGES_DXIL}"
+        "${VSM_BUILD_FREE_LIST_DXIL}" "${VSM_ASSIGN_PAGES_DXIL}" "${VSM_BUILD_CLEAR_IND_DXIL}"
+        "${VSM_CLEAR_DIRTY_DXIL}" "${VSM_BUILD_DIRTY_MASK_DXIL}" "${VSM_INSTANCE_CULL_DXIL}"
+        "${VSM_BVH_TRAVERSE_DXIL}" "${VSM_GROUP_CUT_DXIL}" "${VSM_BUILD_INDIRECT_DXIL}"
+        "${VSM_RASTER_MS_DXIL}" "${VSM_RASTER_PS_DXIL}" "${VSM_RASTER_MASK_MS_DXIL}" "${VSM_RASTER_MASK_PS_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}" "${DEBUG_OVERLAY_CS_DXIL}"
     COMMENT "Staging compiled SM 6.9 shaders to $<TARGET_FILE_DIR:ModernRenderer>/shaders/"
 )

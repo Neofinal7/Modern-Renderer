@@ -45,6 +45,7 @@ struct AppState {
     bool cullingEnabled = true;
     bool enableHzbCull = true;
     bool enableSwRaster = true;
+    bool enableShadows = true;
     float errorThresholdPx = 1.0f;
     bool showStatsOverlay = true;
     HdrPostProcessSettings hdrSettings{};
@@ -71,6 +72,7 @@ struct CliOptions {
     bool streamOnDemand = false;
     bool enableHzbCull = true;
     bool enableSwRaster = true;
+    bool enableShadows = true;
     TonemapOperator tonemapOperator = TonemapOperator::AgX;
     bool autoExposureEnabled = true;
     bool bloomEnabled = true;
@@ -305,6 +307,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     app->hdrSettings.autoExposureMaxEv100 + 0.5f);
                 app->hdrSettings.autoExposureEnabled = true;
                 break;
+            case OverlayButtonId::ToggleShadows:
+                app->enableShadows = !app->enableShadows;
+                break;
             case OverlayButtonId::None:
                 break;
             }
@@ -417,6 +422,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == 'R' && (lParam & (1LL << 30)) == 0) {
                 app->enableSwRaster = !app->enableSwRaster;
                 std::fprintf(stderr, "[NANITE] SW Rasterizer: %s\n", app->enableSwRaster ? "On" : "Off");
+            }
+            if (wParam == 'G' && (lParam & (1LL << 30)) == 0) {
+                app->enableShadows = !app->enableShadows;
+                std::fprintf(stderr, "[VSM] Shadows: %s\n", app->enableShadows ? "On" : "Off");
             }
             if (wParam == VK_OEM_PLUS && (lParam & (1LL << 30)) == 0) {
                 app->errorThresholdPx = std::min(32.0f, app->errorThresholdPx * 1.25f);
@@ -678,6 +687,8 @@ bool ParseCliArgs(CliOptions& outOptions) {
             outOptions.enableSwRaster = false;
         } else if (arg == L"--no-hzb") {
             outOptions.enableHzbCull = false;
+        } else if (arg == L"--no-shadows") {
+            outOptions.enableShadows = false;
         } else if (arg == L"--auto-exposure") {
             outOptions.autoExposureEnabled = true;
             outOptions.explicitAutoExposureCli = true;
@@ -903,6 +914,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     app.viewMode = cli.viewMode;
     app.enableHzbCull = cli.enableHzbCull;
     app.enableSwRaster = cli.enableSwRaster;
+    app.enableShadows = cli.enableShadows;
     app.errorThresholdPx = cli.errorThresholdPx;
     app.showStatsOverlay = cli.showStatsOverlay;
     app.hdrSettings.tonemapOperator = cli.tonemapOperator;
@@ -1068,6 +1080,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             .cullingEnabled = app.cullingEnabled,
             .enableHzbCull = app.enableHzbCull,
             .enableSwRaster = app.enableSwRaster,
+            .enableShadows = app.enableShadows,
             .errorThresholdPx = app.errorThresholdPx,
             .showStatsOverlay = app.showStatsOverlay,
             .cpuFrameMs = app.smoothedCpuMs,

@@ -39,6 +39,7 @@ struct FrameDebugOptions {
     bool cullingEnabled = true;
     bool enableHzbCull = true;
     bool enableSwRaster = true;
+    bool enableShadows = true;
     float errorThresholdPx = 1.0f;
     bool showStatsOverlay = true;
     float cpuFrameMs = 0.0f;

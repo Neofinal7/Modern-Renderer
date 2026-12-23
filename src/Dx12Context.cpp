@@ -941,6 +941,7 @@ bool Dx12Context::RenderFrame(
         .enableConeCull = debugOptions.cullingEnabled,
         .enableHzbCull = debugOptions.cullingEnabled && debugOptions.enableHzbCull,
         .enableSwRaster = debugOptions.enableSwRaster && m_nanitePipeline.SupportsSwRaster(),
+        .enableShadows = debugOptions.enableShadows,
         .viewMode = debugOptions.viewMode,
     };
 
@@ -955,6 +956,7 @@ bool Dx12Context::RenderFrame(
         uiData.cullingEnabled = debugOptions.cullingEnabled;
         uiData.hzbEnabled = naniteOptions.enableHzbCull;
         uiData.swRasterEnabled = naniteOptions.enableSwRaster;
+        uiData.shadowsEnabled = naniteOptions.enableShadows;
         uiData.swRasterSupported = isNanite && m_nanitePipeline.SupportsSwRaster();
         uiData.errorThresholdPx = naniteOptions.errorThresholdPx;
         uiData.viewModeName = GetViewModeName(debugOptions.viewMode);
@@ -985,6 +987,7 @@ bool Dx12Context::RenderFrame(
             uiData.cullMs = timings.cullMs;
             uiData.visRasterMs = timings.visRasterMs;
             uiData.hzbMs = timings.hzbMs;
+            uiData.vsmMs = timings.vsmMs;
             uiData.visShadeMs = timings.visShadeMs;
             uiData.skyMs = timings.skyMs;
             uiData.alphaBlendMs = timings.alphaBlendMs;
@@ -1013,6 +1016,13 @@ bool Dx12Context::RenderFrame(
                 uiData.culledFrustumCone = cullStats.culledFrustumCone;
                 uiData.culledHzb = cullStats.culledHzb;
             }
+            const VsmStats& vsmStats = m_nanitePipeline.GetVirtualShadowMap().GetLastStats();
+            uiData.vsmStatsValid = vsmStats.valid;
+            if (vsmStats.valid) {
+                uiData.vsmReqPages = vsmStats.requestedPages;
+                uiData.vsmCachedHits = vsmStats.cachedHits;
+                uiData.vsmDirtyPages = vsmStats.dirtyPages;
+            }
         } else {
             uiData.sourceTriangles = m_meshletScene.GetTotalTriangleCount();
             uiData.instanceCount = m_meshletScene.GetInstanceCount();
@@ -1023,6 +1033,11 @@ bool Dx12Context::RenderFrame(
         }
     }
 
+    const VsmSceneBindings vsmBindings = isNanite
+        ? m_nanitePipeline.BeginVsmFrame(
+              backBufferIndex, camera, sunSettings, m_width, m_height, debugOptions.enableShadows)
+        : VsmSceneBindings{};
+
     m_sceneConstants.Update(
         backBufferIndex,
         camera,
@@ -1030,7 +1045,8 @@ bool Dx12Context::RenderFrame(
         cameraExposure,
         m_sunAtmosphere.GetTransmittanceLutSrvIndex(),
         m_samplerManager.GetDefaultLinearClampIndex(),
-        m_sunAtmosphere.GetAtmosphereScales());
+        m_sunAtmosphere.GetAtmosphereScales(),
+        vsmBindings);
 
     HRESULT hr = frame.commandAllocator->Reset();
     if (FAILED(hr)) {
@@ -1111,6 +1127,7 @@ bool Dx12Context::RenderFrame(
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterCull2);
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterRaster2);
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterHzbFinal);
+        m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterVsm);
 
         m_meshletScene.RenderOpaqueAndAlphaMask(
             m_commandList.Get(),

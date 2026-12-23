@@ -4,6 +4,7 @@
 #include "NaniteCulling.hpp"
 #include "NaniteScene.hpp"
 #include "NaniteVisibility.hpp"
+#include "VirtualShadowMap.hpp"
 
 #include <DirectXMath.h>
 #include <d3d12.h>
@@ -50,6 +51,14 @@ public:
         const Camera& camera,
         const NaniteRenderOptions& options);
 
+    [[nodiscard]] VsmSceneBindings BeginVsmFrame(
+        uint32_t backBufferIndex,
+        const Camera& camera,
+        const SunLightSettings& sunSettings,
+        uint32_t screenWidth,
+        uint32_t screenHeight,
+        bool enableShadows);
+
     void RenderVisibilityAndShade(
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
@@ -75,6 +84,7 @@ public:
     [[nodiscard]] const NaniteScene& GetScene() const noexcept { return m_scene; }
     [[nodiscard]] const NaniteCulling& GetCulling() const noexcept { return m_culling; }
     [[nodiscard]] const NaniteVisibility& GetVisibility() const noexcept { return m_visibility; }
+    [[nodiscard]] const VirtualShadowMap& GetVirtualShadowMap() const noexcept { return m_vsm; }
 
     [[nodiscard]] DirectX::XMFLOAT3 GetBoundsCenter() const noexcept { return m_scene.GetBoundsCenter(); }
     [[nodiscard]] float GetBoundsRadius() const noexcept { return m_scene.GetBoundsRadius(); }
@@ -84,5 +94,6 @@ private:
     NaniteScene m_scene;
     NaniteCulling m_culling;
     NaniteVisibility m_visibility;
+    VirtualShadowMap m_vsm;
     bool m_initialized = false;
 };

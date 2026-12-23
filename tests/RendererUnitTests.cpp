@@ -6,6 +6,7 @@
 #include "SamplerManager.hpp"
 #include "SceneConstants.hpp"
 #include "SunAtmosphere.hpp"
+#include "VirtualShadowMap.hpp"
 
 #include <clusterlod.h>
 #include <meshoptimizer.h>
@@ -453,9 +454,16 @@ void TestProductionHdrPipeline() {
 void TestSceneConstantsAndEv100() {
     static_assert(sizeof(DirectionalLightData) == 32);
     static_assert(alignof(DirectionalLightData) == 16);
-    static_assert(sizeof(SceneConstantsData) == 304);
+    static_assert(sizeof(SceneConstantsData) == 320);
     static_assert(offsetof(SceneConstantsData, atmosphereScales) == 288);
+    static_assert(offsetof(SceneConstantsData, vsmCbvIndex) == 304);
+    static_assert(offsetof(SceneConstantsData, vsmFlags) == 316);
     static_assert((sizeof(SceneConstantsData) % 16) == 0);
+    static_assert(sizeof(VsmClipmapLevel) == 80);
+    static_assert(sizeof(VsmPhysicalPageMeta) == 16);
+    static_assert((sizeof(VsmFrameConstantsData) % 16) == 0);
+    static_assert(VirtualShadowMap::kVirtualSize == VirtualShadowMap::kPagesPerAxis * VirtualShadowMap::kPageSize);
+    static_assert(VirtualShadowMap::kTotalVirtualPages == VirtualShadowMap::kClipmapLevels * VirtualShadowMap::kPagesPerLevel);
     static_assert(sizeof(TransmittanceLutRootConstants) == 16 * sizeof(uint32_t));
     static_assert(sizeof(SkySunRootConstants) == 16 * sizeof(uint32_t));
     static_assert(SunAtmosphere::kTransmittanceLutWidth == 256);
@@ -548,6 +556,67 @@ void TestSceneConstantsAndEv100() {
         CHECK(cam.aperture == PhysicalCameraExposure::kDefaultAperture);
         CHECK(cam.shutterSpeed == PhysicalCameraExposure::kDefaultShutterSpeed);
         CHECK(cam.iso == PhysicalCameraExposure::kDefaultIso);
+    }
+
+    // Verify VSM clipmap page-shift & Reverse-Z depth invariance across camera translation
+    {
+        const auto dot3 = [](const DirectX::XMFLOAT3& a, const DirectX::XMFLOAT3& b) {
+            return a.x * b.x + a.y * b.y + a.z * b.z;
+        };
+        const auto norm3 = [&](const DirectX::XMFLOAT3& v) {
+            const float inv = 1.0f / std::sqrt(dot3(v, v));
+            return DirectX::XMFLOAT3{ v.x * inv, v.y * inv, v.z * inv };
+        };
+        const auto cross3 = [](const DirectX::XMFLOAT3& a, const DirectX::XMFLOAT3& b) {
+            return DirectX::XMFLOAT3{ a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+        };
+
+        const DirectX::XMFLOAT3 sunDir = norm3({ 0.45f, 0.80f, -0.40f });
+        const DirectX::XMFLOAT3 lf{ -sunDir.x, -sunDir.y, -sunDir.z };
+        const DirectX::XMFLOAT3 lr = norm3(cross3({ 0.0f, 1.0f, 0.0f }, lf));
+        const DirectX::XMFLOAT3 lu = norm3(cross3(lf, lr));
+        const DirectX::XMFLOAT3 sceneCenter{ 0.0f, 0.0f, 0.0f };
+        const float depthOriginZ = dot3(sceneCenter, lf);
+        const float depthHalfRange = 512.0f;
+        const float sz = -1.0f / (2.0f * depthHalfRange);
+        const float tz = (depthOriginZ + depthHalfRange) / (2.0f * depthHalfRange);
+
+        const float extent = VirtualShadowMap::kBaseClipmapExtent * 4.0f; // 32m
+        const float pageWorld = extent / static_cast<float>(VirtualShadowMap::kPagesPerAxis);
+        const float sx = 2.0f / extent;
+        const float sy = 2.0f / extent;
+
+        const DirectX::XMFLOAT3 camA{ 0.0f, 0.0f, 0.0f };
+        const DirectX::XMFLOAT3 camB{ 2.5f * lr.x - 1.3f * lu.x, 2.5f * lr.y - 1.3f * lu.y, 2.5f * lr.z - 1.3f * lu.z };
+
+        auto project = [&](const DirectX::XMFLOAT3& camPos, const DirectX::XMFLOAT3& wp, int32_t& ox, int32_t& oy, DirectX::XMFLOAT3& ndc) {
+            ox = static_cast<int32_t>(std::floor(dot3(camPos, lr) / pageWorld));
+            oy = static_cast<int32_t>(std::floor(dot3(camPos, lu) / pageWorld));
+            const float cx = static_cast<float>(ox) * pageWorld;
+            const float cy = static_cast<float>(oy) * pageWorld;
+            ndc.x = (dot3(wp, lr) - cx) * sx;
+            ndc.y = (dot3(wp, lu) - cy) * sy;
+            ndc.z = dot3(wp, lf) * sz + tz;
+        };
+
+        const DirectX::XMFLOAT3 pt{ 1.7f, 0.4f, -0.9f };
+        int32_t oxA = 0, oyA = 0, oxB = 0, oyB = 0;
+        DirectX::XMFLOAT3 ndcA{}, ndcB{};
+        project(camA, pt, oxA, oyA, ndcA);
+        project(camB, pt, oxB, oyB, ndcB);
+
+        // Reverse-Z depth must be identical regardless of camera position
+        CHECK(std::abs(ndcA.z - ndcB.z) < 1e-6f);
+
+        // Page shift formula: oldVx = newVx + deltaX, oldVy = newVy - deltaY (DX12 UV.y flip)
+        const int32_t dX = oxB - oxA;
+        const int32_t dY = oyB - oyA;
+        const int32_t vxA = static_cast<int32_t>(std::floor((ndcA.x * 0.5f + 0.5f) * VirtualShadowMap::kPagesPerAxis));
+        const int32_t vyA = static_cast<int32_t>(std::floor((0.5f - ndcA.y * 0.5f) * VirtualShadowMap::kPagesPerAxis));
+        const int32_t vxB = static_cast<int32_t>(std::floor((ndcB.x * 0.5f + 0.5f) * VirtualShadowMap::kPagesPerAxis));
+        const int32_t vyB = static_cast<int32_t>(std::floor((0.5f - ndcB.y * 0.5f) * VirtualShadowMap::kPagesPerAxis));
+        CHECK(vxB + dX == vxA);
+        CHECK(vyB - dY == vyA);
     }
 }
 

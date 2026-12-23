@@ -2,6 +2,7 @@
 
 #include "atmosphere_common.hlsli"
 #include "nanite_common.hlsli"
+#include "vsm_common.hlsli"
 
 float3 SafeNormalize3(float3 v, float3 fallback) {
     const float lenSq = dot(v, v);
@@ -92,10 +93,14 @@ float4 EvaluateNanitePbrSurface(
     uint pageId,
     uint rasterMode, // 0=HW Opaque, 1=HW AlphaMask, 2=SW Opaque, 3=AlphaBlend
     float reverseZDepth,
-    uint viewMode)
+    uint viewMode,
+    float2 screenPx)
 {
     if (viewMode == VIEW_MODE_MATERIAL_ID) {
         return float4(HashColor(materialIndex), 1.0f);
+    }
+    if (viewMode == VIEW_MODE_VSM_DEBUG) {
+        return float4(EvaluateVsmDebugColor(scene, worldPos), 1.0f);
     }
     if (viewMode == VIEW_MODE_DEPTH) {
         const float visDepth = pow(saturate(reverseZDepth), 0.35f);
@@ -169,6 +174,7 @@ float4 EvaluateNanitePbrSurface(
     }
 
     float3 n = SafeNormalize3(worldNormal, float3(0.0f, 1.0f, 0.0f));
+    float3 geoNormal = n;
     if ((mat.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u) {
         float2 rawXY = normalSample;
         if ((mat.flags & MATERIAL_FLAG_NORMAL_SNORM) == 0u) {
@@ -182,6 +188,7 @@ float4 EvaluateNanitePbrSurface(
     }
     if (!isFrontFace) {
         n = -n;
+        geoNormal = -geoNormal;
     }
 
     if (viewMode == VIEW_MODE_WORLD_NORMALS) {
@@ -277,7 +284,8 @@ float4 EvaluateNanitePbrSurface(
         lightDir.y,
         scene.sun.sunAngularRadius);
     const float3 sunIlluminance = scene.sun.sunIlluminanceLux * scene.sun.sunColor * sunTransmittance;
-    const float3 directLight = (diffuse + specular) * sunIlluminance * ndotl;
+    const float sunShadow = EvaluateVsmSunShadow(scene, worldPos, geoNormal, screenPx);
+    const float3 directLight = (diffuse + specular) * sunIlluminance * ndotl * sunShadow;
 
     const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f);
     const float3 groundAmbientNits = float3(1600.0f, 1800.0f, 2000.0f) * sunHeightFactor;

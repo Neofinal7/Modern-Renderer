@@ -22,4 +22,8 @@ struct SceneConstants {
     uint               transmittanceLutSrvIndex;
     uint               linearClampSamplerIndex;
     float4             atmosphereScales; // xyz = (rayleigh, mie, ozone), w = unused
+    uint               vsmCbvIndex;
+    uint               vsmPageTableSrvIndex;
+    uint               vsmPhysicalPoolSrvIndex;
+    uint               vsmFlags;
 };

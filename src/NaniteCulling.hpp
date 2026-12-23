@@ -23,6 +23,7 @@ struct NaniteRenderOptions {
     bool enableConeCull = true;
     bool enableHzbCull = true;
     bool enableSwRaster = true;
+    bool enableShadows = true;
     uint32_t viewMode = 0u;
 };
 

@@ -1,0 +1,149 @@
+#include "nanite_pbr.hlsli"
+#include "vsm_common.hlsli"
+
+cbuffer RootConstants : register(b0) {
+    uint vsmCbvIndex;
+    uint pagePoolSrvIndex;
+    uint pageTableSrvIndex;
+    uint clustersSrvIndex;
+    uint instancesSrvIndex;
+    uint drawQueueSrvIndex;
+    uint materialsSrvIndex;
+    uint pageTableUavOrSrvIndex;
+    uint physicalPoolUavIndex;
+    uint countersSrvIndex;
+    uint counterIndex;
+    uint reserved0;
+    uint4 reserved1;
+};
+
+struct VsmVertOut {
+    float4 position : SV_Position;
+#ifdef ALPHA_MASK
+    float2 uv0 : TEXCOORD0;
+    float2 uv1 : TEXCOORD1;
+    nointerpolation uint matIdx : MATERIAL_INDEX;
+#endif
+};
+
+struct VsmPrimOut {
+    nointerpolation uint level : CLIPMAP_LEVEL;
+    bool cull : SV_CullPrimitive;
+};
+
+[numthreads(128, 1, 1)]
+[outputtopology("triangle")]
+void VsmRasterMS(
+    uint3 gid : SV_GroupID,
+    uint gtid : SV_GroupThreadID,
+    out vertices VsmVertOut outVerts[NANITE_MAX_VERTS_PER_CLUSTER],
+    out primitives VsmPrimOut outPrims[NANITE_MAX_TRIS_PER_CLUSTER],
+    out indices uint3 outTris[NANITE_MAX_TRIS_PER_CLUSTER])
+{
+    ConstantBuffer<VsmFrameConstants> vsm = ResourceDescriptorHeap[vsmCbvIndex];
+    StructuredBuffer<uint> counters = ResourceDescriptorHeap[countersSrvIndex];
+    StructuredBuffer<VsmVisibleCluster> drawQueue = ResourceDescriptorHeap[drawQueueSrvIndex];
+    StructuredBuffer<NaniteCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
+    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+    StructuredBuffer<uint> pageTable = ResourceDescriptorHeap[pageTableSrvIndex];
+    ByteAddressBuffer pagePool = ResourceDescriptorHeap[pagePoolSrvIndex];
+
+    const uint qIdx = gid.y * 65535u + gid.x;
+    const uint count = min(counters[counterIndex], vsm.maxDrawClusters);
+    const uint safeQIdx = min(qIdx, max(count, 1u) - 1u);
+
+    const VsmVisibleCluster vc = drawQueue[safeQIdx];
+    const uint instIdx = vc.instAndLevel & 0x00FFFFFFu;
+    const uint level = vc.instAndLevel >> 24u;
+    const NaniteCluster cl = clusters[vc.clusterIndex];
+    const uint physPage = pageTable[cl.pageId];
+    const NaniteInstanceData inst = instances[instIdx];
+
+    const uint inRange = (qIdx < count && level < VSM_CLIPMAP_LEVELS) ? 1u : 0u;
+    const uint validPage = (physPage != NANITE_INVALID_PAGE_SLOT) ? 1u : 0u;
+    const uint validMask = inRange * validPage;
+    const uint vertCount = min(cl.countsAndDepth & 0xFFu, NANITE_MAX_VERTS_PER_CLUSTER) * validMask;
+    const uint triCount = min((cl.countsAndDepth >> 8u) & 0xFFu, NANITE_MAX_TRIS_PER_CLUSTER) * validMask;
+
+    SetMeshOutputCounts(vertCount, triCount);
+    if (validMask == 0u) {
+        return;
+    }
+
+    if (gtid < vertCount) {
+        const uint pageVertIdx = LoadClusterLocalVertexIndex(
+            pagePool, physPage, vsm.pageSizeBytes, cl.pageVertIdxByteOffset, gtid);
+        const Vertex v = LoadPageVertex(pagePool, physPage, vsm.pageSizeBytes, pageVertIdx);
+        const float3 localPos = UnpackPosition(v.posXY, v.posZAndFlags, inst.posOffset, inst.posScale);
+        const float4 worldPos = mul(float4(localPos, 1.0f), inst.worldMatrix);
+        const float4 clipPos = mul(worldPos, vsm.clipmaps[level].viewProj);
+
+        outVerts[gtid].position = clipPos;
+#ifdef ALPHA_MASK
+        outVerts[gtid].uv0 = v.uv0;
+        outVerts[gtid].uv1 = v.uv1;
+        outVerts[gtid].matIdx = inst.materialIndex;
+#endif
+    }
+
+    const bool flipWinding = (inst.flags & NANITE_INSTANCE_FLAG_FLIP_WINDING) != 0u;
+    if (gtid < triCount) {
+        const uint packedTri = LoadClusterPackedTriangle(
+            pagePool, physPage, vsm.pageSizeBytes, cl.pageTriByteOffset, gtid);
+        uint i0 = packedTri & 0xFFu;
+        uint i1 = (packedTri >> 8u) & 0xFFu;
+        uint i2 = (packedTri >> 16u) & 0xFFu;
+        if (flipWinding) {
+            const uint tmp = i1;
+            i1 = i2;
+            i2 = tmp;
+        }
+        outTris[gtid] = uint3(i0, i1, i2);
+        outPrims[gtid].level = level;
+        outPrims[gtid].cull = false; // No backface culling so thin walls/foliage never leak light
+    }
+}
+
+void VsmRasterPS(
+    VsmVertOut input,
+    nointerpolation uint level : CLIPMAP_LEVEL)
+{
+    if (level >= VSM_CLIPMAP_LEVELS) {
+        return;
+    }
+
+    const uint2 vPx = uint2(input.position.xy);
+    if (vPx.x >= VSM_VIRTUAL_SIZE || vPx.y >= VSM_VIRTUAL_SIZE) {
+        return;
+    }
+
+    StructuredBuffer<uint> vsmPageTable = ResourceDescriptorHeap[pageTableUavOrSrvIndex];
+    const uint2 vPage = vPx >> VSM_PAGE_SIZE_SHIFT;
+    const uint entry = vsmPageTable[level * VSM_PAGES_PER_LEVEL + vPage.y * VSM_PAGES_PER_AXIS + vPage.x];
+    if ((entry & VSM_PAGE_DIRTY) == 0u) {
+        return; // Preserve cached pages untouched
+    }
+
+#ifdef ALPHA_MASK
+    StructuredBuffer<MaterialData> materials = ResourceDescriptorHeap[materialsSrvIndex];
+    const MaterialData mat = materials[input.matIdx];
+    const float alpha = EvaluateAlphaTest(
+        mat,
+        input.uv0, ddx(input.uv0), ddy(input.uv0),
+        input.uv1, ddx(input.uv1), ddy(input.uv1));
+    if (alpha < mat.alphaCutoff) {
+        discard;
+    }
+#endif
+
+    const uint physIdx = entry & VSM_PAGE_PHYS_MASK;
+    const uint2 physOrigin = uint2(physIdx & (VSM_PHYS_PAGES_PER_AXIS - 1u), physIdx >> 5u) * VSM_PAGE_SIZE;
+    const uint2 physPx = physOrigin + (vPx & (VSM_PAGE_SIZE - 1u));
+
+    RWTexture2D<uint> physicalPool = ResourceDescriptorHeap[physicalPoolUavIndex];
+    const uint depthBits = asuint(saturate(input.position.z));
+    if (depthBits > physicalPool[physPx]) {
+        uint prev;
+        InterlockedMax(physicalPool[physPx], depthBits, prev);
+    }
+}

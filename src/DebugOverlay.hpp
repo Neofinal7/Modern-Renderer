@@ -54,6 +54,7 @@ enum class OverlayButtonId : uint8_t {
     AutoExpMinEvPlus,
     AutoExpMaxEvMinus,
     AutoExpMaxEvPlus,
+    ToggleShadows,
 };
 
 struct OverlayUiData {
@@ -65,6 +66,7 @@ struct OverlayUiData {
     bool cullingEnabled = true;
     bool hzbEnabled = true;
     bool swRasterEnabled = true;
+    bool shadowsEnabled = true;
     bool swRasterSupported = true;
     float errorThresholdPx = 1.0f;
     std::string viewModeName;
@@ -91,6 +93,7 @@ struct OverlayUiData {
     double cullMs = 0.0;
     double visRasterMs = 0.0;
     double hzbMs = 0.0;
+    double vsmMs = 0.0;
     double visShadeMs = 0.0;
     double skyMs = 0.0;
     double alphaBlendMs = 0.0;
@@ -114,6 +117,11 @@ struct OverlayUiData {
     uint32_t blendClusters = 0;
     uint32_t culledFrustumCone = 0;
     uint32_t culledHzb = 0;
+
+    bool vsmStatsValid = false;
+    uint32_t vsmReqPages = 0;
+    uint32_t vsmCachedHits = 0;
+    uint32_t vsmDirtyPages = 0;
 };
 
 // Renders a structured, interactive stats & controls HUD into an R8G8B8A8

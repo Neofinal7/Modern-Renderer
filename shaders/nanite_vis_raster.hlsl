@@ -544,5 +544,6 @@ float4 AlphaBlendPS(AlphaBlendVertOut input, bool isFrontFace : SV_IsFrontFace) 
         input.pageId,
         3u, // AlphaBlend tag
         input.position.z,
-        viewMode);
+        viewMode,
+        input.position.xy);
 }

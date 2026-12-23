@@ -1,0 +1,244 @@
+#pragma once
+
+#include "SceneConstants.hpp"
+
+#include <D3D12MemAlloc.h>
+#include <DirectXMath.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <cstdint>
+
+class Camera;
+class DepthBuffer;
+class Dx12Context;
+class NaniteScene;
+
+struct alignas(16) VsmClipmapLevel {
+    DirectX::XMFLOAT4X4 viewProj;
+    float worldExtent = 8.0f;
+    float texelWorldSize = 8.0f / 4096.0f;
+    int32_t deltaPageX = 0;
+    int32_t deltaPageY = 0;
+};
+static_assert(sizeof(VsmClipmapLevel) == 80, "VsmClipmapLevel must be 80 bytes.");
+
+struct alignas(16) VsmFrameConstantsData {
+    std::array<VsmClipmapLevel, 8> clipmaps{};
+    DirectX::XMFLOAT4 lightRight{ 1.0f, 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT4 lightUp{ 0.0f, 1.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT4 lightForward{ 0.0f, 0.0f, 1.0f, 0.0f };
+    DirectX::XMFLOAT4 cameraPos{ 0.0f, 0.0f, 0.0f, 1.0f };
+    float depthOriginZ = 0.0f;
+    float depthHalfRange = 512.0f;
+    float pixelFootprintScale = 0.002f;
+    float shadowErrorThresholdPx = 1.5f;
+    uint32_t screenWidth = 0;
+    uint32_t screenHeight = 0;
+    uint32_t frameId = 1;
+    uint32_t invalidateAll = 1;
+    uint32_t instanceCount = 0;
+    uint32_t pageSizeBytes = 0;
+    uint32_t maxBvhQueue = 0;
+    uint32_t maxCandidateGroups = 0;
+    uint32_t maxDrawClusters = 0;
+    uint32_t pad[3]{};
+};
+static_assert((sizeof(VsmFrameConstantsData) % 16) == 0, "VsmFrameConstantsData must be 16-byte aligned.");
+
+struct VsmPhysicalPageMeta {
+    uint32_t ownerVirtualIdx = 0;
+    uint32_t stillBoundFrame = 0;
+    uint32_t lastUsedFrame = 0;
+    uint32_t pad = 0;
+};
+static_assert(sizeof(VsmPhysicalPageMeta) == 16, "VsmPhysicalPageMeta must be 16 bytes.");
+
+struct VsmPageOrigin {
+    int32_t x = 0;
+    int32_t y = 0;
+};
+
+struct VsmStats {
+    uint32_t requestedPages = 0;
+    uint32_t cachedHits = 0;
+    uint32_t dirtyPages = 0;
+    uint32_t opaqueClusters = 0;
+    uint32_t maskClusters = 0;
+    bool valid = false;
+};
+
+class VirtualShadowMap final {
+public:
+    static constexpr uint32_t kPageSize = 128u;
+    static constexpr uint32_t kPagesPerAxis = 32u;
+    static constexpr uint32_t kPagesPerLevel = 1024u;
+    static constexpr uint32_t kVirtualSize = kPagesPerAxis * kPageSize; // 4096
+    static constexpr uint32_t kClipmapLevels = 8u;
+    static constexpr uint32_t kTotalVirtualPages = kClipmapLevels * kPagesPerLevel; // 8192
+    static constexpr uint32_t kPhysPagesPerAxis = 32u;
+    static constexpr uint32_t kMaxPhysicalPages = kPhysPagesPerAxis * kPhysPagesPerAxis; // 1024
+    static constexpr uint32_t kPhysicalPoolSize = kPhysPagesPerAxis * kPageSize; // 4096
+    static constexpr uint32_t kFrameCount = 3u; // matches Dx12Context::kBackBufferCount
+    static constexpr uint32_t kMaxBvhQueueCapacity = 512u * 1024u;
+    static constexpr uint32_t kMaxCandidateGroupCapacity = 512u * 1024u;
+    static constexpr uint32_t kMaxDrawClusterCapacity = 512u * 1024u;
+    static constexpr uint32_t kCounterCount = 16u;
+    static constexpr float kBaseClipmapExtent = 8.0f; // level 0 = 8m (1.95mm/texel)
+    static constexpr uint32_t kFlagEnabled = 1u << 0u;
+
+    VirtualShadowMap() = default;
+    ~VirtualShadowMap();
+
+    VirtualShadowMap(const VirtualShadowMap&) = delete;
+    VirtualShadowMap& operator=(const VirtualShadowMap&) = delete;
+    VirtualShadowMap(VirtualShadowMap&&) = delete;
+    VirtualShadowMap& operator=(VirtualShadowMap&&) = delete;
+
+    [[nodiscard]] bool Initialize(Dx12Context& dx12);
+    void Shutdown(Dx12Context& dx12);
+
+    // Call after frame fence for `backBufferIndex` completes and BEFORE SceneConstants::Update.
+    [[nodiscard]] VsmSceneBindings BeginFrame(
+        uint32_t backBufferIndex,
+        const Camera& camera,
+        const SunLightSettings& sunSettings,
+        const NaniteScene& scene,
+        uint32_t screenWidth,
+        uint32_t screenHeight,
+        bool enableShadows);
+
+    // Records VSM page marking, allocation, cache clearing, culling, and UAV-only rasterization.
+    // Expects `depthBuffer` in SHADER_RESOURCE layout with valid resolved depth.
+    // Leaves `m_physicalPool` and `m_pageTableBuffers[curr]` in SHADER_RESOURCE layout for shading.
+    void Execute(
+        ID3D12GraphicsCommandList10* commandList,
+        ID3D12RootSignature* rootSignature,
+        uint32_t sceneCbvIndex,
+        uint32_t depthSrvIndex,
+        const NaniteScene& scene,
+        bool enableShadows);
+
+    void RecordStatsReadback(ID3D12GraphicsCommandList10* commandList, uint32_t backBufferIndex);
+    [[nodiscard]] const VsmStats& GetLastStats() const noexcept { return m_lastStats; }
+
+    // CPU-testable clipmap ortho Reverse-Z projection builder.
+    static void BuildClipmapLevels(
+        const DirectX::XMFLOAT3& sunDir,
+        const DirectX::XMFLOAT3& cameraPos,
+        const DirectX::XMFLOAT3& sceneCenter,
+        float sceneRadius,
+        const std::array<VsmPageOrigin, kClipmapLevels>& prevOrigins,
+        bool hasPrevOrigins,
+        std::array<VsmClipmapLevel, kClipmapLevels>& outLevels,
+        std::array<VsmPageOrigin, kClipmapLevels>& outNewOrigins,
+        DirectX::XMFLOAT3& outLightRight,
+        DirectX::XMFLOAT3& outLightUp,
+        DirectX::XMFLOAT3& outLightForward,
+        float& outDepthOriginZ,
+        float& outDepthHalfRange) noexcept;
+
+private:
+    struct GpuBuffer {
+        Microsoft::WRL::ComPtr<D3D12MA::Allocation> allocation;
+        uint32_t srvIndex = UINT32_MAX;
+        uint32_t uavIndex = UINT32_MAX;
+        D3D12_BARRIER_SYNC sync = D3D12_BARRIER_SYNC_NONE;
+        D3D12_BARRIER_ACCESS access = D3D12_BARRIER_ACCESS_NO_ACCESS;
+    };
+
+    [[nodiscard]] bool CreateResources(Dx12Context& dx12);
+    [[nodiscard]] bool CreatePipelines(Dx12Context& dx12);
+    [[nodiscard]] bool CreateBuffer(
+        Dx12Context& dx12,
+        GpuBuffer& outBuf,
+        uint64_t numElements,
+        uint32_t strideBytes,
+        bool createSrv,
+        bool createUav,
+        const wchar_t* debugName);
+    void ReleaseBuffer(Dx12Context& dx12, GpuBuffer& buf);
+
+    void TransitionBuffer(
+        ID3D12GraphicsCommandList10* commandList,
+        GpuBuffer& buf,
+        D3D12_BARRIER_SYNC syncAfter,
+        D3D12_BARRIER_ACCESS accessAfter,
+        bool forceBarrier = false);
+
+    void TransitionPhysicalPool(
+        ID3D12GraphicsCommandList10* commandList,
+        D3D12_BARRIER_LAYOUT layoutAfter,
+        D3D12_BARRIER_SYNC syncAfter,
+        D3D12_BARRIER_ACCESS accessAfter,
+        bool forceBarrier = false);
+
+    // Pipelines
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_clearCountersPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_cacheShiftPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_markPagesPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildFreeListPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_assignPagesPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildClearIndPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_clearDirtyPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildDirtyMaskPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_instanceCullPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_bvhTraversePso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_groupCutPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildIndirectPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_rasterOpaquePso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_rasterMaskPso;
+
+    Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_dispatchCmdSig;
+    Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_dispatchMeshCmdSig;
+
+    // Physical page pool (4096x4096 R32_UINT, Reverse-Z depth bits)
+    Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_physicalPoolAlloc;
+    uint32_t m_physicalPoolSrvIndex = UINT32_MAX;
+    uint32_t m_physicalPoolUavIndex = UINT32_MAX;
+    D3D12_BARRIER_LAYOUT m_physicalPoolLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+    D3D12_BARRIER_SYNC m_physicalPoolSync = D3D12_BARRIER_SYNC_NONE;
+    D3D12_BARRIER_ACCESS m_physicalPoolAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
+
+    // Page table double-buffer & metadata
+    GpuBuffer m_pageTableBuffers[2];
+    GpuBuffer m_physMetaBuffer;
+    GpuBuffer m_freeListBuffer;
+    GpuBuffer m_evictListBuffer;
+    GpuBuffer m_dirtyPagesBuffer;
+    GpuBuffer m_dirtyRowMasksBuffer;
+    GpuBuffer m_levelDirtyFlagsBuffer;
+
+    // Culling queues & indirect buffers
+    GpuBuffer m_bvhQueueA;
+    GpuBuffer m_bvhQueueB;
+    GpuBuffer m_candidateGroups;
+    GpuBuffer m_opaqueDrawQueue;
+    GpuBuffer m_alphaMaskDrawQueue;
+    GpuBuffer m_countersBuffer;
+    GpuBuffer m_indirectArgsBuffer;
+
+    // Per-frame constants & readback telemetry
+    std::array<Microsoft::WRL::ComPtr<D3D12MA::Allocation>, kFrameCount> m_frameConstantsAlloc{};
+    std::array<uint8_t*, kFrameCount> m_frameConstantsMapped{};
+    std::array<uint32_t, kFrameCount> m_frameConstantsCbvIndices{ UINT32_MAX, UINT32_MAX, UINT32_MAX };
+    uint32_t m_currentCbvIndex = UINT32_MAX;
+
+    std::array<Microsoft::WRL::ComPtr<D3D12MA::Allocation>, kFrameCount> m_statsReadbackAlloc{};
+    std::array<uint8_t*, kFrameCount> m_statsReadbackMapped{};
+    std::array<bool, kFrameCount> m_statsReadbackValid{};
+    std::array<bool, kFrameCount> m_statsReadbackUsedOnce{};
+    VsmStats m_lastStats{};
+
+    uint32_t m_currPageTableIdx = 0;
+    uint32_t m_frameId = 0;
+    uint32_t m_screenWidth = 0;
+    uint32_t m_screenHeight = 0;
+    std::array<VsmPageOrigin, kClipmapLevels> m_prevOrigins{};
+    DirectX::XMFLOAT3 m_prevSunDir{ 0.0f, 1.0f, 0.0f };
+    bool m_hasPrevState = false;
+    bool m_lastFrameEnabled = false;
+    bool m_executedThisFrame = false;
+    bool m_initialized = false;
+};

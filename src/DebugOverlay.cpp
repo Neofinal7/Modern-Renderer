@@ -495,6 +495,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     std::snprintf(minEvBuf, sizeof(minEvBuf), "MinEV:%.1f", data.autoExpMinEv100);
     char maxEvBuf[32];
     std::snprintf(maxEvBuf, sizeof(maxEvBuf), "MaxEV:%.1f", data.autoExpMaxEv100);
+    const char* shadowsText = data.shadowsEnabled ? "Shadows: ON" : "Shadows: OFF";
 
     constexpr int32_t kBtnH = 26;
     constexpr int32_t kGap = 6;
@@ -532,7 +533,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     int32_t row4W = kPadX;
     row4W += 26 + 6 + measureTextWidth(false, minEvBuf) + 6 + 26 + 10;
     row4W += 26 + 6 + measureTextWidth(false, maxEvBuf) + 6 + 26 + 12;
-    row4W += measureTextWidth(false, "(Auto-Exp EV100 Range)");
+    row4W += std::max(106, measureTextWidth(true, shadowsText) + 18) + 10;
     row4W += kPadX;
 
     panelW = std::clamp(std::max({ rowW, row2W, row3W, row4W }), kMinPanelW, static_cast<int32_t>(kWidth));
@@ -668,7 +669,14 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     drawTextAt(ebx, y + 5, kColValue, false, "%s", maxEvBuf);
     ebx += measureTextWidth(false, maxEvBuf) + 6;
     ebx += drawButton(OverlayButtonId::AutoExpMaxEvPlus, ebx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "+") + 12;
-    drawTextAt(ebx, y + 5, data.autoExposureEnabled ? kColLabel : kColMuted, false, "(Auto-Exp EV100 Range)");
+    if (data.isNanite) {
+        drawButton(
+            OverlayButtonId::ToggleShadows, ebx, y, 106, kBtnH,
+            data.shadowsEnabled ? onFill : offFill,
+            data.shadowsEnabled ? onBorder : offBorder,
+            data.shadowsEnabled ? onText : offText,
+            shadowsText);
+    }
 
     y += kBtnH + 8;
     drawRule(y);
@@ -698,8 +706,8 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
 
             drawTextAt(kPadX, y, kColLabel, false, "HZB Build:       ");
             drawTextAt(kPadX + 168, y, kColValue, false, "%5.2f ms", data.hzbMs);
-            drawTextAt(col2X, y, kColLabel, false, "Tonemap + UI:    ");
-            drawTextAt(col2X + 168, y, kColValue, false, "%5.2f ms", data.postProcessMs + data.overlayMs);
+            drawTextAt(col2X, y, kColLabel, false, "VSM / TM + UI:   ");
+            drawTextAt(col2X + 168, y, kColValue, false, "%4.2f / %.2f ms", data.vsmMs, data.postProcessMs + data.overlayMs);
             y += 20;
         } else {
             drawTextAt(kPadX, y, kColLabel, false, "LOD0 Opaque+Mask:");
@@ -749,6 +757,13 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
                 data.blendClusters,
                 data.culledFrustumCone,
                 data.culledHzb);
+            y += 18;
+        }
+        if (data.vsmStatsValid) {
+            drawTextAt(
+                kPadX, y, kColLabel, false,
+                "VSM:   req %u pages | cache hit %u | dirty rendered %u / 1024",
+                data.vsmReqPages, data.vsmCachedHits, data.vsmDirtyPages);
             y += 20;
         }
     } else {
@@ -767,7 +782,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     // 5. Footer Hint
     drawTextAt(
         kPadX, y, kColMuted, false,
-        "[T] TM [X] Auto [B] Bloom [,/.] EV [F2/F3] MinEV [F4/F5] MaxEV [Bksp] Reset [V] Hide");
+        "[G] Shadows [T] TM [X] Auto [B] Bloom [M] View [F2-F5] EV Range [Bksp] Reset [V] Hide");
     y += 20;
 
     m_panelWidth = static_cast<uint32_t>(panelW);

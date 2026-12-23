@@ -34,8 +34,12 @@ struct alignas(16) SceneConstantsData {
     uint32_t transmittanceLutSrvIndex;
     uint32_t linearClampSamplerIndex;
     DirectX::XMFLOAT4 atmosphereScales;
+    uint32_t vsmCbvIndex;
+    uint32_t vsmPageTableSrvIndex;
+    uint32_t vsmPhysicalPoolSrvIndex;
+    uint32_t vsmFlags;
 };
-static_assert(sizeof(SceneConstantsData) == 304, "SceneConstantsData must be 304 bytes.");
+static_assert(sizeof(SceneConstantsData) == 320, "SceneConstantsData must be 320 bytes.");
 static_assert((sizeof(SceneConstantsData) % 16) == 0, "SceneConstantsData must remain 16-byte aligned.");
 static_assert(offsetof(SceneConstantsData, viewProj) == 0);
 static_assert(offsetof(SceneConstantsData, invViewProj) == 64);
@@ -47,6 +51,17 @@ static_assert(offsetof(SceneConstantsData, ev100) == 276);
 static_assert(offsetof(SceneConstantsData, transmittanceLutSrvIndex) == 280);
 static_assert(offsetof(SceneConstantsData, linearClampSamplerIndex) == 284);
 static_assert(offsetof(SceneConstantsData, atmosphereScales) == 288);
+static_assert(offsetof(SceneConstantsData, vsmCbvIndex) == 304);
+static_assert(offsetof(SceneConstantsData, vsmPageTableSrvIndex) == 308);
+static_assert(offsetof(SceneConstantsData, vsmPhysicalPoolSrvIndex) == 312);
+static_assert(offsetof(SceneConstantsData, vsmFlags) == 316);
+
+struct VsmSceneBindings {
+    uint32_t cbvIndex = UINT32_MAX;
+    uint32_t pageTableSrvIndex = UINT32_MAX;
+    uint32_t physicalPoolSrvIndex = UINT32_MAX;
+    uint32_t flags = 0u;
+};
 
 struct PhysicalCameraExposure {
     static constexpr float kDefaultAperture = 16.0f;             // f-stop (Sunny 16 default)
@@ -200,7 +215,8 @@ public:
         const PhysicalCameraExposure& cameraExposure = {},
         uint32_t transmittanceLutSrvIndex = UINT32_MAX,
         uint32_t linearClampSamplerIndex = 1,
-        const DirectX::XMFLOAT3& atmosphereScales = { 1.0f, 1.0f, 1.0f }) noexcept;
+        const DirectX::XMFLOAT3& atmosphereScales = { 1.0f, 1.0f, 1.0f },
+        const VsmSceneBindings& vsmBindings = {}) noexcept;
 
     [[nodiscard]] uint32_t GetBindlessCbvIndex(uint32_t bufferIndex) const noexcept {
         return m_cbvIndices[bufferIndex % kBufferCount];

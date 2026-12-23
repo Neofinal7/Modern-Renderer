@@ -202,7 +202,8 @@ void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
                 cl.pageId,
                 rasterMode,
                 revZ,
-                viewMode);
+                viewMode,
+                float2(px));
             break;
         }
     }

@@ -39,6 +39,11 @@ bool NanitePipeline::Initialize(
         return false;
     }
 
+    if (!m_vsm.Initialize(dx12)) {
+        Shutdown(dx12);
+        return false;
+    }
+
     std::fprintf(
         stderr,
         "[NANITE] Pipeline ready (%ux%u, SW Raster: %s).\n",
@@ -68,10 +73,25 @@ bool NanitePipeline::Resize(
 }
 
 void NanitePipeline::Shutdown(Dx12Context& dx12) {
+    m_vsm.Shutdown(dx12);
     m_visibility.Shutdown(dx12);
     m_culling.Shutdown(dx12);
     m_scene.Shutdown(dx12);
     m_initialized = false;
+}
+
+VsmSceneBindings NanitePipeline::BeginVsmFrame(
+    uint32_t backBufferIndex,
+    const Camera& camera,
+    const SunLightSettings& sunSettings,
+    uint32_t screenWidth,
+    uint32_t screenHeight,
+    bool enableShadows) {
+    if (!m_initialized) {
+        return VsmSceneBindings{};
+    }
+    return m_vsm.BeginFrame(
+        backBufferIndex, camera, sunSettings, m_scene, screenWidth, screenHeight, enableShadows);
 }
 
 void NanitePipeline::PrepareFrame(
@@ -168,6 +188,20 @@ void NanitePipeline::RenderVisibilityAndShade(
         options.enableSwRaster);
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterHzbFinal);
 
+    // Virtual Shadow Maps (page mark, cache shift/alloc, dirty clear, culling, UAV-only raster)
+    if (options.enableShadows) {
+        depthBuffer.TransitionToShaderRead(commandList);
+        m_vsm.Execute(
+            commandList,
+            rootSignature,
+            sceneCbvIndex,
+            m_visibility.GetDepthSrvIndex(),
+            m_scene,
+            true);
+        depthBuffer.TransitionToDepthWrite(commandList);
+    }
+    profiler.Timestamp(commandList, GpuProfiler::SlotAfterVsm);
+
     // Wave-scalarized Visibility Buffer shading with analytical barycentric gradients
     m_visibility.ShadeVisibilityBuffer(
         commandList,
@@ -212,5 +246,6 @@ void NanitePipeline::EndFrame(
     }
 
     m_culling.EndFrame(commandList, backBufferIndex, camera);
+    m_vsm.RecordStatsReadback(commandList, backBufferIndex);
     m_scene.RecordRequestReadback(commandList, backBufferIndex);
 }
