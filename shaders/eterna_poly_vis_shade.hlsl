@@ -1,8 +1,8 @@
-#include "nanite_pbr.hlsli"
+#include "eterna_poly_pbr.hlsli"
 
 cbuffer RootConstants : register(b0) {
     uint sceneCbvIndex;
-    uint naniteCbvIndex;
+    uint eternaPolyCbvIndex;
     uint pagePoolSrvIndex;
     uint pageTableSrvIndex;
     uint clustersSrvIndex;
@@ -34,11 +34,11 @@ float Cross2D(float2 a, float2 b) {
 // -----------------------------------------------------------------------------
 // Wave-Scalarized Compute Visibility Buffer Shading with Exact Barycentric DDX/DDY
 // Compile with -DVIS_SHADE_LIT_ONLY=1 for the production Lit fast-path PSO that
-// dead-strips all debug view modes and runs VSM + PBR BRDF converged across the wave.
+// dead-strips all debug view modes and runs EternaShadow + PBR BRDF converged across the wave.
 // -----------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
 void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     if (dtid.x >= fc.screenWidth || dtid.y >= fc.screenHeight) {
         return;
     }
@@ -75,23 +75,23 @@ void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
         visSlot = WaveReadLaneFirst(visSlot);
     }
 
-    StructuredBuffer<NaniteVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
-    StructuredBuffer<NaniteCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
-    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+    StructuredBuffer<EternaPolyVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
+    StructuredBuffer<EternaPolyCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
+    StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
     StructuredBuffer<uint> pageTable = ResourceDescriptorHeap[pageTableSrvIndex];
     ByteAddressBuffer pagePool = ResourceDescriptorHeap[pagePoolSrvIndex];
     StructuredBuffer<MaterialData> materials = ResourceDescriptorHeap[materialsSrvIndex];
     ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
 
-    const NaniteVisibleCluster vc = visibleClusters[visSlot];
-    const NaniteCluster cl = clusters[vc.clusterIndex];
+    const EternaPolyVisibleCluster vc = visibleClusters[visSlot];
+    const EternaPolyCluster cl = clusters[vc.clusterIndex];
     const uint physPage = pageTable[cl.pageId];
-    if (physPage == NANITE_INVALID_PAGE_SLOT) {
+    if (physPage == ETERNA_POLY_INVALID_PAGE_SLOT) {
         hdrOut[px] = float4(1.0f, 0.0f, 1.0f, 1.0f);
         return;
     }
 
-    const NaniteInstanceData inst = instances[vc.instanceIndex];
+    const EternaPolyInstanceData inst = instances[vc.instanceIndex];
 
 #ifndef VIS_SHADE_LIT_ONLY
     const uint rasterMode = (visId >> 30u) & 0x3u;
@@ -139,7 +139,7 @@ void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
     uint i0 = packedTri & 0xFFu;
     uint i1 = (packedTri >> 8u) & 0xFFu;
     uint i2 = (packedTri >> 16u) & 0xFFu;
-    if ((inst.flags & NANITE_INSTANCE_FLAG_FLIP_WINDING) != 0u) {
+    if ((inst.flags & ETERNA_POLY_INSTANCE_FLAG_FLIP_WINDING) != 0u) {
         const uint tmp = i1;
         i1 = i2;
         i2 = tmp;
@@ -239,7 +239,7 @@ void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
     const bool isFrontFace = (dot(geomNormal, worldPos - fc.cameraPos.xyz) <= 0.0f);
 
     // Wave-scalarize ONLY MaterialData fetches, bindless texture sampling, and normal unpacking.
-    // Compact surface properties stay live so VSM + PBR BRDF execute fully converged across the wave!
+    // Compact surface properties stay live so EternaShadow + PBR BRDF execute fully converged across the wave!
     float3 resolvedDiffuseBase = float3(0.0f, 0.0f, 0.0f);
     float3 resolvedF0 = float3(0.04f, 0.04f, 0.04f);
     float  resolvedF90 = 1.0f;
@@ -372,7 +372,7 @@ void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
     float sunSin, sunCos;
     ComputeWaveUniformSunData(scene, lightDir, sunIlluminance, sunSin, sunCos);
 
-    const float3 litRgb = EvaluateNanitePbrLitConverged(
+    const float3 litRgb = EvaluateEternaPolyPbrLitConverged(
         scene,
         resolvedDiffuseBase,
         resolvedF0,
@@ -457,8 +457,8 @@ void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
         hdrOut[px] = float4(lerp(float3(0.18f, 0.22f, 0.28f), float3(frac(uv0.x), frac(uv0.y), 0.85f), 0.7f + 0.3f * pat), 1.0f);
         return;
     }
-    if (activeViewMode == VIEW_MODE_VSM_DEBUG) {
-        hdrOut[px] = float4(EvaluateVsmDebugColor(scene, worldPos), 1.0f);
+    if (activeViewMode == VIEW_MODE_ETERNA_SHADOW_DEBUG) {
+        hdrOut[px] = float4(EvaluateEternaShadowDebugColor(scene, worldPos), 1.0f);
         return;
     }
 
@@ -470,7 +470,7 @@ void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
         const uint firstMat = WaveReadLaneFirst(matIdx);
         if (matIdx == firstMat) {
             const MaterialData mat = materials[firstMat];
-            shaded = EvaluateNanitePbrSurfaceScalar(
+            shaded = EvaluateEternaPolyPbrSurfaceScalar(
                 scene,
                 mat,
                 worldPos,

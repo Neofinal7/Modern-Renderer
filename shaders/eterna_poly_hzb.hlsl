@@ -1,4 +1,4 @@
-#include "nanite_common.hlsli"
+#include "eterna_poly_common.hlsli"
 
 cbuffer RootConstants : register(b0) {
     uint r0;

@@ -34,10 +34,10 @@ struct alignas(16) SceneConstantsData {
     uint32_t transmittanceLutSrvIndex;
     uint32_t linearClampSamplerIndex;
     DirectX::XMFLOAT4 atmosphereScales;
-    uint32_t vsmCbvIndex;
-    uint32_t vsmPageTableSrvIndex;
-    uint32_t vsmPhysicalPoolSrvIndex;
-    uint32_t vsmFlags;
+    uint32_t eternaShadowCbvIndex;
+    uint32_t eternaShadowPageTableSrvIndex;
+    uint32_t eternaShadowPhysicalPoolSrvIndex;
+    uint32_t eternaShadowFlags;
 };
 static_assert(sizeof(SceneConstantsData) == 320, "SceneConstantsData must be 320 bytes.");
 static_assert((sizeof(SceneConstantsData) % 16) == 0, "SceneConstantsData must remain 16-byte aligned.");
@@ -51,12 +51,12 @@ static_assert(offsetof(SceneConstantsData, ev100) == 276);
 static_assert(offsetof(SceneConstantsData, transmittanceLutSrvIndex) == 280);
 static_assert(offsetof(SceneConstantsData, linearClampSamplerIndex) == 284);
 static_assert(offsetof(SceneConstantsData, atmosphereScales) == 288);
-static_assert(offsetof(SceneConstantsData, vsmCbvIndex) == 304);
-static_assert(offsetof(SceneConstantsData, vsmPageTableSrvIndex) == 308);
-static_assert(offsetof(SceneConstantsData, vsmPhysicalPoolSrvIndex) == 312);
-static_assert(offsetof(SceneConstantsData, vsmFlags) == 316);
+static_assert(offsetof(SceneConstantsData, eternaShadowCbvIndex) == 304);
+static_assert(offsetof(SceneConstantsData, eternaShadowPageTableSrvIndex) == 308);
+static_assert(offsetof(SceneConstantsData, eternaShadowPhysicalPoolSrvIndex) == 312);
+static_assert(offsetof(SceneConstantsData, eternaShadowFlags) == 316);
 
-struct VsmSceneBindings {
+struct EternaShadowSceneBindings {
     uint32_t cbvIndex = UINT32_MAX;
     uint32_t pageTableSrvIndex = UINT32_MAX;
     uint32_t physicalPoolSrvIndex = UINT32_MAX;
@@ -216,7 +216,7 @@ public:
         uint32_t transmittanceLutSrvIndex = UINT32_MAX,
         uint32_t linearClampSamplerIndex = 1,
         const DirectX::XMFLOAT3& atmosphereScales = { 1.0f, 1.0f, 1.0f },
-        const VsmSceneBindings& vsmBindings = {}) noexcept;
+        const EternaShadowSceneBindings& eternaShadowBindings = {}) noexcept;
 
     [[nodiscard]] uint32_t GetBindlessCbvIndex(uint32_t bufferIndex) const noexcept {
         return m_cbvIndices[bufferIndex % kBufferCount];

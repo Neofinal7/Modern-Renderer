@@ -2,7 +2,7 @@
 
 #include "LoadingScreen.hpp"
 #include "MeshletScene.hpp"
-#include "NaniteTypes.hpp"
+#include "EternaPolyTypes.hpp"
 
 #include <D3D12MemAlloc.h>
 #include <DirectXMath.h>
@@ -16,14 +16,14 @@
 
 class Dx12Context;
 
-struct NaniteSceneBuildOptions {
+struct EternaPolySceneBuildOptions {
     uint32_t vramBudgetMb = 256u;
     uint32_t proceduralSubdivisions = 6u; // ~81,920 tris default procedural sphere
     uint32_t stressGridSize = 1u;         // NxN scene grid cloning for multi-million tri benchmarks
     bool streamOnDemand = false;          // false = pre-warm pool up to budget; true = pin root pages only & stream
 };
 
-struct NaniteStreamingStats {
+struct EternaPolyStreamingStats {
     uint32_t residentPages = 0;
     uint32_t pinnedPages = 0;
     uint32_t totalPages = 0;
@@ -34,23 +34,23 @@ struct NaniteStreamingStats {
     uint64_t residentBytes = 0;
 };
 
-class NaniteScene final {
+class EternaPolyScene final {
 public:
     static constexpr uint32_t kReadbackFrames = 3u; // must match Dx12Context::kBackBufferCount
     static constexpr uint32_t kMaxPageUploadsPerFrame = 24u;
 
-    NaniteScene() = default;
-    ~NaniteScene();
+    EternaPolyScene() = default;
+    ~EternaPolyScene();
 
-    NaniteScene(const NaniteScene&) = delete;
-    NaniteScene& operator=(const NaniteScene&) = delete;
-    NaniteScene(NaniteScene&&) = delete;
-    NaniteScene& operator=(NaniteScene&&) = delete;
+    EternaPolyScene(const EternaPolyScene&) = delete;
+    EternaPolyScene& operator=(const EternaPolyScene&) = delete;
+    EternaPolyScene(EternaPolyScene&&) = delete;
+    EternaPolyScene& operator=(EternaPolyScene&&) = delete;
 
     [[nodiscard]] bool Initialize(
         Dx12Context& dx12,
         const std::filesystem::path& scenePath = {},
-        const NaniteSceneBuildOptions& options = {},
+        const EternaPolySceneBuildOptions& options = {},
         const LoadingProgressFn& onProgress = {});
     void Shutdown(Dx12Context& dx12);
 
@@ -66,12 +66,12 @@ public:
 
     // CPU-testable DAG / Page invariants
     struct BuiltSceneData {
-        std::vector<NanitePrimitiveInfo> primInfos;
-        std::vector<NaniteBvhNode> bvhNodes;
-        std::vector<NaniteGroup> groups;
-        std::vector<NaniteCluster> clusters;
+        std::vector<EternaPolyPrimitiveInfo> primInfos;
+        std::vector<EternaPolyBvhNode> bvhNodes;
+        std::vector<EternaPolyGroup> groups;
+        std::vector<EternaPolyCluster> clusters;
         std::vector<MaterialData> materials;
-        std::vector<NaniteInstanceData> instances;
+        std::vector<EternaPolyInstanceData> instances;
         std::vector<std::vector<uint8_t>> pagePayloads;
         std::vector<std::vector<uint32_t>> pageGroups;       // per page: global group indices
         std::vector<std::vector<uint32_t>> pageParentPages;  // per page: unique parent page dependencies
@@ -88,7 +88,7 @@ public:
         uint64_t totalInstancedTriangles = 0;
     };
 
-    [[nodiscard]] static bool BuildNaniteSceneData(
+    [[nodiscard]] static bool BuildEternaPolySceneData(
         const MeshletScene::CpuSceneData& cpuScene,
         uint32_t stressGridSize,
         BuiltSceneData& outData);
@@ -107,7 +107,7 @@ public:
     [[nodiscard]] uint32_t GetTotalPages() const noexcept { return m_totalPages; }
     [[nodiscard]] uint64_t GetSourceUniqueTriangles() const noexcept { return m_sourceUniqueTriangles; }
     [[nodiscard]] uint64_t GetTotalInstancedTriangles() const noexcept { return m_totalInstancedTriangles; }
-    [[nodiscard]] const NaniteStreamingStats& GetStreamingStats() const noexcept { return m_streamingStats; }
+    [[nodiscard]] const EternaPolyStreamingStats& GetStreamingStats() const noexcept { return m_streamingStats; }
 
     [[nodiscard]] uint32_t GetPrimInfoSrvIndex() const noexcept { return m_primInfoBuffer.srvIndex; }
     [[nodiscard]] uint32_t GetBvhNodesSrvIndex() const noexcept { return m_bvhNodesBuffer.srvIndex; }
@@ -145,7 +145,7 @@ private:
     [[nodiscard]] bool CreateAndUploadBuffers(
         Dx12Context& dx12,
         BuiltSceneData&& builtData,
-        const NaniteSceneBuildOptions& options);
+        const EternaPolySceneBuildOptions& options);
 
     void RecomputeGroupResidencyForPages(
         const std::vector<uint32_t>& affectedPages,
@@ -191,7 +191,7 @@ private:
     std::vector<std::vector<uint32_t>> m_groupParents;
     std::vector<bool> m_pageIsRoot;
 
-    std::vector<uint32_t> m_pageTableCpu;       // pageId -> physicalSlot or kNaniteInvalidPageSlot
+    std::vector<uint32_t> m_pageTableCpu;       // pageId -> physicalSlot or kEternaPolyInvalidPageSlot
     std::vector<uint32_t> m_groupResidencyCpu;  // groupId -> 0 or 1
     std::vector<uint64_t> m_pageLastUsedFrame;
     std::vector<uint32_t> m_pageResidentChildRefCount;
@@ -214,5 +214,5 @@ private:
     uint32_t m_maxAlphaBlendClusters = 0;
     uint64_t m_sourceUniqueTriangles = 0;
     uint64_t m_totalInstancedTriangles = 0;
-    NaniteStreamingStats m_streamingStats{};
+    EternaPolyStreamingStats m_streamingStats{};
 };

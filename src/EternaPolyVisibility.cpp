@@ -1,10 +1,10 @@
-#include "NaniteVisibility.hpp"
+#include "EternaPolyVisibility.hpp"
 
 #include "DepthBuffer.hpp"
 #include "Dx12Context.hpp"
 #include "HdrPipeline.hpp"
-#include "NaniteCulling.hpp"
-#include "NaniteScene.hpp"
+#include "EternaPolyCulling.hpp"
+#include "EternaPolyScene.hpp"
 
 #include <d3dx12.h>
 
@@ -34,18 +34,18 @@ std::filesystem::path GetExecutableDir() {
 bool ReadShaderBytecode(const std::filesystem::path& filePath, std::vector<uint8_t>& outBytes) {
     std::ifstream file(filePath, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
-        std::fprintf(stderr, "[NANITE ERROR] Failed to open shader binary: %s\n", filePath.string().c_str());
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] Failed to open shader binary: %s\n", filePath.string().c_str());
         return false;
     }
     const std::streamoff size = file.tellg();
     if (size <= 0) {
-        std::fprintf(stderr, "[NANITE ERROR] Shader binary empty: %s\n", filePath.string().c_str());
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] Shader binary empty: %s\n", filePath.string().c_str());
         return false;
     }
     outBytes.resize(static_cast<size_t>(size));
     file.seekg(0, std::ios::beg);
     if (!file.read(reinterpret_cast<char*>(outBytes.data()), size)) {
-        std::fprintf(stderr, "[NANITE ERROR] Failed to read shader binary: %s\n", filePath.string().c_str());
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] Failed to read shader binary: %s\n", filePath.string().c_str());
         return false;
     }
     return true;
@@ -75,7 +75,7 @@ bool CreateComputePso(
     };
     const HRESULT hr = dx12.GetDevice()->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&outPso));
     if (FAILED(hr)) {
-        std::fprintf(stderr, "[NANITE ERROR] CreatePipelineState(%ls) failed (0x%08lX)\n", debugName, static_cast<unsigned long>(hr));
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] CreatePipelineState(%ls) failed (0x%08lX)\n", debugName, static_cast<unsigned long>(hr));
         return false;
     }
     outPso->SetName(debugName);
@@ -149,7 +149,7 @@ bool CreateMeshGraphicsPso(
     };
     const HRESULT hr = dx12.GetDevice()->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&outPso));
     if (FAILED(hr)) {
-        std::fprintf(stderr, "[NANITE ERROR] CreatePipelineState(%ls) failed (0x%08lX)\n", debugName, static_cast<unsigned long>(hr));
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] CreatePipelineState(%ls) failed (0x%08lX)\n", debugName, static_cast<unsigned long>(hr));
         return false;
     }
     outPso->SetName(debugName);
@@ -162,7 +162,7 @@ uint32_t ComputeGroups8(uint32_t pixels) noexcept {
 
 } // namespace
 
-NaniteVisibility::~NaniteVisibility() {
+EternaPolyVisibility::~EternaPolyVisibility() {
     m_clearVisPso.Reset();
     m_hwVisOpaquePso.Reset();
     m_hwVisAlphaMaskPso.Reset();
@@ -179,7 +179,7 @@ NaniteVisibility::~NaniteVisibility() {
     m_swVisAllocation.Reset();
 }
 
-bool NaniteVisibility::Initialize(
+bool EternaPolyVisibility::Initialize(
     Dx12Context& dx12,
     const DepthBuffer& depthBuffer,
     uint32_t width,
@@ -196,10 +196,10 @@ bool NaniteVisibility::Initialize(
         .NodeMask = 0,
     };
     if (FAILED(dx12.GetDevice()->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&m_hwVisRtvHeap)))) {
-        std::fprintf(stderr, "[NANITE ERROR] Failed to create HwVisId RTV heap.\n");
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] Failed to create HwVisId RTV heap.\n");
         return false;
     }
-    m_hwVisRtvHeap->SetName(L"NaniteHwVisRtvHeap");
+    m_hwVisRtvHeap->SetName(L"EternaPolyHwVisRtvHeap");
 
     if (!CreateTargets(dx12, depthBuffer, width, height) || !CreatePipelines(dx12)) {
         Shutdown(dx12);
@@ -210,7 +210,7 @@ bool NaniteVisibility::Initialize(
     return true;
 }
 
-bool NaniteVisibility::Resize(
+bool EternaPolyVisibility::Resize(
     Dx12Context& dx12,
     const DepthBuffer& depthBuffer,
     uint32_t width,
@@ -226,7 +226,7 @@ bool NaniteVisibility::Resize(
     return CreateTargets(dx12, depthBuffer, width, height);
 }
 
-void NaniteVisibility::Shutdown(Dx12Context& dx12) {
+void EternaPolyVisibility::Shutdown(Dx12Context& dx12) {
     ReleaseTargets(dx12);
 
     m_clearVisPso.Reset();
@@ -247,7 +247,7 @@ void NaniteVisibility::Shutdown(Dx12Context& dx12) {
     m_initialized = false;
 }
 
-void NaniteVisibility::ReleaseTargets(Dx12Context& dx12) {
+void EternaPolyVisibility::ReleaseTargets(Dx12Context& dx12) {
     auto freeSlot = [&dx12](uint32_t& slot) {
         if (slot != Dx12Context::kInvalidDescriptorIndex) {
             dx12.FreeBindlessSlot(slot);
@@ -272,7 +272,7 @@ void NaniteVisibility::ReleaseTargets(Dx12Context& dx12) {
     m_height = 0;
 }
 
-bool NaniteVisibility::CreateTargets(
+bool EternaPolyVisibility::CreateTargets(
     Dx12Context& dx12,
     const DepthBuffer& depthBuffer,
     uint32_t width,
@@ -308,11 +308,11 @@ bool NaniteVisibility::CreateTargets(
     if (FAILED(allocator->CreateResource3(
             &allocDesc, &hwDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
             &m_hwVisAllocation, IID_NULL, nullptr))) {
-        std::fprintf(stderr, "[NANITE ERROR] CreateResource3(HwVisIdTarget) failed.\n");
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] CreateResource3(HwVisIdTarget) failed.\n");
         return false;
     }
-    m_hwVisAllocation->SetName(L"NaniteHwVisIdTarget");
-    m_hwVisAllocation->GetResource()->SetName(L"NaniteHwVisIdTarget");
+    m_hwVisAllocation->SetName(L"EternaPolyHwVisIdTarget");
+    m_hwVisAllocation->GetResource()->SetName(L"EternaPolyHwVisIdTarget");
 
     const D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{
         .Format = DXGI_FORMAT_R32_UINT,
@@ -366,12 +366,12 @@ bool NaniteVisibility::CreateTargets(
         if (FAILED(allocator->CreateResource3(
                 &allocDesc, &swDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
                 &m_swVisAllocation, IID_NULL, nullptr))) {
-            std::fprintf(stderr, "[NANITE ERROR] CreateResource3(SwVisTarget) failed.\n");
+            std::fprintf(stderr, "[ETERNAPOLY ERROR] CreateResource3(SwVisTarget) failed.\n");
             ReleaseTargets(dx12);
             return false;
         }
-        m_swVisAllocation->SetName(L"NaniteSwVis64Target");
-        m_swVisAllocation->GetResource()->SetName(L"NaniteSwVis64Target");
+        m_swVisAllocation->SetName(L"EternaPolySwVis64Target");
+        m_swVisAllocation->GetResource()->SetName(L"EternaPolySwVis64Target");
 
         m_swVisSrvIndex = dx12.AllocateBindlessSlot();
         m_swVisUavIndex = dx12.AllocateBindlessSlot();
@@ -408,7 +408,7 @@ bool NaniteVisibility::CreateTargets(
     return true;
 }
 
-bool NaniteVisibility::CreatePipelines(Dx12Context& dx12) {
+bool EternaPolyVisibility::CreatePipelines(Dx12Context& dx12) {
     const std::filesystem::path exeDir = GetExecutableDir();
     if (exeDir.empty()) {
         return false;
@@ -426,73 +426,73 @@ bool NaniteVisibility::CreatePipelines(Dx12Context& dx12) {
     hdrRtFormats.NumRenderTargets = 1;
     hdrRtFormats.RTFormats[0] = HdrPipeline::kHdrFormat;
 
-    if (!CreateComputePso(dx12, shaderDir / L"nanite_clear_vis.cs.dxil", L"NaniteClearVisPSO", m_clearVisPso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_resolve_vis.cs.dxil", L"NaniteResolveVisPSO", m_resolveVisPso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_resolve_and_hzb.cs.dxil", L"NaniteResolveAndHzbPSO", m_resolveAndHzbPso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_vis_shade.cs.dxil", L"NaniteVisShadePSO", m_visShadePso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_vis_shade_lit.cs.dxil", L"NaniteVisShadeLitPSO", m_visShadeLitPso)) {
+    if (!CreateComputePso(dx12, shaderDir / L"eterna_poly_clear_vis.cs.dxil", L"EternaPolyClearVisPSO", m_clearVisPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_resolve_vis.cs.dxil", L"EternaPolyResolveVisPSO", m_resolveVisPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_resolve_and_hzb.cs.dxil", L"EternaPolyResolveAndHzbPSO", m_resolveAndHzbPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_vis_shade.cs.dxil", L"EternaPolyVisShadePSO", m_visShadePso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_vis_shade_lit.cs.dxil", L"EternaPolyVisShadeLitPSO", m_visShadeLitPso)) {
         return false;
     }
 
     if (!CreateMeshGraphicsPso(
             dx12,
-            shaderDir / L"nanite_hw_vis.ms.dxil",
-            shaderDir / L"nanite_hw_vis.ps.dxil",
+            shaderDir / L"eterna_poly_hw_vis.ms.dxil",
+            shaderDir / L"eterna_poly_hw_vis.ps.dxil",
             visRtFormats,
             DepthBuffer::kFormat,
             true,
             D3D12_COMPARISON_FUNC_GREATER_EQUAL,
             false,
-            L"NaniteHwVisOpaquePSO",
+            L"EternaPolyHwVisOpaquePSO",
             m_hwVisOpaquePso) ||
         !CreateMeshGraphicsPso(
             dx12,
-            shaderDir / L"nanite_hw_vis_mask.ms.dxil",
-            shaderDir / L"nanite_hw_vis_mask.ps.dxil",
+            shaderDir / L"eterna_poly_hw_vis_mask.ms.dxil",
+            shaderDir / L"eterna_poly_hw_vis_mask.ps.dxil",
             visRtFormats,
             DepthBuffer::kFormat,
             true,
             D3D12_COMPARISON_FUNC_GREATER_EQUAL,
             false,
-            L"NaniteHwVisAlphaMaskPSO",
+            L"EternaPolyHwVisAlphaMaskPSO",
             m_hwVisAlphaMaskPso) ||
         !CreateMeshGraphicsPso(
             dx12,
-            shaderDir / L"nanite_alpha_blend.ms.dxil",
-            shaderDir / L"nanite_alpha_blend.ps.dxil",
+            shaderDir / L"eterna_poly_alpha_blend.ms.dxil",
+            shaderDir / L"eterna_poly_alpha_blend.ps.dxil",
             hdrRtFormats,
             DepthBuffer::kFormat,
             false,
             D3D12_COMPARISON_FUNC_GREATER_EQUAL,
             true,
-            L"NaniteAlphaBlendPSO",
+            L"EternaPolyAlphaBlendPSO",
             m_alphaBlendPso) ||
         !CreateMeshGraphicsPso(
             dx12,
-            shaderDir / L"nanite_alpha_blend.ms.dxil",
-            shaderDir / L"nanite_alpha_blend_lit.ps.dxil",
+            shaderDir / L"eterna_poly_alpha_blend.ms.dxil",
+            shaderDir / L"eterna_poly_alpha_blend_lit.ps.dxil",
             hdrRtFormats,
             DepthBuffer::kFormat,
             false,
             D3D12_COMPARISON_FUNC_GREATER_EQUAL,
             true,
-            L"NaniteAlphaBlendLitPSO",
+            L"EternaPolyAlphaBlendLitPSO",
             m_alphaBlendLitPso)) {
         return false;
     }
 
     if (m_supportsSwRaster) {
-        if (!CreateComputePso(dx12, shaderDir / L"nanite_sw_raster.cs.dxil", L"NaniteSwRasterOpaquePSO", m_swRasterOpaquePso) ||
+        if (!CreateComputePso(dx12, shaderDir / L"eterna_poly_sw_raster.cs.dxil", L"EternaPolySwRasterOpaquePSO", m_swRasterOpaquePso) ||
             !CreateMeshGraphicsPso(
                 dx12,
-                shaderDir / L"nanite_sw_dsv.ms.dxil",
-                shaderDir / L"nanite_sw_dsv.ps.dxil",
+                shaderDir / L"eterna_poly_sw_dsv.ms.dxil",
+                shaderDir / L"eterna_poly_sw_dsv.ps.dxil",
                 noRtFormats,
                 DepthBuffer::kFormat,
                 true,
                 D3D12_COMPARISON_FUNC_GREATER,
                 false,
-                L"NaniteSwDepthToDsvPSO",
+                L"EternaPolySwDepthToDsvPSO",
                 m_swDepthToDsvPso)) {
             return false;
         }
@@ -501,7 +501,7 @@ bool NaniteVisibility::CreatePipelines(Dx12Context& dx12) {
     return true;
 }
 
-void NaniteVisibility::TransitionHwVis(
+void EternaPolyVisibility::TransitionHwVis(
     ID3D12GraphicsCommandList10* commandList,
     D3D12_BARRIER_LAYOUT layoutAfter,
     D3D12_BARRIER_SYNC syncAfter,
@@ -546,7 +546,7 @@ void NaniteVisibility::TransitionHwVis(
     m_hwVisAccess = accessAfter;
 }
 
-void NaniteVisibility::TransitionSwVis(
+void EternaPolyVisibility::TransitionSwVis(
     ID3D12GraphicsCommandList10* commandList,
     D3D12_BARRIER_LAYOUT layoutAfter,
     D3D12_BARRIER_SYNC syncAfter,
@@ -591,7 +591,7 @@ void NaniteVisibility::TransitionSwVis(
     m_swVisAccess = accessAfter;
 }
 
-void NaniteVisibility::SetViewportAndScissor(ID3D12GraphicsCommandList10* commandList) const {
+void EternaPolyVisibility::SetViewportAndScissor(ID3D12GraphicsCommandList10* commandList) const {
     const D3D12_VIEWPORT viewport{
         .TopLeftX = 0.0f,
         .TopLeftY = 0.0f,
@@ -610,11 +610,11 @@ void NaniteVisibility::SetViewportAndScissor(ID3D12GraphicsCommandList10* comman
     commandList->RSSetScissorRects(1, &scissor);
 }
 
-void NaniteVisibility::BeginVisibilityFrame(
+void EternaPolyVisibility::BeginVisibilityFrame(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
     DepthBuffer& depthBuffer,
-    uint32_t naniteCbvIndex,
+    uint32_t eternaPolyCbvIndex,
     bool enableSwRaster) {
     if (!m_initialized) {
         return;
@@ -637,9 +637,9 @@ void NaniteVisibility::BeginVisibilityFrame(
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
     }
 
-    const NaniteVisRasterRootConstants rc{
+    const EternaPolyVisRasterRootConstants rc{
         .sceneCbvIndex = UINT32_MAX,
-        .naniteCbvIndex = naniteCbvIndex,
+        .eternaPolyCbvIndex = eternaPolyCbvIndex,
         .pagePoolSrvIndex = UINT32_MAX,
         .pageTableSrvIndex = UINT32_MAX,
         .clustersSrvIndex = UINT32_MAX,
@@ -662,12 +662,12 @@ void NaniteVisibility::BeginVisibilityFrame(
     commandList->Dispatch(ComputeGroups8(m_width), ComputeGroups8(m_height), 1);
 }
 
-void NaniteVisibility::RenderPhase(
+void EternaPolyVisibility::RenderPhase(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
     DepthBuffer& depthBuffer,
-    const NaniteScene& scene,
-    const NaniteCulling& culling,
+    const EternaPolyScene& scene,
+    const EternaPolyCulling& culling,
     uint32_t sceneCbvIndex,
     uint32_t phaseIndex,
     bool enableSwRaster,
@@ -703,9 +703,9 @@ void NaniteVisibility::RenderPhase(
     const uint64_t maskArgOffset = (phaseIndex == 0u ? kIndirectPhase1AlphaMask : kIndirectPhase2AlphaMask) * 16ull;
     const uint64_t swArgOffset = (phaseIndex == 0u ? kIndirectPhase1Sw : kIndirectPhase2Sw) * 16ull;
 
-    NaniteVisRasterRootConstants rc{
+    EternaPolyVisRasterRootConstants rc{
         .sceneCbvIndex = sceneCbvIndex,
-        .naniteCbvIndex = culling.GetNaniteCbvIndex(),
+        .eternaPolyCbvIndex = culling.GetEternaPolyCbvIndex(),
         .pagePoolSrvIndex = scene.GetPagePoolSrvIndex(),
         .pageTableSrvIndex = scene.GetPageTableSrvIndex(),
         .clustersSrvIndex = scene.GetClustersSrvIndex(),
@@ -753,11 +753,11 @@ void NaniteVisibility::RenderPhase(
     }
 }
 
-uint32_t NaniteVisibility::ResolveToHzbMip0(
+uint32_t EternaPolyVisibility::ResolveToHzbMip0(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
     DepthBuffer& depthBuffer,
-    NaniteCulling& culling,
+    EternaPolyCulling& culling,
     bool enableSwRaster,
     bool mergeFinalVisId) {
     if (!m_initialized) {
@@ -817,9 +817,9 @@ uint32_t NaniteVisibility::ResolveToHzbMip0(
 
     culling.PrepareCurrHzbMip0ForWrite(commandList);
 
-    const NaniteVisRasterRootConstants rc{
+    const EternaPolyVisRasterRootConstants rc{
         .sceneCbvIndex = UINT32_MAX,
-        .naniteCbvIndex = culling.GetNaniteCbvIndex(),
+        .eternaPolyCbvIndex = culling.GetEternaPolyCbvIndex(),
         .pagePoolSrvIndex = UINT32_MAX,
         .pageTableSrvIndex = UINT32_MAX,
         .clustersSrvIndex = UINT32_MAX,
@@ -843,11 +843,11 @@ uint32_t NaniteVisibility::ResolveToHzbMip0(
     return 0u;
 }
 
-void NaniteVisibility::SyncSwDepthToDsv(
+void EternaPolyVisibility::SyncSwDepthToDsv(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
     DepthBuffer& depthBuffer,
-    uint32_t naniteCbvIndex,
+    uint32_t eternaPolyCbvIndex,
     bool enableSwRaster) {
     if (!m_initialized) {
         return;
@@ -870,9 +870,9 @@ void NaniteVisibility::SyncSwDepthToDsv(
     commandList->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
     SetViewportAndScissor(commandList);
 
-    const NaniteVisRasterRootConstants rc{
+    const EternaPolyVisRasterRootConstants rc{
         .sceneCbvIndex = UINT32_MAX,
-        .naniteCbvIndex = naniteCbvIndex,
+        .eternaPolyCbvIndex = eternaPolyCbvIndex,
         .pagePoolSrvIndex = UINT32_MAX,
         .pageTableSrvIndex = UINT32_MAX,
         .clustersSrvIndex = UINT32_MAX,
@@ -895,12 +895,12 @@ void NaniteVisibility::SyncSwDepthToDsv(
     commandList->DispatchMesh(1, 1, 1);
 }
 
-void NaniteVisibility::ShadeVisibilityBuffer(
+void EternaPolyVisibility::ShadeVisibilityBuffer(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
     HdrPipeline& hdrPipeline,
-    const NaniteScene& scene,
-    const NaniteCulling& culling,
+    const EternaPolyScene& scene,
+    const EternaPolyCulling& culling,
     uint32_t sceneCbvIndex,
     bool enableSwRaster,
     uint32_t viewMode) {
@@ -915,9 +915,9 @@ void NaniteVisibility::ShadeVisibilityBuffer(
         D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
     hdrPipeline.TransitionHdrToUav(commandList);
 
-    const NaniteVisShadeRootConstants rc{
+    const EternaPolyVisShadeRootConstants rc{
         .sceneCbvIndex = sceneCbvIndex,
-        .naniteCbvIndex = culling.GetNaniteCbvIndex(),
+        .eternaPolyCbvIndex = culling.GetEternaPolyCbvIndex(),
         .pagePoolSrvIndex = scene.GetPagePoolSrvIndex(),
         .pageTableSrvIndex = scene.GetPageTableSrvIndex(),
         .clustersSrvIndex = scene.GetClustersSrvIndex(),
@@ -940,13 +940,13 @@ void NaniteVisibility::ShadeVisibilityBuffer(
     commandList->Dispatch(ComputeGroups8(m_width), ComputeGroups8(m_height), 1);
 }
 
-void NaniteVisibility::RenderAlphaBlend(
+void EternaPolyVisibility::RenderAlphaBlend(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
     DepthBuffer& depthBuffer,
     HdrPipeline& hdrPipeline,
-    const NaniteScene& scene,
-    const NaniteCulling& culling,
+    const EternaPolyScene& scene,
+    const EternaPolyCulling& culling,
     uint32_t sceneCbvIndex,
     uint32_t viewMode) {
     if (!m_initialized) {
@@ -956,9 +956,9 @@ void NaniteVisibility::RenderAlphaBlend(
     hdrPipeline.BindHdrRtv(commandList, depthBuffer.GetDsvHandle(), false);
     SetViewportAndScissor(commandList);
 
-    const NaniteVisRasterRootConstants rc{
+    const EternaPolyVisRasterRootConstants rc{
         .sceneCbvIndex = sceneCbvIndex,
-        .naniteCbvIndex = culling.GetNaniteCbvIndex(),
+        .eternaPolyCbvIndex = culling.GetEternaPolyCbvIndex(),
         .pagePoolSrvIndex = scene.GetPagePoolSrvIndex(),
         .pageTableSrvIndex = scene.GetPageTableSrvIndex(),
         .clustersSrvIndex = scene.GetClustersSrvIndex(),

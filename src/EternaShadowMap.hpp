@@ -13,19 +13,19 @@
 class Camera;
 class DepthBuffer;
 class Dx12Context;
-class NaniteScene;
+class EternaPolyScene;
 
-struct alignas(16) VsmClipmapLevel {
+struct alignas(16) EternaShadowClipmapLevel {
     DirectX::XMFLOAT4X4 viewProj;
     float worldExtent = 8.0f;
     float texelWorldSize = 8.0f / 4096.0f;
     int32_t deltaPageX = 0;
     int32_t deltaPageY = 0;
 };
-static_assert(sizeof(VsmClipmapLevel) == 80, "VsmClipmapLevel must be 80 bytes.");
+static_assert(sizeof(EternaShadowClipmapLevel) == 80, "EternaShadowClipmapLevel must be 80 bytes.");
 
-struct alignas(16) VsmFrameConstantsData {
-    std::array<VsmClipmapLevel, 8> clipmaps{};
+struct alignas(16) EternaShadowFrameConstantsData {
+    std::array<EternaShadowClipmapLevel, 8> clipmaps{};
     DirectX::XMFLOAT4 lightRight{ 1.0f, 0.0f, 0.0f, 0.0f };
     DirectX::XMFLOAT4 lightUp{ 0.0f, 1.0f, 0.0f, 0.0f };
     DirectX::XMFLOAT4 lightForward{ 0.0f, 0.0f, 1.0f, 0.0f };
@@ -47,22 +47,22 @@ struct alignas(16) VsmFrameConstantsData {
     float twoTanSunRadius = 0.0093f;
     uint32_t pad0 = 0;
 };
-static_assert((sizeof(VsmFrameConstantsData) % 16) == 0, "VsmFrameConstantsData must be 16-byte aligned.");
+static_assert((sizeof(EternaShadowFrameConstantsData) % 16) == 0, "EternaShadowFrameConstantsData must be 16-byte aligned.");
 
-struct VsmPhysicalPageMeta {
+struct EternaShadowPhysicalPageMeta {
     uint32_t ownerVirtualIdx = 0;
     uint32_t stillBoundFrame = 0;
     uint32_t lastUsedFrame = 0;
     uint32_t pad = 0;
 };
-static_assert(sizeof(VsmPhysicalPageMeta) == 16, "VsmPhysicalPageMeta must be 16 bytes.");
+static_assert(sizeof(EternaShadowPhysicalPageMeta) == 16, "EternaShadowPhysicalPageMeta must be 16 bytes.");
 
-struct VsmPageOrigin {
+struct EternaShadowPageOrigin {
     int32_t x = 0;
     int32_t y = 0;
 };
 
-struct VsmStats {
+struct EternaShadowStats {
     uint32_t requestedPages = 0;
     uint32_t cachedHits = 0;
     uint32_t dirtyPages = 0;
@@ -71,7 +71,7 @@ struct VsmStats {
     bool valid = false;
 };
 
-class VirtualShadowMap final {
+class EternaShadowMap final {
 public:
     static constexpr uint32_t kPageSize = 128u;
     static constexpr uint32_t kPagesPerAxis = 32u;
@@ -90,28 +90,28 @@ public:
     static constexpr float kBaseClipmapExtent = 8.0f; // level 0 = 8m (1.95mm/texel)
     static constexpr uint32_t kFlagEnabled = 1u << 0u;
 
-    VirtualShadowMap() = default;
-    ~VirtualShadowMap();
+    EternaShadowMap() = default;
+    ~EternaShadowMap();
 
-    VirtualShadowMap(const VirtualShadowMap&) = delete;
-    VirtualShadowMap& operator=(const VirtualShadowMap&) = delete;
-    VirtualShadowMap(VirtualShadowMap&&) = delete;
-    VirtualShadowMap& operator=(VirtualShadowMap&&) = delete;
+    EternaShadowMap(const EternaShadowMap&) = delete;
+    EternaShadowMap& operator=(const EternaShadowMap&) = delete;
+    EternaShadowMap(EternaShadowMap&&) = delete;
+    EternaShadowMap& operator=(EternaShadowMap&&) = delete;
 
     [[nodiscard]] bool Initialize(Dx12Context& dx12);
     void Shutdown(Dx12Context& dx12);
 
     // Call after frame fence for `backBufferIndex` completes and BEFORE SceneConstants::Update.
-    [[nodiscard]] VsmSceneBindings BeginFrame(
+    [[nodiscard]] EternaShadowSceneBindings BeginFrame(
         uint32_t backBufferIndex,
         const Camera& camera,
         const SunLightSettings& sunSettings,
-        const NaniteScene& scene,
+        const EternaPolyScene& scene,
         uint32_t screenWidth,
         uint32_t screenHeight,
         bool enableShadows);
 
-    // Records VSM page marking, allocation, cache clearing, culling, and UAV-only rasterization.
+    // Records EternaShadow page marking, allocation, cache clearing, culling, and UAV-only rasterization.
     // Expects `depthBuffer` in SHADER_RESOURCE layout with valid resolved depth.
     // Leaves `m_physicalPool` and `m_pageTableBuffers[curr]` in SHADER_RESOURCE layout for shading.
     void Execute(
@@ -119,11 +119,11 @@ public:
         ID3D12RootSignature* rootSignature,
         uint32_t sceneCbvIndex,
         uint32_t depthSrvIndex,
-        const NaniteScene& scene,
+        const EternaPolyScene& scene,
         bool enableShadows);
 
     void RecordStatsReadback(ID3D12GraphicsCommandList10* commandList, uint32_t backBufferIndex);
-    [[nodiscard]] const VsmStats& GetLastStats() const noexcept { return m_lastStats; }
+    [[nodiscard]] const EternaShadowStats& GetLastStats() const noexcept { return m_lastStats; }
 
     // CPU-testable clipmap ortho Reverse-Z projection builder.
     static void BuildClipmapLevels(
@@ -131,10 +131,10 @@ public:
         const DirectX::XMFLOAT3& cameraPos,
         const DirectX::XMFLOAT3& sceneCenter,
         float sceneRadius,
-        const std::array<VsmPageOrigin, kClipmapLevels>& prevOrigins,
+        const std::array<EternaShadowPageOrigin, kClipmapLevels>& prevOrigins,
         bool hasPrevOrigins,
-        std::array<VsmClipmapLevel, kClipmapLevels>& outLevels,
-        std::array<VsmPageOrigin, kClipmapLevels>& outNewOrigins,
+        std::array<EternaShadowClipmapLevel, kClipmapLevels>& outLevels,
+        std::array<EternaShadowPageOrigin, kClipmapLevels>& outNewOrigins,
         DirectX::XMFLOAT3& outLightRight,
         DirectX::XMFLOAT3& outLightUp,
         DirectX::XMFLOAT3& outLightForward,
@@ -243,13 +243,13 @@ private:
     std::array<uint8_t*, kFrameCount> m_statsReadbackMapped{};
     std::array<bool, kFrameCount> m_statsReadbackValid{};
     std::array<bool, kFrameCount> m_statsReadbackUsedOnce{};
-    VsmStats m_lastStats{};
+    EternaShadowStats m_lastStats{};
 
     uint32_t m_currPageTableIdx = 0;
     uint32_t m_frameId = 0;
     uint32_t m_screenWidth = 0;
     uint32_t m_screenHeight = 0;
-    std::array<VsmPageOrigin, kClipmapLevels> m_prevOrigins{};
+    std::array<EternaShadowPageOrigin, kClipmapLevels> m_prevOrigins{};
     DirectX::XMFLOAT3 m_prevSunDir{ 0.0f, 1.0f, 0.0f };
     bool m_hasPrevState = false;
     bool m_lastFrameEnabled = false;

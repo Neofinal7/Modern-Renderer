@@ -30,12 +30,12 @@ struct PerfSceneSummary {
     uint32_t blendClusters = 0;
     uint32_t culledFrustumCone = 0;
     uint32_t culledHzb = 0;
-    bool vsmStatsValid = false;
-    uint32_t vsmRequestedPages = 0;
-    uint32_t vsmCachedHits = 0;
-    uint32_t vsmDirtyPages = 0;
-    uint32_t vsmOpaqueClusters = 0;
-    uint32_t vsmMaskClusters = 0;
+    bool eternaShadowStatsValid = false;
+    uint32_t eternaShadowRequestedPages = 0;
+    uint32_t eternaShadowCachedHits = 0;
+    uint32_t eternaShadowDirtyPages = 0;
+    uint32_t eternaShadowOpaqueClusters = 0;
+    uint32_t eternaShadowMaskClusters = 0;
 };
 
 // Accumulates per-frame GPU and CPU timings after a warmup period and prints
@@ -64,7 +64,7 @@ private:
     double m_sumVisRasterMs = 0.0;
     double m_sumHzbMs = 0.0;
     double m_sumSwDsvMs = 0.0;
-    double m_sumVsmMs = 0.0;
+    double m_sumEternaShadowMs = 0.0;
     double m_sumVisShadeMs = 0.0;
     double m_sumMeshletsMs = 0.0;
     double m_sumSkyMs = 0.0;

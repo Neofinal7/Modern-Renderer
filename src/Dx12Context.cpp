@@ -166,7 +166,7 @@ bool Dx12Context::Initialize(
     uint32_t height,
     bool enableDebugLayer,
     const std::filesystem::path& scenePath,
-    const NaniteSceneBuildOptions& naniteBuildOptions,
+    const EternaPolySceneBuildOptions& eternaPolyBuildOptions,
     RenderPath renderPath,
     const LoadingProgressFn& onProgress) {
     if (m_initialized) {
@@ -259,8 +259,8 @@ bool Dx12Context::Initialize(
         Shutdown();
         return false;
     }
-    if (m_renderPath == RenderPath::Nanite) {
-        if (!m_nanitePipeline.Initialize(*this, m_depthBuffer, width, height, scenePath, naniteBuildOptions, onProgress)) {
+    if (m_renderPath == RenderPath::EternaPoly) {
+        if (!m_eternaPolyPipeline.Initialize(*this, m_depthBuffer, width, height, scenePath, eternaPolyBuildOptions, onProgress)) {
             Shutdown();
             return false;
         }
@@ -268,8 +268,8 @@ bool Dx12Context::Initialize(
         if (!m_meshletScene.Initialize(
                 *this,
                 scenePath,
-                naniteBuildOptions.proceduralSubdivisions,
-                naniteBuildOptions.stressGridSize,
+                eternaPolyBuildOptions.proceduralSubdivisions,
+                eternaPolyBuildOptions.stressGridSize,
                 onProgress)) {
             Shutdown();
             return false;
@@ -298,7 +298,7 @@ void Dx12Context::Shutdown() {
     m_fence.Reset();
 
     m_meshletScene.Shutdown(*this);
-    m_nanitePipeline.Shutdown(*this);
+    m_eternaPolyPipeline.Shutdown(*this);
     m_sunAtmosphere.Shutdown(*this);
     m_sceneConstants.Shutdown(*this);
     m_textureManager.Shutdown(*this);
@@ -887,7 +887,7 @@ bool Dx12Context::Resize(uint32_t width, uint32_t height) {
         m_initialized = false;
         return false;
     }
-    if (m_renderPath == RenderPath::Nanite && !m_nanitePipeline.Resize(*this, m_depthBuffer, width, height)) {
+    if (m_renderPath == RenderPath::EternaPoly && !m_eternaPolyPipeline.Resize(*this, m_depthBuffer, width, height)) {
         m_initialized = false;
         return false;
     }
@@ -932,15 +932,15 @@ bool Dx12Context::RenderFrame(
     static_cast<void>(m_gpuProfiler.ReadTimings(backBufferIndex));
     static_cast<void>(m_hdrPipeline.ReadExposureTelemetry(backBufferIndex));
 
-    const bool isNanite = (m_renderPath == RenderPath::Nanite);
+    const bool isEternaPoly = (m_renderPath == RenderPath::EternaPoly);
 
-    const NaniteRenderOptions naniteOptions{
+    const EternaPolyRenderOptions eternaPolyOptions{
         .errorThresholdPx = debugOptions.errorThresholdPx,
         .swMaxExtentPx = 12.0f,
         .enableFrustumCull = debugOptions.cullingEnabled,
         .enableConeCull = debugOptions.cullingEnabled,
         .enableHzbCull = debugOptions.cullingEnabled && debugOptions.enableHzbCull,
-        .enableSwRaster = debugOptions.enableSwRaster && m_nanitePipeline.SupportsSwRaster(),
+        .enableSwRaster = debugOptions.enableSwRaster && m_eternaPolyPipeline.SupportsSwRaster(),
         .enableShadows = debugOptions.enableShadows,
         .viewMode = debugOptions.viewMode,
     };
@@ -948,17 +948,17 @@ bool Dx12Context::RenderFrame(
     OverlayUiData uiData{};
     if (debugOptions.showStatsOverlay) {
         const GpuFrameTimings& timings = m_gpuProfiler.GetLastTimings();
-        uiData.isNanite = isNanite;
+        uiData.isEternaPoly = isEternaPoly;
         uiData.adapterName = m_adapterName;
         uiData.width = m_width;
         uiData.height = m_height;
         uiData.vsyncEnabled = m_vsyncEnabled;
         uiData.cullingEnabled = debugOptions.cullingEnabled;
-        uiData.hzbEnabled = naniteOptions.enableHzbCull;
-        uiData.swRasterEnabled = naniteOptions.enableSwRaster;
-        uiData.shadowsEnabled = naniteOptions.enableShadows;
-        uiData.swRasterSupported = isNanite && m_nanitePipeline.SupportsSwRaster();
-        uiData.errorThresholdPx = naniteOptions.errorThresholdPx;
+        uiData.hzbEnabled = eternaPolyOptions.enableHzbCull;
+        uiData.swRasterEnabled = eternaPolyOptions.enableSwRaster;
+        uiData.shadowsEnabled = eternaPolyOptions.enableShadows;
+        uiData.swRasterSupported = isEternaPoly && m_eternaPolyPipeline.SupportsSwRaster();
+        uiData.errorThresholdPx = eternaPolyOptions.errorThresholdPx;
         uiData.viewModeName = GetViewModeName(debugOptions.viewMode);
         uiData.tonemapOperatorName = GetTonemapOperatorName(debugOptions.hdrSettings.tonemapOperator);
         uiData.autoExposureEnabled = debugOptions.hdrSettings.autoExposureEnabled;
@@ -987,20 +987,20 @@ bool Dx12Context::RenderFrame(
             uiData.cullMs = timings.clearVisMs + timings.cullMs + timings.radixSortMs;
             uiData.visRasterMs = timings.visRasterMs;
             uiData.hzbMs = timings.hzbMs + timings.swDsvMs;
-            uiData.vsmMs = timings.vsmMs;
+            uiData.eternaShadowMs = timings.eternaShadowMs;
             uiData.visShadeMs = timings.visShadeMs;
             uiData.skyMs = timings.skyMs;
             uiData.alphaBlendMs = timings.alphaBlendMs;
             uiData.postProcessMs = timings.postProcessMs;
             uiData.overlayMs = timings.overlayMs;
         }
-        if (isNanite) {
-            const NaniteScene& naniteScene = m_nanitePipeline.GetScene();
-            const NaniteCullingStats& cullStats = m_nanitePipeline.GetCulling().GetLastStats();
-            const NaniteStreamingStats& streamStats = naniteScene.GetStreamingStats();
-            uiData.sourceTriangles = naniteScene.GetTotalInstancedTriangles();
-            uiData.instanceCount = naniteScene.GetInstanceCount();
-            uiData.groupOrMeshletCount = naniteScene.GetGroupCount();
+        if (isEternaPoly) {
+            const EternaPolyScene& eternaPolyScene = m_eternaPolyPipeline.GetScene();
+            const EternaPolyCullingStats& cullStats = m_eternaPolyPipeline.GetCulling().GetLastStats();
+            const EternaPolyStreamingStats& streamStats = eternaPolyScene.GetStreamingStats();
+            uiData.sourceTriangles = eternaPolyScene.GetTotalInstancedTriangles();
+            uiData.instanceCount = eternaPolyScene.GetInstanceCount();
+            uiData.groupOrMeshletCount = eternaPolyScene.GetGroupCount();
             uiData.residentPages = streamStats.residentPages;
             uiData.totalPages = streamStats.totalPages;
             uiData.residentMb = static_cast<double>(streamStats.residentBytes) / (1024.0 * 1024.0);
@@ -1016,12 +1016,12 @@ bool Dx12Context::RenderFrame(
                 uiData.culledFrustumCone = cullStats.culledFrustumCone;
                 uiData.culledHzb = cullStats.culledHzb;
             }
-            const VsmStats& vsmStats = m_nanitePipeline.GetVirtualShadowMap().GetLastStats();
-            uiData.vsmStatsValid = vsmStats.valid;
-            if (vsmStats.valid) {
-                uiData.vsmReqPages = vsmStats.requestedPages;
-                uiData.vsmCachedHits = vsmStats.cachedHits;
-                uiData.vsmDirtyPages = vsmStats.dirtyPages;
+            const EternaShadowStats& eternaShadowStats = m_eternaPolyPipeline.GetEternaShadowMap().GetLastStats();
+            uiData.eternaShadowStatsValid = eternaShadowStats.valid;
+            if (eternaShadowStats.valid) {
+                uiData.eternaShadowReqPages = eternaShadowStats.requestedPages;
+                uiData.eternaShadowCachedHits = eternaShadowStats.cachedHits;
+                uiData.eternaShadowDirtyPages = eternaShadowStats.dirtyPages;
             }
         } else {
             uiData.sourceTriangles = m_meshletScene.GetTotalTriangleCount();
@@ -1033,10 +1033,10 @@ bool Dx12Context::RenderFrame(
         }
     }
 
-    const VsmSceneBindings vsmBindings = isNanite
-        ? m_nanitePipeline.BeginVsmFrame(
+    const EternaShadowSceneBindings eternaShadowBindings = isEternaPoly
+        ? m_eternaPolyPipeline.BeginEternaShadowFrame(
               backBufferIndex, camera, sunSettings, m_width, m_height, debugOptions.enableShadows)
-        : VsmSceneBindings{};
+        : EternaShadowSceneBindings{};
 
     m_sceneConstants.Update(
         backBufferIndex,
@@ -1046,7 +1046,7 @@ bool Dx12Context::RenderFrame(
         m_sunAtmosphere.GetTransmittanceLutSrvIndex(),
         m_samplerManager.GetDefaultLinearClampIndex(),
         m_sunAtmosphere.GetAtmosphereScales(),
-        vsmBindings);
+        eternaShadowBindings);
 
     HRESULT hr = frame.commandAllocator->Reset();
     if (FAILED(hr)) {
@@ -1070,8 +1070,8 @@ bool Dx12Context::RenderFrame(
     };
     m_commandList->SetDescriptorHeaps(2, descriptorHeaps);
 
-    if (isNanite) {
-        m_nanitePipeline.PrepareFrame(m_commandList.Get(), backBufferIndex, camera, naniteOptions);
+    if (isEternaPoly) {
+        m_eternaPolyPipeline.PrepareFrame(m_commandList.Get(), backBufferIndex, camera, eternaPolyOptions);
     }
 
     m_gpuProfiler.BeginFrame(m_commandList.Get(), backBufferIndex);
@@ -1105,16 +1105,16 @@ bool Dx12Context::RenderFrame(
         .bottom = static_cast<LONG>(m_height),
     };
 
-    if (isNanite) {
-        // Nanite 2-phase HZB CLOD culling + hybrid HW/SW Visibility raster + wave-scalarized PBR shading.
-        m_nanitePipeline.RenderVisibilityAndShade(
+    if (isEternaPoly) {
+        // EternaPoly 2-phase HZB CLOD culling + hybrid HW/SW Visibility raster + wave-scalarized PBR shading.
+        m_eternaPolyPipeline.RenderVisibilityAndShade(
             m_commandList.Get(),
             m_universalRootSignature.Get(),
             m_depthBuffer,
             m_hdrPipeline,
             m_gpuProfiler,
             sceneCbvIndex,
-            naniteOptions);
+            eternaPolyOptions);
 
         m_hdrPipeline.BindHdrRtv(m_commandList.Get(), dsvHandle, false);
         m_commandList->RSSetViewports(1, &viewport);
@@ -1136,7 +1136,7 @@ bool Dx12Context::RenderFrame(
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterRaster2);
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterHzbFinal);
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterSwDsv);
-        m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterVsm);
+        m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterEternaShadow);
 
         m_meshletScene.RenderOpaqueAndAlphaMask(
             m_commandList.Get(),
@@ -1151,14 +1151,14 @@ bool Dx12Context::RenderFrame(
     }
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterSky);
 
-    if (isNanite) {
-        m_nanitePipeline.RenderAlphaBlend(
+    if (isEternaPoly) {
+        m_eternaPolyPipeline.RenderAlphaBlend(
             m_commandList.Get(),
             m_universalRootSignature.Get(),
             m_depthBuffer,
             m_hdrPipeline,
             sceneCbvIndex,
-            naniteOptions);
+            eternaPolyOptions);
     } else {
         m_meshletScene.RenderAlphaBlend(
             m_commandList.Get(),
@@ -1195,8 +1195,8 @@ bool Dx12Context::RenderFrame(
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterOverlay);
 
     m_hdrPipeline.CopyLdrToBackBuffer(m_commandList.Get(), m_backBuffers[backBufferIndex].Get());
-    if (isNanite) {
-        m_nanitePipeline.EndFrame(m_commandList.Get(), backBufferIndex, camera);
+    if (isEternaPoly) {
+        m_eternaPolyPipeline.EndFrame(m_commandList.Get(), backBufferIndex, camera);
     }
     m_gpuProfiler.EndFrameAndResolve(m_commandList.Get(), backBufferIndex);
 

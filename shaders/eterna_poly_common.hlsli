@@ -2,15 +2,15 @@
 
 #include "scene_constants.hlsli"
 
-static const uint NANITE_INVALID_PAGE_SLOT = 0xFFFFFFFFu;
-static const uint NANITE_MAX_VERTS_PER_CLUSTER = 64u;
-static const uint NANITE_MAX_TRIS_PER_CLUSTER = 124u;
+static const uint ETERNA_POLY_INVALID_PAGE_SLOT = 0xFFFFFFFFu;
+static const uint ETERNA_POLY_MAX_VERTS_PER_CLUSTER = 64u;
+static const uint ETERNA_POLY_MAX_TRIS_PER_CLUSTER = 124u;
 
-static const uint NANITE_INSTANCE_FLAG_FLIP_WINDING  = 1u << 0;
-static const uint NANITE_INSTANCE_FLAG_DOUBLE_SIDED  = 1u << 1;
-static const uint NANITE_INSTANCE_FLAG_ALPHA_MASK    = 1u << 2;
-static const uint NANITE_INSTANCE_FLAG_ALPHA_BLEND   = 1u << 3;
-static const uint NANITE_INSTANCE_FLAG_UNIFORM_SCALE = 1u << 4;
+static const uint ETERNA_POLY_INSTANCE_FLAG_FLIP_WINDING  = 1u << 0;
+static const uint ETERNA_POLY_INSTANCE_FLAG_DOUBLE_SIDED  = 1u << 1;
+static const uint ETERNA_POLY_INSTANCE_FLAG_ALPHA_MASK    = 1u << 2;
+static const uint ETERNA_POLY_INSTANCE_FLAG_ALPHA_BLEND   = 1u << 3;
+static const uint ETERNA_POLY_INSTANCE_FLAG_UNIFORM_SCALE = 1u << 4;
 
 static const uint MATERIAL_FLAG_ALPHA_MASK        = 1u << 0;
 static const uint MATERIAL_FLAG_DOUBLE_SIDED      = 1u << 1;
@@ -49,7 +49,7 @@ static const uint VIEW_MODE_DEPTH           = 7u;
 static const uint VIEW_MODE_LOD_LEVEL       = 8u;
 static const uint VIEW_MODE_RASTERIZER_MODE = 9u;
 static const uint VIEW_MODE_GROUP_RESIDENCY = 10u;
-static const uint VIEW_MODE_VSM_DEBUG       = 11u;
+static const uint VIEW_MODE_ETERNA_SHADOW_DEBUG       = 11u;
 
 static const uint COUNTER_BVH_QUEUE_A        = 0u;
 static const uint COUNTER_BVH_QUEUE_B        = 1u;
@@ -116,7 +116,7 @@ struct MaterialData {
     uint3  pad;
 };
 
-struct NaniteBvhNode {
+struct EternaPolyBvhNode {
     float3 center;
     float  radius;
     float  error;
@@ -125,7 +125,7 @@ struct NaniteBvhNode {
     uint   childCount;
 };
 
-struct NaniteGroup {
+struct EternaPolyGroup {
     float3 center;
     float  radius;
     float  error;
@@ -134,7 +134,7 @@ struct NaniteGroup {
     uint   pageId;
 };
 
-struct NaniteCluster {
+struct EternaPolyCluster {
     float3 center;
     float  radius;
     float3 coneApex;
@@ -147,7 +147,7 @@ struct NaniteCluster {
     uint   pageTriByteOffset;
 };
 
-struct NanitePrimitiveInfo {
+struct EternaPolyPrimitiveInfo {
     uint bvhNodeOffset;
     uint bvhLevelCount;
     uint groupOffset;
@@ -158,7 +158,7 @@ struct NanitePrimitiveInfo {
     uint pad;
 };
 
-struct NaniteInstanceData {
+struct EternaPolyInstanceData {
     row_major float4x4 worldMatrix;
     row_major float4x4 normalMatrix;
     float3             posOffset;
@@ -172,31 +172,31 @@ struct NaniteInstanceData {
     uint2              pad;
 };
 
-struct NaniteCandidateItem {
+struct EternaPolyCandidateItem {
     uint itemIndex;
     uint instanceIndex;
 };
 
-struct NaniteVisibleCluster {
+struct EternaPolyVisibleCluster {
     uint clusterIndex;
     uint instanceIndex;
 };
 
-NaniteCandidateItem MakeCandidateItem(uint itemIndex, uint instanceIndex) {
-    NaniteCandidateItem r;
+EternaPolyCandidateItem MakeCandidateItem(uint itemIndex, uint instanceIndex) {
+    EternaPolyCandidateItem r;
     r.itemIndex = itemIndex;
     r.instanceIndex = instanceIndex;
     return r;
 }
 
-NaniteVisibleCluster MakeVisibleCluster(uint clusterIndex, uint instanceIndex) {
-    NaniteVisibleCluster r;
+EternaPolyVisibleCluster MakeVisibleCluster(uint clusterIndex, uint instanceIndex) {
+    EternaPolyVisibleCluster r;
     r.clusterIndex = clusterIndex;
     r.instanceIndex = instanceIndex;
     return r;
 }
 
-struct NaniteFrameConstants {
+struct EternaPolyFrameConstants {
     row_major float4x4 viewProj;
     row_major float4x4 view;
     row_major float4x4 prevViewProj;
@@ -229,7 +229,7 @@ struct NaniteFrameConstants {
     uint               viewMode;
 };
 
-struct NaniteQueueTable {
+struct EternaPolyQueueTable {
     uint visibleClustersUavIndex;
     uint hwQueueUavIndex;
     uint swQueueUavIndex;

@@ -1,4 +1,4 @@
-#include "NanitePipeline.hpp"
+#include "EternaPolyPipeline.hpp"
 
 #include "Camera.hpp"
 #include "DepthBuffer.hpp"
@@ -6,13 +6,13 @@
 #include "GpuProfiler.hpp"
 #include "HdrPipeline.hpp"
 
-bool NanitePipeline::Initialize(
+bool EternaPolyPipeline::Initialize(
     Dx12Context& dx12,
     const DepthBuffer& depthBuffer,
     uint32_t width,
     uint32_t height,
     const std::filesystem::path& scenePath,
-    const NaniteSceneBuildOptions& buildOptions,
+    const EternaPolySceneBuildOptions& buildOptions,
     const LoadingProgressFn& onProgress) {
     Shutdown(dx12);
 
@@ -24,7 +24,7 @@ bool NanitePipeline::Initialize(
     }
 
     if (onProgress) {
-        onProgress(0.90f, "Initializing Nanite 2-phase HZB culling pipelines...");
+        onProgress(0.90f, "Initializing EternaPoly 2-phase HZB culling pipelines...");
     }
     if (!m_culling.Initialize(dx12, m_scene, width, height, supportsSwRaster)) {
         Shutdown(dx12);
@@ -32,21 +32,21 @@ bool NanitePipeline::Initialize(
     }
 
     if (onProgress) {
-        onProgress(0.96f, "Initializing Nanite visibility raster & shading pipelines...");
+        onProgress(0.96f, "Initializing EternaPoly visibility raster & shading pipelines...");
     }
     if (!m_visibility.Initialize(dx12, depthBuffer, width, height, supportsSwRaster)) {
         Shutdown(dx12);
         return false;
     }
 
-    if (!m_vsm.Initialize(dx12)) {
+    if (!m_eternaShadow.Initialize(dx12)) {
         Shutdown(dx12);
         return false;
     }
 
     std::fprintf(
         stderr,
-        "[NANITE] Pipeline ready (%ux%u, SW Raster: %s).\n",
+        "[ETERNAPOLY] Pipeline ready (%ux%u, SW Raster: %s).\n",
         width,
         height,
         supportsSwRaster ? "Enabled" : "Disabled");
@@ -55,7 +55,7 @@ bool NanitePipeline::Initialize(
     return true;
 }
 
-bool NanitePipeline::Resize(
+bool EternaPolyPipeline::Resize(
     Dx12Context& dx12,
     const DepthBuffer& depthBuffer,
     uint32_t width,
@@ -72,15 +72,15 @@ bool NanitePipeline::Resize(
     return true;
 }
 
-void NanitePipeline::Shutdown(Dx12Context& dx12) {
-    m_vsm.Shutdown(dx12);
+void EternaPolyPipeline::Shutdown(Dx12Context& dx12) {
+    m_eternaShadow.Shutdown(dx12);
     m_visibility.Shutdown(dx12);
     m_culling.Shutdown(dx12);
     m_scene.Shutdown(dx12);
     m_initialized = false;
 }
 
-VsmSceneBindings NanitePipeline::BeginVsmFrame(
+EternaShadowSceneBindings EternaPolyPipeline::BeginEternaShadowFrame(
     uint32_t backBufferIndex,
     const Camera& camera,
     const SunLightSettings& sunSettings,
@@ -88,17 +88,17 @@ VsmSceneBindings NanitePipeline::BeginVsmFrame(
     uint32_t screenHeight,
     bool enableShadows) {
     if (!m_initialized) {
-        return VsmSceneBindings{};
+        return EternaShadowSceneBindings{};
     }
-    return m_vsm.BeginFrame(
+    return m_eternaShadow.BeginFrame(
         backBufferIndex, camera, sunSettings, m_scene, screenWidth, screenHeight, enableShadows);
 }
 
-void NanitePipeline::PrepareFrame(
+void EternaPolyPipeline::PrepareFrame(
     ID3D12GraphicsCommandList10* commandList,
     uint32_t backBufferIndex,
     const Camera& camera,
-    const NaniteRenderOptions& options) {
+    const EternaPolyRenderOptions& options) {
     if (!m_initialized) {
         return;
     }
@@ -108,14 +108,14 @@ void NanitePipeline::PrepareFrame(
     m_culling.BeginFrame(backBufferIndex, camera, m_scene, options);
 }
 
-void NanitePipeline::RenderVisibilityAndShade(
+void EternaPolyPipeline::RenderVisibilityAndShade(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
     DepthBuffer& depthBuffer,
     HdrPipeline& hdrPipeline,
     GpuProfiler& profiler,
     uint32_t sceneCbvIndex,
-    const NaniteRenderOptions& options) {
+    const EternaPolyRenderOptions& options) {
     if (!m_initialized) {
         return;
     }
@@ -125,7 +125,7 @@ void NanitePipeline::RenderVisibilityAndShade(
         commandList,
         rootSignature,
         depthBuffer,
-        m_culling.GetNaniteCbvIndex(),
+        m_culling.GetEternaPolyCbvIndex(),
         options.enableSwRaster);
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterClearVis);
 
@@ -186,13 +186,13 @@ void NanitePipeline::RenderVisibilityAndShade(
         commandList,
         rootSignature,
         depthBuffer,
-        m_culling.GetNaniteCbvIndex(),
+        m_culling.GetEternaPolyCbvIndex(),
         options.enableSwRaster);
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterSwDsv);
 
-    // Virtual Shadow Maps (uses resolved HZB Mip 0 directly — zero extra depth transitions)
+    // EternaShadow Maps (uses resolved HZB Mip 0 directly — zero extra depth transitions)
     if (options.enableShadows) {
-        m_vsm.Execute(
+        m_eternaShadow.Execute(
             commandList,
             rootSignature,
             sceneCbvIndex,
@@ -200,7 +200,7 @@ void NanitePipeline::RenderVisibilityAndShade(
             m_scene,
             true);
     }
-    profiler.Timestamp(commandList, GpuProfiler::SlotAfterVsm);
+    profiler.Timestamp(commandList, GpuProfiler::SlotAfterEternaShadow);
 
     // Wave-scalarized Visibility Buffer shading with analytical barycentric gradients
     m_visibility.ShadeVisibilityBuffer(
@@ -215,13 +215,13 @@ void NanitePipeline::RenderVisibilityAndShade(
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterOpaque);
 }
 
-void NanitePipeline::RenderAlphaBlend(
+void EternaPolyPipeline::RenderAlphaBlend(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
     DepthBuffer& depthBuffer,
     HdrPipeline& hdrPipeline,
     uint32_t sceneCbvIndex,
-    const NaniteRenderOptions& options) {
+    const EternaPolyRenderOptions& options) {
     if (!m_initialized) {
         return;
     }
@@ -237,7 +237,7 @@ void NanitePipeline::RenderAlphaBlend(
         options.viewMode);
 }
 
-void NanitePipeline::EndFrame(
+void EternaPolyPipeline::EndFrame(
     ID3D12GraphicsCommandList10* commandList,
     uint32_t backBufferIndex,
     const Camera& camera) {
@@ -246,6 +246,6 @@ void NanitePipeline::EndFrame(
     }
 
     m_culling.EndFrame(commandList, backBufferIndex, camera);
-    m_vsm.RecordStatsReadback(commandList, backBufferIndex);
+    m_eternaShadow.RecordStatsReadback(commandList, backBufferIndex);
     m_scene.RecordRequestReadback(commandList, backBufferIndex);
 }

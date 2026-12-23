@@ -43,7 +43,7 @@ void PerfBenchmark::Configure(bool enabled, uint32_t warmupFrames) noexcept {
     m_sumVisRasterMs = 0.0;
     m_sumHzbMs = 0.0;
     m_sumSwDsvMs = 0.0;
-    m_sumVsmMs = 0.0;
+    m_sumEternaShadowMs = 0.0;
     m_sumVisShadeMs = 0.0;
     m_sumMeshletsMs = 0.0;
     m_sumSkyMs = 0.0;
@@ -76,7 +76,7 @@ void PerfBenchmark::RecordFrame(const GpuFrameTimings& gpuTimings, float cpuFram
     m_sumVisRasterMs += gpuTimings.visRasterMs;
     m_sumHzbMs += gpuTimings.hzbMs;
     m_sumSwDsvMs += gpuTimings.swDsvMs;
-    m_sumVsmMs += gpuTimings.vsmMs;
+    m_sumEternaShadowMs += gpuTimings.eternaShadowMs;
     m_sumVisShadeMs += gpuTimings.visShadeMs;
     m_sumMeshletsMs += gpuTimings.meshletsMs;
     m_sumSkyMs += gpuTimings.skyMs;
@@ -130,14 +130,14 @@ void PerfBenchmark::PrintReport(const PerfSceneSummary& summary) const {
             summary.culledHzb);
     }
 
-    if (summary.shadowsEnabled && summary.vsmStatsValid) {
+    if (summary.shadowsEnabled && summary.eternaShadowStatsValid) {
         std::fprintf(stdout,
-            "VSM: ReqPages=%u | CachedHits=%u | DirtyPages=%u | ShadowClusters(Opaque:%u Mask:%u)\n",
-            summary.vsmRequestedPages,
-            summary.vsmCachedHits,
-            summary.vsmDirtyPages,
-            summary.vsmOpaqueClusters,
-            summary.vsmMaskClusters);
+            "EternaShadow: ReqPages=%u | CachedHits=%u | DirtyPages=%u | ShadowClusters(Opaque:%u Mask:%u)\n",
+            summary.eternaShadowRequestedPages,
+            summary.eternaShadowCachedHits,
+            summary.eternaShadowDirtyPages,
+            summary.eternaShadowOpaqueClusters,
+            summary.eternaShadowMaskClusters);
     }
 
     if (n == 0) {
@@ -160,7 +160,7 @@ void PerfBenchmark::PrintReport(const PerfSceneSummary& summary) const {
     const double visRasterMs = m_sumVisRasterMs * invN;
     const double hzbMs = m_sumHzbMs * invN;
     const double swDsvMs = m_sumSwDsvMs * invN;
-    const double vsmMs = m_sumVsmMs * invN;
+    const double eternaShadowMs = m_sumEternaShadowMs * invN;
     const double visShadeMs = m_sumVisShadeMs * invN;
     const double geomTotalMs = m_sumMeshletsMs * invN;
     const double skyMs = m_sumSkyMs * invN;
@@ -185,7 +185,7 @@ void PerfBenchmark::PrintReport(const PerfSceneSummary& summary) const {
     std::fprintf(stdout, "  VisRaster:      %.4f ms\n", visRasterMs);
     std::fprintf(stdout, "  HZB Build:      %.4f ms\n", hzbMs);
     std::fprintf(stdout, "  SwDepth->DSV:   %.4f ms\n", swDsvMs);
-    std::fprintf(stdout, "  VSM:            %.4f ms\n", vsmMs);
+    std::fprintf(stdout, "  EternaShadow:   %.4f ms\n", eternaShadowMs);
     std::fprintf(stdout, "  Opaque/Shade:   %.4f ms\n", visShadeMs);
     std::fprintf(stdout, "  Geometry Total: %.4f ms\n", geomTotalMs);
     std::fprintf(stdout, "  Sky:            %.4f ms\n", skyMs);

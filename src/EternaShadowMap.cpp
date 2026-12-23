@@ -1,8 +1,8 @@
-#include "VirtualShadowMap.hpp"
+#include "EternaShadowMap.hpp"
 
 #include "Camera.hpp"
 #include "Dx12Context.hpp"
-#include "NaniteScene.hpp"
+#include "EternaPolyScene.hpp"
 
 #include <d3dx12.h>
 
@@ -16,13 +16,13 @@
 
 namespace {
 
-constexpr uint32_t kAlignedVsmCbSize =
-    (sizeof(VsmFrameConstantsData) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1u) &
+constexpr uint32_t kAlignedEternaShadowCbSize =
+    (sizeof(EternaShadowFrameConstantsData) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1u) &
     ~(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1u);
 
-struct VsmPagesRootConstants {
+struct EternaShadowPagesRootConstants {
     uint32_t sceneCbvIndex;
-    uint32_t vsmCbvIndex;
+    uint32_t eternaShadowCbvIndex;
     uint32_t depthSrvIndex;
     uint32_t prevPageTableSrvIndex;
     uint32_t currPageTableUavIndex;
@@ -38,10 +38,10 @@ struct VsmPagesRootConstants {
     uint32_t reserved0;
     uint32_t reserved1;
 };
-static_assert(sizeof(VsmPagesRootConstants) == 16 * sizeof(uint32_t));
+static_assert(sizeof(EternaShadowPagesRootConstants) == 16 * sizeof(uint32_t));
 
-struct VsmCullRootConstants {
-    uint32_t vsmCbvIndex;
+struct EternaShadowCullRootConstants {
+    uint32_t eternaShadowCbvIndex;
     uint32_t instancesSrvIndex;
     uint32_t primInfoSrvIndex;
     uint32_t bvhNodesSrvIndex;
@@ -58,10 +58,10 @@ struct VsmCullRootConstants {
     uint32_t countersUavIndex;
     uint32_t auxIndex;
 };
-static_assert(sizeof(VsmCullRootConstants) == 16 * sizeof(uint32_t));
+static_assert(sizeof(EternaShadowCullRootConstants) == 16 * sizeof(uint32_t));
 
-struct VsmRasterRootConstants {
-    uint32_t vsmCbvIndex;
+struct EternaShadowRasterRootConstants {
+    uint32_t eternaShadowCbvIndex;
     uint32_t pagePoolSrvIndex;
     uint32_t pageTableSrvIndex;
     uint32_t clustersSrvIndex;
@@ -75,14 +75,14 @@ struct VsmRasterRootConstants {
     uint32_t reserved0;
     uint32_t reserved1[4];
 };
-static_assert(sizeof(VsmRasterRootConstants) == 16 * sizeof(uint32_t));
+static_assert(sizeof(EternaShadowRasterRootConstants) == 16 * sizeof(uint32_t));
 
-enum VsmCounterSlot : uint32_t {
-    kVsmCtrRequestedPages = 4u,
-    kVsmCtrCachedHits = 5u,
-    kVsmCtrDirtyPages = 3u,
-    kVsmCtrOpaqueClusters = 9u,
-    kVsmCtrMaskClusters = 10u,
+enum EternaShadowCounterSlot : uint32_t {
+    kEternaShadowCtrRequestedPages = 4u,
+    kEternaShadowCtrCachedHits = 5u,
+    kEternaShadowCtrDirtyPages = 3u,
+    kEternaShadowCtrOpaqueClusters = 9u,
+    kEternaShadowCtrMaskClusters = 10u,
 };
 
 std::filesystem::path GetExecutableDir() {
@@ -103,12 +103,12 @@ std::filesystem::path GetExecutableDir() {
 bool ReadShaderBytecode(const std::filesystem::path& filePath, std::vector<uint8_t>& outBytes) {
     std::ifstream file(filePath, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
-        std::fprintf(stderr, "[VSM ERROR] Failed to open shader: %s\n", filePath.string().c_str());
+        std::fprintf(stderr, "[EternaShadow ERROR] Failed to open shader: %s\n", filePath.string().c_str());
         return false;
     }
     const std::streamoff size = file.tellg();
     if (size <= 0) {
-        std::fprintf(stderr, "[VSM ERROR] Shader binary empty: %s\n", filePath.string().c_str());
+        std::fprintf(stderr, "[EternaShadow ERROR] Shader binary empty: %s\n", filePath.string().c_str());
         return false;
     }
     outBytes.resize(static_cast<size_t>(size));
@@ -140,7 +140,7 @@ bool CreateComputePso(
     };
     const HRESULT hr = dx12.GetDevice()->CreatePipelineState(&desc, IID_PPV_ARGS(&outPso));
     if (FAILED(hr)) {
-        std::fprintf(stderr, "[VSM ERROR] CreatePipelineState(%ls) failed (0x%08lX)\n", name, static_cast<unsigned long>(hr));
+        std::fprintf(stderr, "[EternaShadow ERROR] CreatePipelineState(%ls) failed (0x%08lX)\n", name, static_cast<unsigned long>(hr));
         return false;
     }
     outPso->SetName(name);
@@ -199,7 +199,7 @@ bool CreateUavOnlyMeshPso(
     };
     const HRESULT hr = dx12.GetDevice()->CreatePipelineState(&desc, IID_PPV_ARGS(&outPso));
     if (FAILED(hr)) {
-        std::fprintf(stderr, "[VSM ERROR] CreatePipelineState(%ls) failed (0x%08lX)\n", name, static_cast<unsigned long>(hr));
+        std::fprintf(stderr, "[EternaShadow ERROR] CreatePipelineState(%ls) failed (0x%08lX)\n", name, static_cast<unsigned long>(hr));
         return false;
     }
     outPso->SetName(name);
@@ -229,7 +229,7 @@ DirectX::XMFLOAT3 Cross3(const DirectX::XMFLOAT3& a, const DirectX::XMFLOAT3& b)
 
 } // namespace
 
-VirtualShadowMap::~VirtualShadowMap() {
+EternaShadowMap::~EternaShadowMap() {
     for (uint32_t i = 0; i < kFrameCount; ++i) {
         if (m_frameConstantsAlloc[i] && m_frameConstantsMapped[i]) {
             m_frameConstantsAlloc[i]->GetResource()->Unmap(0, nullptr);
@@ -245,15 +245,15 @@ VirtualShadowMap::~VirtualShadowMap() {
     }
 }
 
-void VirtualShadowMap::BuildClipmapLevels(
+void EternaShadowMap::BuildClipmapLevels(
     const DirectX::XMFLOAT3& sunDir,
     const DirectX::XMFLOAT3& cameraPos,
     const DirectX::XMFLOAT3& sceneCenter,
     float sceneRadius,
-    const std::array<VsmPageOrigin, kClipmapLevels>& prevOrigins,
+    const std::array<EternaShadowPageOrigin, kClipmapLevels>& prevOrigins,
     bool hasPrevOrigins,
-    std::array<VsmClipmapLevel, kClipmapLevels>& outLevels,
-    std::array<VsmPageOrigin, kClipmapLevels>& outNewOrigins,
+    std::array<EternaShadowClipmapLevel, kClipmapLevels>& outLevels,
+    std::array<EternaShadowPageOrigin, kClipmapLevels>& outNewOrigins,
     DirectX::XMFLOAT3& outLightRight,
     DirectX::XMFLOAT3& outLightUp,
     DirectX::XMFLOAT3& outLightForward,
@@ -285,14 +285,14 @@ void VirtualShadowMap::BuildClipmapLevels(
 
         const int32_t originX = static_cast<int32_t>(std::round(camLx / pageWorldSize));
         const int32_t originY = static_cast<int32_t>(std::round(camLy / pageWorldSize));
-        outNewOrigins[level] = VsmPageOrigin{ originX, originY };
+        outNewOrigins[level] = EternaShadowPageOrigin{ originX, originY };
 
         const float centerLx = static_cast<float>(originX) * pageWorldSize;
         const float centerLy = static_cast<float>(originY) * pageWorldSize;
         const float sx = 2.0f / worldExtent;
         const float sy = 2.0f / worldExtent;
 
-        VsmClipmapLevel cl{};
+        EternaShadowClipmapLevel cl{};
         // Row-vector mul(float4(wp, 1), viewProj) layout:
         cl.viewProj = DirectX::XMFLOAT4X4{
             outLightRight.x * sx, outLightUp.x * sy, outLightForward.x * sz, 0.0f,
@@ -308,7 +308,7 @@ void VirtualShadowMap::BuildClipmapLevels(
     }
 }
 
-bool VirtualShadowMap::Initialize(Dx12Context& dx12) {
+bool EternaShadowMap::Initialize(Dx12Context& dx12) {
     if (m_initialized) {
         return true;
     }
@@ -323,12 +323,12 @@ bool VirtualShadowMap::Initialize(Dx12Context& dx12) {
 
     m_shadowCmpSamplerIndex = dx12.GetSamplerManager().GetDefaultShadowCmpLinearClampIndex();
     m_initialized = true;
-    std::fprintf(stderr, "[VSM] Initialized Virtual Shadow Maps (%u levels, %ux%u virtual, %ux%u physical pool = %u pages).\n",
+    std::fprintf(stderr, "[ETERNASHADOW] Initialized EternaShadow Maps (%u levels, %ux%u virtual, %ux%u physical pool = %u pages).\n",
         kClipmapLevels, kVirtualSize, kVirtualSize, kPhysicalPoolSize, kPhysicalPoolSize, kMaxPhysicalPages);
     return true;
 }
 
-void VirtualShadowMap::Shutdown(Dx12Context& dx12) {
+void EternaShadowMap::Shutdown(Dx12Context& dx12) {
     if (m_physicalPoolSrvIndex != Dx12Context::kInvalidDescriptorIndex) {
         dx12.FreeBindlessSlot(m_physicalPoolSrvIndex);
         m_physicalPoolSrvIndex = Dx12Context::kInvalidDescriptorIndex;
@@ -403,7 +403,7 @@ void VirtualShadowMap::Shutdown(Dx12Context& dx12) {
     m_initialized = false;
 }
 
-bool VirtualShadowMap::CreateBuffer(
+bool EternaShadowMap::CreateBuffer(
     Dx12Context& dx12,
     GpuBuffer& outBuf,
     uint64_t numElements,
@@ -439,7 +439,7 @@ bool VirtualShadowMap::CreateBuffer(
         &allocDesc, &bufDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
         &outBuf.allocation, IID_NULL, nullptr);
     if (FAILED(hr)) {
-        std::fprintf(stderr, "[VSM ERROR] CreateResource3(%ls) failed (0x%08lX)\n", debugName, static_cast<unsigned long>(hr));
+        std::fprintf(stderr, "[EternaShadow ERROR] CreateResource3(%ls) failed (0x%08lX)\n", debugName, static_cast<unsigned long>(hr));
         return false;
     }
     outBuf.allocation->SetName(debugName);
@@ -488,7 +488,7 @@ bool VirtualShadowMap::CreateBuffer(
     return true;
 }
 
-void VirtualShadowMap::ReleaseBuffer(Dx12Context& dx12, GpuBuffer& buf) {
+void EternaShadowMap::ReleaseBuffer(Dx12Context& dx12, GpuBuffer& buf) {
     if (buf.srvIndex != Dx12Context::kInvalidDescriptorIndex) {
         dx12.FreeBindlessSlot(buf.srvIndex);
         buf.srvIndex = Dx12Context::kInvalidDescriptorIndex;
@@ -502,7 +502,7 @@ void VirtualShadowMap::ReleaseBuffer(Dx12Context& dx12, GpuBuffer& buf) {
     buf.access = D3D12_BARRIER_ACCESS_NO_ACCESS;
 }
 
-bool VirtualShadowMap::CreateResources(Dx12Context& dx12) {
+bool EternaShadowMap::CreateResources(Dx12Context& dx12) {
     ID3D12Device16* device = dx12.GetDevice();
     D3D12MA::Allocator* allocator = dx12.GetAllocator();
 
@@ -530,11 +530,11 @@ bool VirtualShadowMap::CreateResources(Dx12Context& dx12) {
     if (FAILED(allocator->CreateResource3(
             &poolAllocDesc, &poolDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
             &m_physicalPoolAlloc, IID_NULL, nullptr))) {
-        std::fprintf(stderr, "[VSM ERROR] CreateResource3(VsmPhysicalPool) failed.\n");
+        std::fprintf(stderr, "[EternaShadow ERROR] CreateResource3(EternaShadowPhysicalPool) failed.\n");
         return false;
     }
-    m_physicalPoolAlloc->SetName(L"VsmPhysicalPool");
-    m_physicalPoolAlloc->GetResource()->SetName(L"VsmPhysicalPool");
+    m_physicalPoolAlloc->SetName(L"EternaShadowPhysicalPool");
+    m_physicalPoolAlloc->GetResource()->SetName(L"EternaShadowPhysicalPool");
 
     m_physicalPoolSrvIndex = dx12.AllocateBindlessSlot();
     m_physicalPoolUavIndex = dx12.AllocateBindlessSlot();
@@ -556,21 +556,21 @@ bool VirtualShadowMap::CreateResources(Dx12Context& dx12) {
     device->CreateShaderResourceView(m_physicalPoolAlloc->GetResource(), &poolSrv, dx12.GetBindlessCpuHandle(m_physicalPoolSrvIndex));
     device->CreateUnorderedAccessView(m_physicalPoolAlloc->GetResource(), nullptr, &poolUav, dx12.GetBindlessCpuHandle(m_physicalPoolUavIndex));
 
-    if (!CreateBuffer(dx12, m_pageTableBuffers[0], kTotalVirtualPages, 4, true, true, L"VsmPageTable_0") ||
-        !CreateBuffer(dx12, m_pageTableBuffers[1], kTotalVirtualPages, 4, true, true, L"VsmPageTable_1") ||
-        !CreateBuffer(dx12, m_physMetaBuffer, kMaxPhysicalPages, sizeof(VsmPhysicalPageMeta), false, true, L"VsmPhysPageMeta") ||
-        !CreateBuffer(dx12, m_freeListBuffer, kMaxPhysicalPages, 4, false, true, L"VsmFreeList") ||
-        !CreateBuffer(dx12, m_evictListBuffer, kMaxPhysicalPages, 4, false, true, L"VsmEvictList") ||
-        !CreateBuffer(dx12, m_dirtyPagesBuffer, kMaxPhysicalPages, 4, false, true, L"VsmDirtyPages") ||
-        !CreateBuffer(dx12, m_dirtyRowMasksBuffer, kClipmapLevels * kPagesPerAxis, 4, true, true, L"VsmDirtyRowMasks") ||
-        !CreateBuffer(dx12, m_levelDirtyFlagsBuffer, kClipmapLevels, 4, true, true, L"VsmLevelDirtyFlags") ||
-        !CreateBuffer(dx12, m_bvhQueueA, kMaxBvhQueueCapacity, 8, false, true, L"VsmBvhQueueA") ||
-        !CreateBuffer(dx12, m_bvhQueueB, kMaxBvhQueueCapacity, 8, false, true, L"VsmBvhQueueB") ||
-        !CreateBuffer(dx12, m_candidateGroups, kMaxCandidateGroupCapacity, 8, false, true, L"VsmCandidateGroups") ||
-        !CreateBuffer(dx12, m_opaqueDrawQueue, kMaxDrawClusterCapacity, 8, true, true, L"VsmOpaqueDrawQueue") ||
-        !CreateBuffer(dx12, m_alphaMaskDrawQueue, kMaxDrawClusterCapacity, 8, true, true, L"VsmMaskDrawQueue") ||
-        !CreateBuffer(dx12, m_countersBuffer, kCounterCount, 4, true, true, L"VsmCounters") ||
-        !CreateBuffer(dx12, m_indirectArgsBuffer, 7 * 3, 4, false, true, L"VsmIndirectArgs")) {
+    if (!CreateBuffer(dx12, m_pageTableBuffers[0], kTotalVirtualPages, 4, true, true, L"EternaShadowPageTable_0") ||
+        !CreateBuffer(dx12, m_pageTableBuffers[1], kTotalVirtualPages, 4, true, true, L"EternaShadowPageTable_1") ||
+        !CreateBuffer(dx12, m_physMetaBuffer, kMaxPhysicalPages, sizeof(EternaShadowPhysicalPageMeta), false, true, L"EternaShadowPhysPageMeta") ||
+        !CreateBuffer(dx12, m_freeListBuffer, kMaxPhysicalPages, 4, false, true, L"EternaShadowFreeList") ||
+        !CreateBuffer(dx12, m_evictListBuffer, kMaxPhysicalPages, 4, false, true, L"EternaShadowEvictList") ||
+        !CreateBuffer(dx12, m_dirtyPagesBuffer, kMaxPhysicalPages, 4, false, true, L"EternaShadowDirtyPages") ||
+        !CreateBuffer(dx12, m_dirtyRowMasksBuffer, kClipmapLevels * kPagesPerAxis, 4, true, true, L"EternaShadowDirtyRowMasks") ||
+        !CreateBuffer(dx12, m_levelDirtyFlagsBuffer, kClipmapLevels, 4, true, true, L"EternaShadowLevelDirtyFlags") ||
+        !CreateBuffer(dx12, m_bvhQueueA, kMaxBvhQueueCapacity, 8, false, true, L"EternaShadowBvhQueueA") ||
+        !CreateBuffer(dx12, m_bvhQueueB, kMaxBvhQueueCapacity, 8, false, true, L"EternaShadowBvhQueueB") ||
+        !CreateBuffer(dx12, m_candidateGroups, kMaxCandidateGroupCapacity, 8, false, true, L"EternaShadowCandidateGroups") ||
+        !CreateBuffer(dx12, m_opaqueDrawQueue, kMaxDrawClusterCapacity, 8, true, true, L"EternaShadowOpaqueDrawQueue") ||
+        !CreateBuffer(dx12, m_alphaMaskDrawQueue, kMaxDrawClusterCapacity, 8, true, true, L"EternaShadowMaskDrawQueue") ||
+        !CreateBuffer(dx12, m_countersBuffer, kCounterCount, 4, true, true, L"EternaShadowCounters") ||
+        !CreateBuffer(dx12, m_indirectArgsBuffer, 7 * 3, 4, false, true, L"EternaShadowIndirectArgs")) {
         return false;
     }
 
@@ -588,7 +588,7 @@ bool VirtualShadowMap::CreateResources(Dx12Context& dx12) {
     const D3D12_RESOURCE_DESC1 cbDesc{
         .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
         .Alignment = 0,
-        .Width = kAlignedVsmCbSize,
+        .Width = kAlignedEternaShadowCbSize,
         .Height = 1,
         .DepthOrArraySize = 1,
         .MipLevels = 1,
@@ -637,7 +637,7 @@ bool VirtualShadowMap::CreateResources(Dx12Context& dx12) {
         }
         const D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc{
             .BufferLocation = m_frameConstantsAlloc[i]->GetResource()->GetGPUVirtualAddress(),
-            .SizeInBytes = kAlignedVsmCbSize,
+            .SizeInBytes = kAlignedEternaShadowCbSize,
         };
         device->CreateConstantBufferView(&cbvDesc, dx12.GetBindlessCpuHandle(m_frameConstantsCbvIndices[i]));
 
@@ -655,22 +655,22 @@ bool VirtualShadowMap::CreateResources(Dx12Context& dx12) {
     return true;
 }
 
-bool VirtualShadowMap::CreatePipelines(Dx12Context& dx12) {
+bool EternaShadowMap::CreatePipelines(Dx12Context& dx12) {
     const std::filesystem::path dir = GetExecutableDir() / L"shaders";
-    if (!CreateComputePso(dx12, dir / L"vsm_clear_counters.cs.dxil", L"VsmClearCountersPSO", m_clearCountersPso) ||
-        !CreateComputePso(dx12, dir / L"vsm_cache_shift.cs.dxil", L"VsmCacheShiftPSO", m_cacheShiftPso) ||
-        !CreateComputePso(dx12, dir / L"vsm_mark_pages.cs.dxil", L"VsmMarkPagesPSO", m_markPagesPso) ||
-        !CreateComputePso(dx12, dir / L"vsm_build_free_list.cs.dxil", L"VsmBuildFreeListPSO", m_buildFreeListPso) ||
-        !CreateComputePso(dx12, dir / L"vsm_assign_pages.cs.dxil", L"VsmAssignPagesPSO", m_assignPagesPso) ||
-        !CreateComputePso(dx12, dir / L"vsm_build_clear_indirect.cs.dxil", L"VsmBuildClearIndPSO", m_buildClearIndPso) ||
-        !CreateComputePso(dx12, dir / L"vsm_clear_dirty_pages.cs.dxil", L"VsmClearDirtyPSO", m_clearDirtyPso) ||
-        !CreateComputePso(dx12, dir / L"vsm_build_dirty_mask.cs.dxil", L"VsmBuildDirtyMaskPSO", m_buildDirtyMaskPso) ||
-        !CreateComputePso(dx12, dir / L"vsm_instance_cull.cs.dxil", L"VsmInstanceCullPSO", m_instanceCullPso) ||
-        !CreateComputePso(dx12, dir / L"vsm_bvh_traverse.cs.dxil", L"VsmBvhTraversePSO", m_bvhTraversePso) ||
-        !CreateComputePso(dx12, dir / L"vsm_group_cut.cs.dxil", L"VsmGroupCutPSO", m_groupCutPso) ||
-        !CreateComputePso(dx12, dir / L"vsm_build_indirect.cs.dxil", L"VsmBuildIndirectPSO", m_buildIndirectPso) ||
-        !CreateUavOnlyMeshPso(dx12, dir / L"vsm_raster.ms.dxil", dir / L"vsm_raster.ps.dxil", L"VsmRasterOpaquePSO", m_rasterOpaquePso) ||
-        !CreateUavOnlyMeshPso(dx12, dir / L"vsm_raster_mask.ms.dxil", dir / L"vsm_raster_mask.ps.dxil", L"VsmRasterMaskPSO", m_rasterMaskPso)) {
+    if (!CreateComputePso(dx12, dir / L"eterna_shadow_clear_counters.cs.dxil", L"EternaShadowClearCountersPSO", m_clearCountersPso) ||
+        !CreateComputePso(dx12, dir / L"eterna_shadow_cache_shift.cs.dxil", L"EternaShadowCacheShiftPSO", m_cacheShiftPso) ||
+        !CreateComputePso(dx12, dir / L"eterna_shadow_mark_pages.cs.dxil", L"EternaShadowMarkPagesPSO", m_markPagesPso) ||
+        !CreateComputePso(dx12, dir / L"eterna_shadow_build_free_list.cs.dxil", L"EternaShadowBuildFreeListPSO", m_buildFreeListPso) ||
+        !CreateComputePso(dx12, dir / L"eterna_shadow_assign_pages.cs.dxil", L"EternaShadowAssignPagesPSO", m_assignPagesPso) ||
+        !CreateComputePso(dx12, dir / L"eterna_shadow_build_clear_indirect.cs.dxil", L"EternaShadowBuildClearIndPSO", m_buildClearIndPso) ||
+        !CreateComputePso(dx12, dir / L"eterna_shadow_clear_dirty_pages.cs.dxil", L"EternaShadowClearDirtyPSO", m_clearDirtyPso) ||
+        !CreateComputePso(dx12, dir / L"eterna_shadow_build_dirty_mask.cs.dxil", L"EternaShadowBuildDirtyMaskPSO", m_buildDirtyMaskPso) ||
+        !CreateComputePso(dx12, dir / L"eterna_shadow_instance_cull.cs.dxil", L"EternaShadowInstanceCullPSO", m_instanceCullPso) ||
+        !CreateComputePso(dx12, dir / L"eterna_shadow_bvh_traverse.cs.dxil", L"EternaShadowBvhTraversePSO", m_bvhTraversePso) ||
+        !CreateComputePso(dx12, dir / L"eterna_shadow_group_cut.cs.dxil", L"EternaShadowGroupCutPSO", m_groupCutPso) ||
+        !CreateComputePso(dx12, dir / L"eterna_shadow_build_indirect.cs.dxil", L"EternaShadowBuildIndirectPSO", m_buildIndirectPso) ||
+        !CreateUavOnlyMeshPso(dx12, dir / L"eterna_shadow_raster.ms.dxil", dir / L"eterna_shadow_raster.ps.dxil", L"EternaShadowRasterOpaquePSO", m_rasterOpaquePso) ||
+        !CreateUavOnlyMeshPso(dx12, dir / L"eterna_shadow_raster_mask.ms.dxil", dir / L"eterna_shadow_raster_mask.ps.dxil", L"EternaShadowRasterMaskPSO", m_rasterMaskPso)) {
         return false;
     }
 
@@ -684,7 +684,7 @@ bool VirtualShadowMap::CreatePipelines(Dx12Context& dx12) {
     if (FAILED(dx12.GetDevice()->CreateCommandSignature(&dispatchDesc, nullptr, IID_PPV_ARGS(&m_dispatchCmdSig)))) {
         return false;
     }
-    m_dispatchCmdSig->SetName(L"VsmDispatchCmdSig");
+    m_dispatchCmdSig->SetName(L"EternaShadowDispatchCmdSig");
 
     const D3D12_INDIRECT_ARGUMENT_DESC meshArg{ .Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH };
     const D3D12_COMMAND_SIGNATURE_DESC meshDesc{
@@ -696,12 +696,12 @@ bool VirtualShadowMap::CreatePipelines(Dx12Context& dx12) {
     if (FAILED(dx12.GetDevice()->CreateCommandSignature(&meshDesc, nullptr, IID_PPV_ARGS(&m_dispatchMeshCmdSig)))) {
         return false;
     }
-    m_dispatchMeshCmdSig->SetName(L"VsmDispatchMeshCmdSig");
+    m_dispatchMeshCmdSig->SetName(L"EternaShadowDispatchMeshCmdSig");
 
     return true;
 }
 
-void VirtualShadowMap::TransitionBuffer(
+void EternaShadowMap::TransitionBuffer(
     ID3D12GraphicsCommandList10* commandList,
     GpuBuffer& buf,
     D3D12_BARRIER_SYNC syncAfter,
@@ -732,7 +732,7 @@ void VirtualShadowMap::TransitionBuffer(
     buf.access = accessAfter;
 }
 
-void VirtualShadowMap::TransitionBuffers(
+void EternaShadowMap::TransitionBuffers(
     ID3D12GraphicsCommandList10* commandList,
     std::initializer_list<BufferTransition> transitions) {
     D3D12_BUFFER_BARRIER barriers[16]{};
@@ -767,7 +767,7 @@ void VirtualShadowMap::TransitionBuffers(
     }
 }
 
-void VirtualShadowMap::TransitionPhysicalPool(
+void EternaShadowMap::TransitionPhysicalPool(
     ID3D12GraphicsCommandList10* commandList,
     D3D12_BARRIER_LAYOUT layoutAfter,
     D3D12_BARRIER_SYNC syncAfter,
@@ -811,29 +811,29 @@ void VirtualShadowMap::TransitionPhysicalPool(
     m_physicalPoolAccess = accessAfter;
 }
 
-VsmSceneBindings VirtualShadowMap::BeginFrame(
+EternaShadowSceneBindings EternaShadowMap::BeginFrame(
     uint32_t backBufferIndex,
     const Camera& camera,
     const SunLightSettings& sunSettings,
-    const NaniteScene& scene,
+    const EternaPolyScene& scene,
     uint32_t screenWidth,
     uint32_t screenHeight,
     bool enableShadows) {
     m_executedThisFrame = false;
     if (!m_initialized || !enableShadows || screenWidth == 0 || screenHeight == 0) {
         m_lastFrameEnabled = false;
-        return VsmSceneBindings{};
+        return EternaShadowSceneBindings{};
     }
 
     const uint32_t slot = backBufferIndex % kFrameCount;
     if (m_statsReadbackValid[slot] && m_statsReadbackMapped[slot]) {
         const uint32_t* ctrs = reinterpret_cast<const uint32_t*>(m_statsReadbackMapped[slot]);
-        m_lastStats = VsmStats{
-            .requestedPages = ctrs[kVsmCtrRequestedPages],
-            .cachedHits = ctrs[kVsmCtrCachedHits],
-            .dirtyPages = ctrs[kVsmCtrDirtyPages],
-            .opaqueClusters = ctrs[kVsmCtrOpaqueClusters],
-            .maskClusters = ctrs[kVsmCtrMaskClusters],
+        m_lastStats = EternaShadowStats{
+            .requestedPages = ctrs[kEternaShadowCtrRequestedPages],
+            .cachedHits = ctrs[kEternaShadowCtrCachedHits],
+            .dirtyPages = ctrs[kEternaShadowCtrDirtyPages],
+            .opaqueClusters = ctrs[kEternaShadowCtrOpaqueClusters],
+            .maskClusters = ctrs[kEternaShadowCtrMaskClusters],
             .valid = true,
         };
         m_statsReadbackValid[slot] = false;
@@ -851,9 +851,9 @@ VsmSceneBindings VirtualShadowMap::BeginFrame(
     const bool sunChanged = m_hasPrevState && (Dot3(sunDir, m_prevSunDir) < 0.999999f);
     const bool invalidateAll = (!m_hasPrevState || !m_lastFrameEnabled || sunChanged);
 
-    VsmFrameConstantsData fc{};
+    EternaShadowFrameConstantsData fc{};
     DirectX::XMFLOAT3 lr{}, lu{}, lf{};
-    std::array<VsmPageOrigin, kClipmapLevels> newOrigins{};
+    std::array<EternaShadowPageOrigin, kClipmapLevels> newOrigins{};
     BuildClipmapLevels(
         sunDir,
         camera.GetPosition(),
@@ -890,7 +890,7 @@ VsmSceneBindings VirtualShadowMap::BeginFrame(
     fc.frameId = m_frameId;
     fc.invalidateAll = invalidateAll ? 1u : 0u;
     fc.instanceCount = scene.GetInstanceCount();
-    fc.pageSizeBytes = kNanitePageSizeBytes;
+    fc.pageSizeBytes = kEternaPolyPageSizeBytes;
     fc.maxBvhQueue = kMaxBvhQueueCapacity;
     fc.maxCandidateGroups = kMaxCandidateGroupCapacity;
     fc.maxDrawClusters = kMaxDrawClusterCapacity;
@@ -901,7 +901,7 @@ VsmSceneBindings VirtualShadowMap::BeginFrame(
     std::memcpy(m_frameConstantsMapped[slot], &fc, sizeof(fc));
     m_currentCbvIndex = m_frameConstantsCbvIndices[slot];
 
-    return VsmSceneBindings{
+    return EternaShadowSceneBindings{
         .cbvIndex = m_currentCbvIndex,
         .pageTableSrvIndex = m_pageTableBuffers[m_currPageTableIdx].srvIndex,
         .physicalPoolSrvIndex = m_physicalPoolSrvIndex,
@@ -909,12 +909,12 @@ VsmSceneBindings VirtualShadowMap::BeginFrame(
     };
 }
 
-void VirtualShadowMap::Execute(
+void EternaShadowMap::Execute(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
     uint32_t sceneCbvIndex,
     uint32_t depthSrvIndex,
-    const NaniteScene& scene,
+    const EternaPolyScene& scene,
     bool enableShadows) {
     if (!m_initialized || !enableShadows || m_currentCbvIndex == Dx12Context::kInvalidDescriptorIndex) {
         return;
@@ -925,9 +925,9 @@ void VirtualShadowMap::Execute(
 
     commandList->SetComputeRootSignature(rootSignature);
 
-    const VsmPagesRootConstants pageRc{
+    const EternaShadowPagesRootConstants pageRc{
         .sceneCbvIndex = sceneCbvIndex,
-        .vsmCbvIndex = m_currentCbvIndex,
+        .eternaShadowCbvIndex = m_currentCbvIndex,
         .depthSrvIndex = depthSrvIndex,
         .prevPageTableSrvIndex = prevPT.srvIndex,
         .currPageTableUavIndex = currPT.uavIndex,
@@ -1019,9 +1019,9 @@ void VirtualShadowMap::Execute(
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
     commandList->ExecuteIndirect(m_dispatchCmdSig.Get(), 1, m_indirectArgsBuffer.allocation->GetResource(), 0, nullptr, 0);
 
-    // 8. GPU-driven Nanite shadow culling against dirty page masks (0 groups when dirtyPages == 0!)
-    VsmCullRootConstants cullRc{
-        .vsmCbvIndex = m_currentCbvIndex,
+    // 8. GPU-driven EternaPoly shadow culling against dirty page masks (0 groups when dirtyPages == 0!)
+    EternaShadowCullRootConstants cullRc{
+        .eternaShadowCbvIndex = m_currentCbvIndex,
         .instancesSrvIndex = scene.GetInstancesSrvIndex(),
         .primInfoSrvIndex = scene.GetPrimInfoSrvIndex(),
         .bvhNodesSrvIndex = scene.GetBvhNodesSrvIndex(),
@@ -1120,8 +1120,8 @@ void VirtualShadowMap::Execute(
     commandList->SetGraphicsRootSignature(rootSignature);
 
     // Opaque shadow clusters
-    const VsmRasterRootConstants opqRc{
-        .vsmCbvIndex = m_currentCbvIndex,
+    const EternaShadowRasterRootConstants opqRc{
+        .eternaShadowCbvIndex = m_currentCbvIndex,
         .pagePoolSrvIndex = scene.GetPagePoolSrvIndex(),
         .pageTableSrvIndex = scene.GetPageTableSrvIndex(),
         .clustersSrvIndex = scene.GetClustersSrvIndex(),
@@ -1131,7 +1131,7 @@ void VirtualShadowMap::Execute(
         .pageTableUavOrSrvIndex = currPT.srvIndex,
         .physicalPoolUavIndex = m_physicalPoolUavIndex,
         .countersSrvIndex = m_countersBuffer.srvIndex,
-        .counterIndex = kVsmCtrOpaqueClusters,
+        .counterIndex = kEternaShadowCtrOpaqueClusters,
         .reserved0 = 0u,
         .reserved1 = {},
     };
@@ -1140,9 +1140,9 @@ void VirtualShadowMap::Execute(
     commandList->ExecuteIndirect(m_dispatchMeshCmdSig.Get(), 1, m_indirectArgsBuffer.allocation->GetResource(), 4u * 12u, nullptr, 0);
 
     // Alpha-mask shadow clusters
-    VsmRasterRootConstants maskRc = opqRc;
+    EternaShadowRasterRootConstants maskRc = opqRc;
     maskRc.drawQueueSrvIndex = m_alphaMaskDrawQueue.srvIndex;
-    maskRc.counterIndex = kVsmCtrMaskClusters;
+    maskRc.counterIndex = kEternaShadowCtrMaskClusters;
     commandList->SetPipelineState(m_rasterMaskPso.Get());
     commandList->SetGraphicsRoot32BitConstants(0, 16, &maskRc, 0);
     commandList->ExecuteIndirect(m_dispatchMeshCmdSig.Get(), 1, m_indirectArgsBuffer.allocation->GetResource(), 5u * 12u, nullptr, 0);
@@ -1162,7 +1162,7 @@ void VirtualShadowMap::Execute(
     m_executedThisFrame = true;
 }
 
-void VirtualShadowMap::RecordStatsReadback(ID3D12GraphicsCommandList10* commandList, uint32_t backBufferIndex) {
+void EternaShadowMap::RecordStatsReadback(ID3D12GraphicsCommandList10* commandList, uint32_t backBufferIndex) {
     if (!m_initialized || !m_executedThisFrame) {
         return;
     }

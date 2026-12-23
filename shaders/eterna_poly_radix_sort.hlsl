@@ -1,7 +1,7 @@
-#include "nanite_common.hlsli"
+#include "eterna_poly_common.hlsli"
 
 cbuffer RootConstants : register(b0) {
-    uint naniteCbvIndex;
+    uint eternaPolyCbvIndex;
     uint countersSrvIndex;
     uint blendQueueUavIndex;
     uint visibleClustersSrvIndex;
@@ -75,7 +75,7 @@ uint BlockPrefixSum(uint val, uint gtid, out uint outTotal) {
 // -----------------------------------------------------------------------------
 [numthreads(1, 1, 1)]
 void RadixBuildArgsCS() {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     StructuredBuffer<uint> counters = ResourceDescriptorHeap[countersSrvIndex];
     RWByteAddressBuffer indirectArgs = ResourceDescriptorHeap[sortIndirectArgsUavIndex];
 
@@ -94,12 +94,12 @@ void RadixBuildArgsCS() {
 // -----------------------------------------------------------------------------
 [numthreads(512, 1, 1)]
 void RadixSingleBlockSortCS(uint gtid : SV_GroupThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     StructuredBuffer<uint> counters = ResourceDescriptorHeap[countersSrvIndex];
     RWStructuredBuffer<uint> blendQueue = ResourceDescriptorHeap[blendQueueUavIndex];
-    StructuredBuffer<NaniteVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
-    StructuredBuffer<NaniteCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
-    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+    StructuredBuffer<EternaPolyVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
+    StructuredBuffer<EternaPolyCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
+    StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
 
     const uint count = min(counters[COUNTER_ALPHA_BLEND], min(fc.maxDrawQueueCapacity, FAST_SORT_MAX));
 
@@ -108,9 +108,9 @@ void RadixSingleBlockSortCS(uint gtid : SV_GroupThreadID) {
         const uint idx = gtid + chunkIdx * 512u;
         if (idx < count) {
             const uint visSlot = blendQueue[idx];
-            const NaniteVisibleCluster vc = visibleClusters[visSlot];
-            const NaniteCluster cl = clusters[vc.clusterIndex];
-            const NaniteInstanceData inst = instances[vc.instanceIndex];
+            const EternaPolyVisibleCluster vc = visibleClusters[visSlot];
+            const EternaPolyCluster cl = clusters[vc.clusterIndex];
+            const EternaPolyInstanceData inst = instances[vc.instanceIndex];
 
             const float3 wc = mul(float4(cl.center, 1.0f), inst.worldMatrix).xyz;
             const float3 diff = wc - fc.cameraPos.xyz;
@@ -167,12 +167,12 @@ void RadixSingleBlockSortCS(uint gtid : SV_GroupThreadID) {
 // -----------------------------------------------------------------------------
 [numthreads(RADIX_BLOCK_SIZE, 1, 1)]
 void RadixBuildKeysCS(uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     StructuredBuffer<uint> counters = ResourceDescriptorHeap[countersSrvIndex];
     RWStructuredBuffer<uint> blendQueue = ResourceDescriptorHeap[blendQueueUavIndex];
-    StructuredBuffer<NaniteVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
-    StructuredBuffer<NaniteCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
-    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+    StructuredBuffer<EternaPolyVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
+    StructuredBuffer<EternaPolyCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
+    StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
     RWStructuredBuffer<uint2> dstKeys = ResourceDescriptorHeap[srcKeysUavIndex];
     RWStructuredBuffer<uint> dstVals = ResourceDescriptorHeap[srcValsUavIndex];
 
@@ -183,9 +183,9 @@ void RadixBuildKeysCS(uint3 dtid : SV_DispatchThreadID) {
     }
 
     const uint visSlot = blendQueue[idx];
-    const NaniteVisibleCluster vc = visibleClusters[visSlot];
-    const NaniteCluster cl = clusters[vc.clusterIndex];
-    const NaniteInstanceData inst = instances[vc.instanceIndex];
+    const EternaPolyVisibleCluster vc = visibleClusters[visSlot];
+    const EternaPolyCluster cl = clusters[vc.clusterIndex];
+    const EternaPolyInstanceData inst = instances[vc.instanceIndex];
 
     const float3 wc = mul(float4(cl.center, 1.0f), inst.worldMatrix).xyz;
     const float3 diff = wc - fc.cameraPos.xyz;
@@ -205,7 +205,7 @@ void RadixBuildKeysCS(uint3 dtid : SV_DispatchThreadID) {
 // -----------------------------------------------------------------------------
 [numthreads(RADIX_BLOCK_SIZE, 1, 1)]
 void RadixHistogramCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     StructuredBuffer<uint> counters = ResourceDescriptorHeap[countersSrvIndex];
     RWStructuredBuffer<uint2> srcKeys = ResourceDescriptorHeap[srcKeysUavIndex];
     RWStructuredBuffer<uint> histograms = ResourceDescriptorHeap[histogramsUavIndex];
@@ -229,7 +229,7 @@ void RadixHistogramCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID, uint
 // -----------------------------------------------------------------------------
 [numthreads(RADIX_BUCKETS, 1, 1)]
 void RadixScanBucketsCS(uint gtid : SV_GroupThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     StructuredBuffer<uint> counters = ResourceDescriptorHeap[countersSrvIndex];
     RWStructuredBuffer<uint> histograms = ResourceDescriptorHeap[histogramsUavIndex];
 
@@ -260,7 +260,7 @@ void RadixScanBucketsCS(uint gtid : SV_GroupThreadID) {
 // -----------------------------------------------------------------------------
 [numthreads(RADIX_BLOCK_SIZE, 1, 1)]
 void RadixScatterCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     StructuredBuffer<uint> counters = ResourceDescriptorHeap[countersSrvIndex];
     RWStructuredBuffer<uint2> srcKeys = ResourceDescriptorHeap[srcKeysUavIndex];
     RWStructuredBuffer<uint> srcVals = ResourceDescriptorHeap[srcValsUavIndex];
@@ -327,7 +327,7 @@ void RadixScatterCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID, uint3 
 // -----------------------------------------------------------------------------
 [numthreads(RADIX_BLOCK_SIZE, 1, 1)]
 void RadixWriteBackCS(uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     StructuredBuffer<uint> counters = ResourceDescriptorHeap[countersSrvIndex];
     RWStructuredBuffer<uint> srcVals = ResourceDescriptorHeap[srcValsUavIndex];
     RWStructuredBuffer<uint> blendQueue = ResourceDescriptorHeap[blendQueueUavIndex];

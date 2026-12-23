@@ -7,7 +7,7 @@
 #include "HdrPipeline.hpp"
 #include "LoadingScreen.hpp"
 #include "MeshletScene.hpp"
-#include "NanitePipeline.hpp"
+#include "EternaPolyPipeline.hpp"
 #include "SamplerManager.hpp"
 #include "SceneConstants.hpp"
 #include "SunAtmosphere.hpp"
@@ -30,7 +30,7 @@
 class Camera;
 
 enum class RenderPath : uint8_t {
-    Nanite = 0,
+    EternaPoly = 0,
     Lod0Meshlet = 1,
 };
 
@@ -80,8 +80,8 @@ public:
         uint32_t height,
         bool enableDebugLayer = kDefaultDebugLayer,
         const std::filesystem::path& scenePath = {},
-        const NaniteSceneBuildOptions& naniteBuildOptions = {},
-        RenderPath renderPath = RenderPath::Nanite,
+        const EternaPolySceneBuildOptions& eternaPolyBuildOptions = {},
+        RenderPath renderPath = RenderPath::EternaPoly,
         const LoadingProgressFn& onProgress = {});
     void Shutdown();
 
@@ -114,7 +114,7 @@ public:
     [[nodiscard]] SamplerManager& GetSamplerManager() noexcept { return m_samplerManager; }
     [[nodiscard]] TextureManager& GetTextureManager() noexcept { return m_textureManager; }
     [[nodiscard]] RenderPath GetRenderPath() const noexcept { return m_renderPath; }
-    [[nodiscard]] const NanitePipeline& GetNanitePipeline() const noexcept { return m_nanitePipeline; }
+    [[nodiscard]] const EternaPolyPipeline& GetEternaPolyPipeline() const noexcept { return m_eternaPolyPipeline; }
     [[nodiscard]] const MeshletScene& GetMeshletScene() const noexcept { return m_meshletScene; }
     [[nodiscard]] DebugOverlay& GetDebugOverlay() noexcept { return m_debugOverlay; }
     [[nodiscard]] const GpuFrameTimings& GetLastGpuTimings() const noexcept { return m_gpuProfiler.GetLastTimings(); }
@@ -187,11 +187,11 @@ private:
     TextureManager m_textureManager;
     SceneConstants m_sceneConstants;
     SunAtmosphere m_sunAtmosphere;
-    NanitePipeline m_nanitePipeline;
+    EternaPolyPipeline m_eternaPolyPipeline;
     MeshletScene m_meshletScene;
     GpuProfiler m_gpuProfiler;
     DebugOverlay m_debugOverlay;
-    RenderPath m_renderPath = RenderPath::Nanite;
+    RenderPath m_renderPath = RenderPath::EternaPoly;
 
     Microsoft::WRL::ComPtr<ID3D12Fence> m_fence;
     HANDLE m_fenceEvent = nullptr;

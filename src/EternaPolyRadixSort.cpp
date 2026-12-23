@@ -1,4 +1,4 @@
-#include "NaniteRadixSort.hpp"
+#include "EternaPolyRadixSort.hpp"
 
 #include "Dx12Context.hpp"
 
@@ -176,9 +176,9 @@ void EmitUavBarriers(ID3D12GraphicsCommandList10* commandList, std::initializer_
 
 } // namespace
 
-NaniteRadixSort::~NaniteRadixSort() = default;
+EternaPolyRadixSort::~EternaPolyRadixSort() = default;
 
-bool NaniteRadixSort::Initialize(Dx12Context& dx12, uint32_t maxCapacity) {
+bool EternaPolyRadixSort::Initialize(Dx12Context& dx12, uint32_t maxCapacity) {
     Shutdown(dx12);
 
     if (!CreateBuffers(dx12, maxCapacity) || !CreatePipelines(dx12)) {
@@ -192,7 +192,7 @@ bool NaniteRadixSort::Initialize(Dx12Context& dx12, uint32_t maxCapacity) {
     return true;
 }
 
-void NaniteRadixSort::Shutdown(Dx12Context& dx12) {
+void EternaPolyRadixSort::Shutdown(Dx12Context& dx12) {
     auto releaseBuf = [&](GpuBuffer& buf) {
         if (buf.uavIndex != Dx12Context::kInvalidDescriptorIndex) {
             dx12.FreeBindlessSlot(buf.uavIndex);
@@ -221,45 +221,45 @@ void NaniteRadixSort::Shutdown(Dx12Context& dx12) {
     m_initialized = false;
 }
 
-bool NaniteRadixSort::CreateBuffers(Dx12Context& dx12, uint32_t maxCapacity) {
+bool EternaPolyRadixSort::CreateBuffers(Dx12Context& dx12, uint32_t maxCapacity) {
     const uint32_t maxBlocks = (maxCapacity + kBlockSize - 1u) / kBlockSize;
     const uint64_t histCount = static_cast<uint64_t>(kRadixBuckets) * maxBlocks;
 
     return CreateRwUavBuffer(
                dx12, static_cast<uint64_t>(maxCapacity) * 8u, maxCapacity, 8u, false,
-               L"NaniteRadixKeysA", m_keysA.allocation, m_keysA.uavIndex) &&
+               L"EternaPolyRadixKeysA", m_keysA.allocation, m_keysA.uavIndex) &&
            CreateRwUavBuffer(
                dx12, static_cast<uint64_t>(maxCapacity) * 8u, maxCapacity, 8u, false,
-               L"NaniteRadixKeysB", m_keysB.allocation, m_keysB.uavIndex) &&
+               L"EternaPolyRadixKeysB", m_keysB.allocation, m_keysB.uavIndex) &&
            CreateRwUavBuffer(
                dx12, static_cast<uint64_t>(maxCapacity) * 4u, maxCapacity, 4u, false,
-               L"NaniteRadixValsA", m_valsA.allocation, m_valsA.uavIndex) &&
+               L"EternaPolyRadixValsA", m_valsA.allocation, m_valsA.uavIndex) &&
            CreateRwUavBuffer(
                dx12, static_cast<uint64_t>(maxCapacity) * 4u, maxCapacity, 4u, false,
-               L"NaniteRadixValsB", m_valsB.allocation, m_valsB.uavIndex) &&
+               L"EternaPolyRadixValsB", m_valsB.allocation, m_valsB.uavIndex) &&
            CreateRwUavBuffer(
                dx12, histCount * 4u, static_cast<uint32_t>(histCount), 4u, false,
-               L"NaniteRadixHistograms", m_histograms.allocation, m_histograms.uavIndex) &&
+               L"EternaPolyRadixHistograms", m_histograms.allocation, m_histograms.uavIndex) &&
            CreateRwUavBuffer(
                dx12, 48u, 12u, 4u, true,
-               L"NaniteRadixIndirectArgs", m_indirectArgs.allocation, m_indirectArgs.uavIndex);
+               L"EternaPolyRadixIndirectArgs", m_indirectArgs.allocation, m_indirectArgs.uavIndex);
 }
 
-bool NaniteRadixSort::CreatePipelines(Dx12Context& dx12) {
+bool EternaPolyRadixSort::CreatePipelines(Dx12Context& dx12) {
     const std::filesystem::path shaderDir = GetExecutableDir() / L"shaders";
-    return CreateComputePso(dx12, shaderDir / L"nanite_radix_build_args.cs.dxil", L"NaniteRadixBuildArgsPSO", m_buildArgsPso) &&
-           CreateComputePso(dx12, shaderDir / L"nanite_radix_single_block.cs.dxil", L"NaniteRadixSingleBlockSortPSO", m_singleBlockSortPso) &&
-           CreateComputePso(dx12, shaderDir / L"nanite_radix_build_keys.cs.dxil", L"NaniteRadixBuildKeysPSO", m_buildKeysPso) &&
-           CreateComputePso(dx12, shaderDir / L"nanite_radix_histogram.cs.dxil", L"NaniteRadixHistogramPSO", m_histogramPso) &&
-           CreateComputePso(dx12, shaderDir / L"nanite_radix_scan_buckets.cs.dxil", L"NaniteRadixScanBucketsPSO", m_scanBucketsPso) &&
-           CreateComputePso(dx12, shaderDir / L"nanite_radix_scatter.cs.dxil", L"NaniteRadixScatterPSO", m_scatterPso) &&
-           CreateComputePso(dx12, shaderDir / L"nanite_radix_write_back.cs.dxil", L"NaniteRadixWriteBackPSO", m_writeBackPso);
+    return CreateComputePso(dx12, shaderDir / L"eterna_poly_radix_build_args.cs.dxil", L"EternaPolyRadixBuildArgsPSO", m_buildArgsPso) &&
+           CreateComputePso(dx12, shaderDir / L"eterna_poly_radix_single_block.cs.dxil", L"EternaPolyRadixSingleBlockSortPSO", m_singleBlockSortPso) &&
+           CreateComputePso(dx12, shaderDir / L"eterna_poly_radix_build_keys.cs.dxil", L"EternaPolyRadixBuildKeysPSO", m_buildKeysPso) &&
+           CreateComputePso(dx12, shaderDir / L"eterna_poly_radix_histogram.cs.dxil", L"EternaPolyRadixHistogramPSO", m_histogramPso) &&
+           CreateComputePso(dx12, shaderDir / L"eterna_poly_radix_scan_buckets.cs.dxil", L"EternaPolyRadixScanBucketsPSO", m_scanBucketsPso) &&
+           CreateComputePso(dx12, shaderDir / L"eterna_poly_radix_scatter.cs.dxil", L"EternaPolyRadixScatterPSO", m_scatterPso) &&
+           CreateComputePso(dx12, shaderDir / L"eterna_poly_radix_write_back.cs.dxil", L"EternaPolyRadixWriteBackPSO", m_writeBackPso);
 }
 
-void NaniteRadixSort::Sort(
+void EternaPolyRadixSort::Sort(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12CommandSignature* dispatchCmdSig,
-    uint32_t naniteCbvIndex,
+    uint32_t eternaPolyCbvIndex,
     uint32_t countersSrvIndex,
     uint32_t blendQueueUavIndex,
     ID3D12Resource* blendQueueResource,
@@ -301,8 +301,8 @@ void NaniteRadixSort::Sort(
         m_indirectArgsInUav = !toIndirectArg;
     };
 
-    NaniteRadixSortRootConstants rc{
-        .naniteCbvIndex = naniteCbvIndex,
+    EternaPolyRadixSortRootConstants rc{
+        .eternaPolyCbvIndex = eternaPolyCbvIndex,
         .countersSrvIndex = countersSrvIndex,
         .blendQueueUavIndex = blendQueueUavIndex,
         .visibleClustersSrvIndex = visibleClustersSrvIndex,

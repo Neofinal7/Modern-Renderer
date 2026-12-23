@@ -1,6 +1,6 @@
 #pragma once
 
-#include "NaniteTypes.hpp"
+#include "EternaPolyTypes.hpp"
 
 #include <D3D12MemAlloc.h>
 #include <d3d12.h>
@@ -11,18 +11,18 @@
 class DepthBuffer;
 class Dx12Context;
 class HdrPipeline;
-class NaniteCulling;
-class NaniteScene;
+class EternaPolyCulling;
+class EternaPolyScene;
 
-class NaniteVisibility final {
+class EternaPolyVisibility final {
 public:
-    NaniteVisibility() = default;
-    ~NaniteVisibility();
+    EternaPolyVisibility() = default;
+    ~EternaPolyVisibility();
 
-    NaniteVisibility(const NaniteVisibility&) = delete;
-    NaniteVisibility& operator=(const NaniteVisibility&) = delete;
-    NaniteVisibility(NaniteVisibility&&) = delete;
-    NaniteVisibility& operator=(NaniteVisibility&&) = delete;
+    EternaPolyVisibility(const EternaPolyVisibility&) = delete;
+    EternaPolyVisibility& operator=(const EternaPolyVisibility&) = delete;
+    EternaPolyVisibility(EternaPolyVisibility&&) = delete;
+    EternaPolyVisibility& operator=(EternaPolyVisibility&&) = delete;
 
     [[nodiscard]] bool Initialize(
         Dx12Context& dx12,
@@ -44,7 +44,7 @@ public:
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
         DepthBuffer& depthBuffer,
-        uint32_t naniteCbvIndex,
+        uint32_t eternaPolyCbvIndex,
         bool enableSwRaster);
 
     // Rasterizes Phase 0 or Phase 1 visible clusters (HW Opaque, HW AlphaMask, SW Opaque).
@@ -52,8 +52,8 @@ public:
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
         DepthBuffer& depthBuffer,
-        const NaniteScene& scene,
-        const NaniteCulling& culling,
+        const EternaPolyScene& scene,
+        const EternaPolyCulling& culling,
         uint32_t sceneCbvIndex,
         uint32_t phaseIndex,
         bool enableSwRaster,
@@ -65,7 +65,7 @@ public:
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
         DepthBuffer& depthBuffer,
-        NaniteCulling& culling,
+        EternaPolyCulling& culling,
         bool enableSwRaster,
         bool mergeFinalVisId);
 
@@ -74,7 +74,7 @@ public:
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
         DepthBuffer& depthBuffer,
-        uint32_t naniteCbvIndex,
+        uint32_t eternaPolyCbvIndex,
         bool enableSwRaster);
 
     // Wave-scalarized compute PBR / debug shading directly to HdrPipeline's HDR UAV.
@@ -82,8 +82,8 @@ public:
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
         HdrPipeline& hdrPipeline,
-        const NaniteScene& scene,
-        const NaniteCulling& culling,
+        const EternaPolyScene& scene,
+        const EternaPolyCulling& culling,
         uint32_t sceneCbvIndex,
         bool enableSwRaster,
         uint32_t viewMode);
@@ -94,8 +94,8 @@ public:
         ID3D12RootSignature* rootSignature,
         DepthBuffer& depthBuffer,
         HdrPipeline& hdrPipeline,
-        const NaniteScene& scene,
-        const NaniteCulling& culling,
+        const EternaPolyScene& scene,
+        const EternaPolyCulling& culling,
         uint32_t sceneCbvIndex,
         uint32_t viewMode);
 

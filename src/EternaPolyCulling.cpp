@@ -1,9 +1,9 @@
-#include "NaniteCulling.hpp"
+#include "EternaPolyCulling.hpp"
 
 #include "Camera.hpp"
 #include "Dx12Context.hpp"
 #include "GpuProfiler.hpp"
-#include "NaniteScene.hpp"
+#include "EternaPolyScene.hpp"
 
 #include <d3dx12.h>
 
@@ -76,7 +76,7 @@ bool CreateComputePso(
 
     const HRESULT hr = dx12.GetDevice()->CreatePipelineState(&desc, IID_PPV_ARGS(&outPso));
     if (FAILED(hr)) {
-        std::fprintf(stderr, "[NANITE ERROR] CreatePipelineState(%ls) failed (0x%08lX)\n", debugName, static_cast<unsigned long>(hr));
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] CreatePipelineState(%ls) failed (0x%08lX)\n", debugName, static_cast<unsigned long>(hr));
         return false;
     }
     outPso->SetName(debugName);
@@ -131,7 +131,7 @@ bool CreateRwBuffer(
         IID_NULL,
         nullptr);
     if (FAILED(hr)) {
-        std::fprintf(stderr, "[NANITE ERROR] CreateResource3(%ls) failed (0x%08lX)\n", debugName, static_cast<unsigned long>(hr));
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] CreateResource3(%ls) failed (0x%08lX)\n", debugName, static_cast<unsigned long>(hr));
         return false;
     }
     outAlloc->SetName(debugName);
@@ -141,7 +141,7 @@ bool CreateRwBuffer(
     outUavIndex = dx12.AllocateBindlessSlot();
     if (outSrvIndex == Dx12Context::kInvalidDescriptorIndex ||
         outUavIndex == Dx12Context::kInvalidDescriptorIndex) {
-        std::fprintf(stderr, "[NANITE ERROR] Bindless descriptor heap exhausted for %ls.\n", debugName);
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] Bindless descriptor heap exhausted for %ls.\n", debugName);
         return false;
     }
 
@@ -196,12 +196,12 @@ void EmitUavBufferBarriers(ID3D12GraphicsCommandList10* cmd, std::initializer_li
 
 } // namespace
 
-NaniteCulling::NaniteCulling() {
+EternaPolyCulling::EternaPolyCulling() {
     m_frameConstantsCbvIndices.fill(UINT32_MAX);
     m_queueTableCbvIndices.fill(UINT32_MAX);
 }
 
-NaniteCulling::~NaniteCulling() {
+EternaPolyCulling::~EternaPolyCulling() {
     for (uint32_t i = 0; i < kFrameCount; ++i) {
         if (m_frameConstantsAlloc[i] && m_frameConstantsMapped[i]) {
             m_frameConstantsAlloc[i]->GetResource()->Unmap(0, nullptr);
@@ -218,9 +218,9 @@ NaniteCulling::~NaniteCulling() {
     m_queueTablesAlloc.Reset();
 }
 
-bool NaniteCulling::Initialize(
+bool EternaPolyCulling::Initialize(
     Dx12Context& dx12,
-    const NaniteScene& scene,
+    const EternaPolyScene& scene,
     uint32_t width,
     uint32_t height,
     bool supportsSwRaster) {
@@ -250,7 +250,7 @@ bool NaniteCulling::Initialize(
     return true;
 }
 
-bool NaniteCulling::Resize(Dx12Context& dx12, uint32_t width, uint32_t height) {
+bool EternaPolyCulling::Resize(Dx12Context& dx12, uint32_t width, uint32_t height) {
     if (!m_initialized || width == 0 || height == 0) {
         return true;
     }
@@ -268,35 +268,35 @@ bool NaniteCulling::Resize(Dx12Context& dx12, uint32_t width, uint32_t height) {
     return true;
 }
 
-bool NaniteCulling::CreateBuffers(Dx12Context& dx12, uint32_t instanceCount) {
+bool EternaPolyCulling::CreateBuffers(Dx12Context& dx12, uint32_t instanceCount) {
     ID3D12Device16* device = dx12.GetDevice();
     D3D12MA::Allocator* allocator = dx12.GetAllocator();
     if (!device || !allocator) {
         return false;
     }
 
-    if (!CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxBvhQueueCapacity) * sizeof(NaniteCandidateItem), kMaxBvhQueueCapacity, sizeof(NaniteCandidateItem), false, L"NaniteBvhQueueA", m_bvhQueueA.allocation, m_bvhQueueA.srvIndex, m_bvhQueueA.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxBvhQueueCapacity) * sizeof(NaniteCandidateItem), kMaxBvhQueueCapacity, sizeof(NaniteCandidateItem), false, L"NaniteBvhQueueB", m_bvhQueueB.allocation, m_bvhQueueB.srvIndex, m_bvhQueueB.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxBvhQueueCapacity) * sizeof(NaniteCandidateItem), kMaxBvhQueueCapacity, sizeof(NaniteCandidateItem), false, L"NanitePhase2BvhQueue", m_phase2BvhQueue.allocation, m_phase2BvhQueue.srvIndex, m_phase2BvhQueue.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxCandidateGroupCapacity) * sizeof(NaniteCandidateItem), kMaxCandidateGroupCapacity, sizeof(NaniteCandidateItem), false, L"NaniteCandidateGroups", m_candidateGroups.allocation, m_candidateGroups.srvIndex, m_candidateGroups.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(instanceCount) * sizeof(uint32_t), instanceCount, sizeof(uint32_t), false, L"NanitePhase2Instances", m_phase2Instances.allocation, m_phase2Instances.srvIndex, m_phase2Instances.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxPhase2ClusterCapacity) * sizeof(NaniteCandidateItem), kMaxPhase2ClusterCapacity, sizeof(NaniteCandidateItem), false, L"NanitePhase2Clusters", m_phase2Clusters.allocation, m_phase2Clusters.srvIndex, m_phase2Clusters.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxVisibleClusterCapacity) * sizeof(NaniteVisibleCluster), kMaxVisibleClusterCapacity, sizeof(NaniteVisibleCluster), false, L"NaniteVisibleClusters", m_visibleClustersBuffer.allocation, m_visibleClustersBuffer.srvIndex, m_visibleClustersBuffer.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"NanitePhase1HwQueue", m_phase1HwQueue.allocation, m_phase1HwQueue.srvIndex, m_phase1HwQueue.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"NanitePhase1SwQueue", m_phase1SwQueue.allocation, m_phase1SwQueue.srvIndex, m_phase1SwQueue.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"NanitePhase1AlphaMaskQueue", m_phase1AlphaMaskQueue.allocation, m_phase1AlphaMaskQueue.srvIndex, m_phase1AlphaMaskQueue.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"NanitePhase2HwQueue", m_phase2HwQueue.allocation, m_phase2HwQueue.srvIndex, m_phase2HwQueue.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"NanitePhase2SwQueue", m_phase2SwQueue.allocation, m_phase2SwQueue.srvIndex, m_phase2SwQueue.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"NanitePhase2AlphaMaskQueue", m_phase2AlphaMaskQueue.allocation, m_phase2AlphaMaskQueue.srvIndex, m_phase2AlphaMaskQueue.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"NaniteAlphaBlendQueue", m_alphaBlendQueue.allocation, m_alphaBlendQueue.srvIndex, m_alphaBlendQueue.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kCounterSlotCount) * sizeof(uint32_t), kCounterSlotCount, sizeof(uint32_t), false, L"NaniteCounters", m_countersBuffer.allocation, m_countersBuffer.srvIndex, m_countersBuffer.uavIndex) ||
-        !CreateRwBuffer(dx12, static_cast<uint64_t>(kIndirectSlotCount) * 16ull, kIndirectSlotCount * 4u, 4u, true, L"NaniteIndirectArgs", m_indirectArgsBuffer.allocation, m_indirectArgsBuffer.srvIndex, m_indirectArgsBuffer.uavIndex)) {
+    if (!CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxBvhQueueCapacity) * sizeof(EternaPolyCandidateItem), kMaxBvhQueueCapacity, sizeof(EternaPolyCandidateItem), false, L"EternaPolyBvhQueueA", m_bvhQueueA.allocation, m_bvhQueueA.srvIndex, m_bvhQueueA.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxBvhQueueCapacity) * sizeof(EternaPolyCandidateItem), kMaxBvhQueueCapacity, sizeof(EternaPolyCandidateItem), false, L"EternaPolyBvhQueueB", m_bvhQueueB.allocation, m_bvhQueueB.srvIndex, m_bvhQueueB.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxBvhQueueCapacity) * sizeof(EternaPolyCandidateItem), kMaxBvhQueueCapacity, sizeof(EternaPolyCandidateItem), false, L"EternaPolyPhase2BvhQueue", m_phase2BvhQueue.allocation, m_phase2BvhQueue.srvIndex, m_phase2BvhQueue.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxCandidateGroupCapacity) * sizeof(EternaPolyCandidateItem), kMaxCandidateGroupCapacity, sizeof(EternaPolyCandidateItem), false, L"EternaPolyCandidateGroups", m_candidateGroups.allocation, m_candidateGroups.srvIndex, m_candidateGroups.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(instanceCount) * sizeof(uint32_t), instanceCount, sizeof(uint32_t), false, L"EternaPolyPhase2Instances", m_phase2Instances.allocation, m_phase2Instances.srvIndex, m_phase2Instances.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxPhase2ClusterCapacity) * sizeof(EternaPolyCandidateItem), kMaxPhase2ClusterCapacity, sizeof(EternaPolyCandidateItem), false, L"EternaPolyPhase2Clusters", m_phase2Clusters.allocation, m_phase2Clusters.srvIndex, m_phase2Clusters.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxVisibleClusterCapacity) * sizeof(EternaPolyVisibleCluster), kMaxVisibleClusterCapacity, sizeof(EternaPolyVisibleCluster), false, L"EternaPolyVisibleClusters", m_visibleClustersBuffer.allocation, m_visibleClustersBuffer.srvIndex, m_visibleClustersBuffer.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"EternaPolyPhase1HwQueue", m_phase1HwQueue.allocation, m_phase1HwQueue.srvIndex, m_phase1HwQueue.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"EternaPolyPhase1SwQueue", m_phase1SwQueue.allocation, m_phase1SwQueue.srvIndex, m_phase1SwQueue.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"EternaPolyPhase1AlphaMaskQueue", m_phase1AlphaMaskQueue.allocation, m_phase1AlphaMaskQueue.srvIndex, m_phase1AlphaMaskQueue.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"EternaPolyPhase2HwQueue", m_phase2HwQueue.allocation, m_phase2HwQueue.srvIndex, m_phase2HwQueue.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"EternaPolyPhase2SwQueue", m_phase2SwQueue.allocation, m_phase2SwQueue.srvIndex, m_phase2SwQueue.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"EternaPolyPhase2AlphaMaskQueue", m_phase2AlphaMaskQueue.allocation, m_phase2AlphaMaskQueue.srvIndex, m_phase2AlphaMaskQueue.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kMaxDrawQueueCapacity) * sizeof(uint32_t), kMaxDrawQueueCapacity, sizeof(uint32_t), false, L"EternaPolyAlphaBlendQueue", m_alphaBlendQueue.allocation, m_alphaBlendQueue.srvIndex, m_alphaBlendQueue.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kCounterSlotCount) * sizeof(uint32_t), kCounterSlotCount, sizeof(uint32_t), false, L"EternaPolyCounters", m_countersBuffer.allocation, m_countersBuffer.srvIndex, m_countersBuffer.uavIndex) ||
+        !CreateRwBuffer(dx12, static_cast<uint64_t>(kIndirectSlotCount) * 16ull, kIndirectSlotCount * 4u, 4u, true, L"EternaPolyIndirectArgs", m_indirectArgsBuffer.allocation, m_indirectArgsBuffer.srvIndex, m_indirectArgsBuffer.uavIndex)) {
         return false;
     }
 
     // Frame constants CBVs (triple buffered)
     constexpr UINT64 kAlignedCbSize =
-        (sizeof(NaniteFrameConstantsData) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
+        (sizeof(EternaPolyFrameConstantsData) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
         ~(static_cast<UINT64>(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) - 1);
     const D3D12_HEAP_TYPE uploadHeap = allocator->IsGPUUploadHeapSupported()
         ? D3D12_HEAP_TYPE_GPU_UPLOAD
@@ -330,7 +330,7 @@ bool NaniteCulling::CreateBuffers(Dx12Context& dx12, uint32_t instanceCount) {
             return false;
         }
         wchar_t name[64];
-        swprintf_s(name, L"NaniteFrameConstants_%u", i);
+        swprintf_s(name, L"EternaPolyFrameConstants_%u", i);
         m_frameConstantsAlloc[i]->SetName(name);
         m_frameConstantsAlloc[i]->GetResource()->SetName(name);
 
@@ -370,8 +370,8 @@ bool NaniteCulling::CreateBuffers(Dx12Context& dx12, uint32_t instanceCount) {
             &m_queueTablesAlloc, IID_NULL, nullptr))) {
         return false;
     }
-    m_queueTablesAlloc->SetName(L"NaniteQueueTables");
-    m_queueTablesAlloc->GetResource()->SetName(L"NaniteQueueTables");
+    m_queueTablesAlloc->SetName(L"EternaPolyQueueTables");
+    m_queueTablesAlloc->GetResource()->SetName(L"EternaPolyQueueTables");
 
     uint8_t* qtMapped = nullptr;
     const D3D12_RANGE qtRead{ 0, 0 };
@@ -379,8 +379,8 @@ bool NaniteCulling::CreateBuffers(Dx12Context& dx12, uint32_t instanceCount) {
         return false;
     }
 
-    auto makeTable = [&](uint32_t phase, uint32_t activeQueueIsB, uint32_t indirectSlot) -> NaniteQueueTable {
-        return NaniteQueueTable{
+    auto makeTable = [&](uint32_t phase, uint32_t activeQueueIsB, uint32_t indirectSlot) -> EternaPolyQueueTable {
+        return EternaPolyQueueTable{
             .visibleClustersUavIndex = m_visibleClustersBuffer.uavIndex,
             .hwQueueUavIndex = (phase == 0u) ? m_phase1HwQueue.uavIndex : m_phase2HwQueue.uavIndex,
             .swQueueUavIndex = (phase == 0u) ? m_phase1SwQueue.uavIndex : m_phase2SwQueue.uavIndex,
@@ -396,7 +396,7 @@ bool NaniteCulling::CreateBuffers(Dx12Context& dx12, uint32_t instanceCount) {
         };
     };
 
-    const NaniteQueueTable tables[kTableVariantCount] = {
+    const EternaPolyQueueTable tables[kTableVariantCount] = {
         makeTable(0u, 0u, UINT32_MAX),            // kTablePhase1BvhA2B
         makeTable(0u, 1u, UINT32_MAX),            // kTablePhase1BvhB2A
         makeTable(0u, 0u, UINT32_MAX),            // kTablePhase1GroupCut
@@ -411,7 +411,7 @@ bool NaniteCulling::CreateBuffers(Dx12Context& dx12, uint32_t instanceCount) {
 
     const D3D12_GPU_VIRTUAL_ADDRESS qtGpuBase = m_queueTablesAlloc->GetResource()->GetGPUVirtualAddress();
     for (uint32_t i = 0; i < kTableVariantCount; ++i) {
-        std::memcpy(qtMapped + i * kQueueTableStride, &tables[i], sizeof(NaniteQueueTable));
+        std::memcpy(qtMapped + i * kQueueTableStride, &tables[i], sizeof(EternaPolyQueueTable));
         m_queueTableCbvIndices[i] = dx12.AllocateBindlessSlot();
         if (m_queueTableCbvIndices[i] == Dx12Context::kInvalidDescriptorIndex) {
             m_queueTablesAlloc->GetResource()->Unmap(0, nullptr);
@@ -454,7 +454,7 @@ bool NaniteCulling::CreateBuffers(Dx12Context& dx12, uint32_t instanceCount) {
             return false;
         }
         wchar_t rbName[64];
-        swprintf_s(rbName, L"NaniteStatsReadback_%u", i);
+        swprintf_s(rbName, L"EternaPolyStatsReadback_%u", i);
         m_statsReadbackAlloc[i]->SetName(rbName);
         m_statsReadbackAlloc[i]->GetResource()->SetName(rbName);
 
@@ -469,7 +469,7 @@ bool NaniteCulling::CreateBuffers(Dx12Context& dx12, uint32_t instanceCount) {
     return true;
 }
 
-bool NaniteCulling::CreateHzbPyramids(Dx12Context& dx12, uint32_t width, uint32_t height) {
+bool EternaPolyCulling::CreateHzbPyramids(Dx12Context& dx12, uint32_t width, uint32_t height) {
     ID3D12Device16* device = dx12.GetDevice();
     D3D12MA::Allocator* allocator = dx12.GetAllocator();
     if (!device || !allocator || width == 0 || height == 0) {
@@ -518,7 +518,7 @@ bool NaniteCulling::CreateHzbPyramids(Dx12Context& dx12, uint32_t width, uint32_
             return false;
         }
         wchar_t name[64];
-        swprintf_s(name, L"NaniteHzbPyramid_%u", p);
+        swprintf_s(name, L"EternaPolyHzbPyramid_%u", p);
         hzb.allocation->SetName(name);
         hzb.allocation->GetResource()->SetName(name);
 
@@ -571,7 +571,7 @@ bool NaniteCulling::CreateHzbPyramids(Dx12Context& dx12, uint32_t width, uint32_
     return true;
 }
 
-void NaniteCulling::ReleaseHzbPyramids(Dx12Context& dx12) {
+void EternaPolyCulling::ReleaseHzbPyramids(Dx12Context& dx12) {
     for (HzbPyramid& hzb : m_hzbPyramids) {
         if (hzb.fullSrvIndex != Dx12Context::kInvalidDescriptorIndex) {
             dx12.FreeBindlessSlot(hzb.fullSrvIndex);
@@ -597,23 +597,23 @@ void NaniteCulling::ReleaseHzbPyramids(Dx12Context& dx12) {
     }
 }
 
-bool NaniteCulling::CreatePipelinesAndSignatures(Dx12Context& dx12) {
+bool EternaPolyCulling::CreatePipelinesAndSignatures(Dx12Context& dx12) {
     const std::filesystem::path exeDir = GetExecutableDir();
     if (exeDir.empty()) {
         return false;
     }
     const std::filesystem::path shaderDir = exeDir / L"shaders";
 
-    if (!CreateComputePso(dx12, shaderDir / L"nanite_clear_frame.cs.dxil", L"NaniteClearFramePSO", m_clearFramePso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_reset_phase2.cs.dxil", L"NaniteResetPhase2PSO", m_resetPhase2QueuesPso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_instance_cull.cs.dxil", L"NaniteInstanceCullPSO", m_instanceCullPso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_phase2_instance_cull.cs.dxil", L"NanitePhase2InstanceCullPSO", m_phase2InstanceCullPso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_bvh_traverse.cs.dxil", L"NaniteBvhTraversePSO", m_bvhTraversePso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_group_cut.cs.dxil", L"NaniteGroupCutPSO", m_groupCutPso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_phase2_cluster_cull.cs.dxil", L"NanitePhase2ClusterCullPSO", m_phase2ClusterCullPso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_build_indirect.cs.dxil", L"NaniteBuildIndirectArgsPSO", m_buildIndirectArgsPso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_build_phase2_bvh_arg.cs.dxil", L"NaniteBuildPhase2BvhArgPSO", m_buildPhase2BvhArgPso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_hzb_downsample.cs.dxil", L"NaniteHzbDownsamplePSO", m_hzbDownsamplePso)) {
+    if (!CreateComputePso(dx12, shaderDir / L"eterna_poly_clear_frame.cs.dxil", L"EternaPolyClearFramePSO", m_clearFramePso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_reset_phase2.cs.dxil", L"EternaPolyResetPhase2PSO", m_resetPhase2QueuesPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_instance_cull.cs.dxil", L"EternaPolyInstanceCullPSO", m_instanceCullPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_phase2_instance_cull.cs.dxil", L"EternaPolyPhase2InstanceCullPSO", m_phase2InstanceCullPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_bvh_traverse.cs.dxil", L"EternaPolyBvhTraversePSO", m_bvhTraversePso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_group_cut.cs.dxil", L"EternaPolyGroupCutPSO", m_groupCutPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_phase2_cluster_cull.cs.dxil", L"EternaPolyPhase2ClusterCullPSO", m_phase2ClusterCullPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_build_indirect.cs.dxil", L"EternaPolyBuildIndirectArgsPSO", m_buildIndirectArgsPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_build_phase2_bvh_arg.cs.dxil", L"EternaPolyBuildPhase2BvhArgPSO", m_buildPhase2BvhArgPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_hzb_downsample.cs.dxil", L"EternaPolyHzbDownsamplePSO", m_hzbDownsamplePso)) {
         return false;
     }
 
@@ -633,7 +633,7 @@ bool NaniteCulling::CreatePipelinesAndSignatures(Dx12Context& dx12) {
         if (FAILED(device->CreateCommandSignature(&sigDesc, nullptr, IID_PPV_ARGS(&m_dispatchCmdSig)))) {
             return false;
         }
-        m_dispatchCmdSig->SetName(L"NaniteIndirectDispatchSig");
+        m_dispatchCmdSig->SetName(L"EternaPolyIndirectDispatchSig");
     }
     {
         const D3D12_INDIRECT_ARGUMENT_DESC argDesc{ .Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH };
@@ -646,21 +646,21 @@ bool NaniteCulling::CreatePipelinesAndSignatures(Dx12Context& dx12) {
         if (FAILED(device->CreateCommandSignature(&sigDesc, nullptr, IID_PPV_ARGS(&m_dispatchMeshCmdSig)))) {
             return false;
         }
-        m_dispatchMeshCmdSig->SetName(L"NaniteIndirectDispatchMeshSig");
+        m_dispatchMeshCmdSig->SetName(L"EternaPolyIndirectDispatchMeshSig");
     }
 
     return true;
 }
 
-void NaniteCulling::BeginFrame(
+void EternaPolyCulling::BeginFrame(
     uint32_t backBufferIndex,
     const Camera& camera,
-    const NaniteScene& scene,
-    const NaniteRenderOptions& options) {
+    const EternaPolyScene& scene,
+    const EternaPolyRenderOptions& options) {
     const uint32_t slot = backBufferIndex % kFrameCount;
     if (m_statsReadbackValid[slot] && m_statsReadbackMapped[slot]) {
         const uint32_t* cnt = reinterpret_cast<const uint32_t*>(m_statsReadbackMapped[slot]);
-        m_lastStats = NaniteCullingStats{
+        m_lastStats = EternaPolyCullingStats{
             .visibleClusters = cnt[kCounterVisibleClusters],
             .phase1HwClusters = cnt[kCounterPhase1Hw],
             .phase1SwClusters = cnt[kCounterPhase1Sw],
@@ -689,7 +689,7 @@ void NaniteCulling::BeginFrame(
     DirectX::XMFLOAT4X4 projFloat{};
     DirectX::XMStoreFloat4x4(&projFloat, projMat);
 
-    NaniteFrameConstantsData fc{};
+    EternaPolyFrameConstantsData fc{};
     DirectX::XMStoreFloat4x4(&fc.viewProj, vpMat);
     DirectX::XMStoreFloat4x4(&fc.view, viewMat);
     fc.prevViewProj = m_hasValidPrevHzb ? m_prevViewProj : fc.viewProj;
@@ -724,21 +724,21 @@ void NaniteCulling::BeginFrame(
     fc.maxVisibleClusterCapacity = kMaxVisibleClusterCapacity;
     fc.maxDrawQueueCapacity = kMaxDrawQueueCapacity;
     fc.instanceCount = scene.GetInstanceCount();
-    fc.pageSizeBytes = kNanitePageSizeBytes;
+    fc.pageSizeBytes = kEternaPolyPageSizeBytes;
     fc.hasValidPrevHzb = m_hasValidPrevHzb ? 1u : 0u;
     fc.viewMode = options.viewMode;
 
     std::memcpy(m_frameConstantsMapped[slot], &fc, sizeof(fc));
 }
 
-void NaniteCulling::SetCullRootConstants(
+void EternaPolyCulling::SetCullRootConstants(
     ID3D12GraphicsCommandList10* commandList,
-    const NaniteScene& scene,
+    const EternaPolyScene& scene,
     uint32_t auxCbvOrValue,
     uint32_t phase2ItemsUav,
     uint32_t hzbSrv) const {
-    const NaniteCullRootConstants rc{
-        .naniteCbvIndex = m_currentCbvIndex,
+    const EternaPolyCullRootConstants rc{
+        .eternaPolyCbvIndex = m_currentCbvIndex,
         .instancesSrvIndex = scene.GetInstancesSrvIndex(),
         .primInfoSrvIndex = scene.GetPrimInfoSrvIndex(),
         .bvhNodesSrvIndex = scene.GetBvhNodesSrvIndex(),
@@ -758,7 +758,7 @@ void NaniteCulling::SetCullRootConstants(
     commandList->SetComputeRoot32BitConstants(0, 16, &rc, 0);
 }
 
-void NaniteCulling::TransitionIndirectArgs(ID3D12GraphicsCommandList10* commandList, bool toIndirectArg) {
+void EternaPolyCulling::TransitionIndirectArgs(ID3D12GraphicsCommandList10* commandList, bool toIndirectArg) {
     if (m_indirectInArgState == toIndirectArg) {
         return;
     }
@@ -780,7 +780,7 @@ void NaniteCulling::TransitionIndirectArgs(ID3D12GraphicsCommandList10* commandL
     m_indirectInArgState = toIndirectArg;
 }
 
-void NaniteCulling::TransitionAllDrawQueuesToUav(ID3D12GraphicsCommandList10* commandList) {
+void EternaPolyCulling::TransitionAllDrawQueuesToUav(ID3D12GraphicsCommandList10* commandList) {
     D3D12_BUFFER_BARRIER barriers[9]{};
     UINT32 count = 0;
     auto addBuf = [&](const GpuBuffer& buf) {
@@ -819,7 +819,7 @@ void NaniteCulling::TransitionAllDrawQueuesToUav(ID3D12GraphicsCommandList10* co
     commandList->Barrier(1, &group);
 }
 
-void NaniteCulling::TransitionDrawQueuesForPhase(
+void EternaPolyCulling::TransitionDrawQueuesForPhase(
     ID3D12GraphicsCommandList10* commandList,
     uint32_t phaseIndex,
     bool toShaderResource) {
@@ -887,7 +887,7 @@ void NaniteCulling::TransitionDrawQueuesForPhase(
     }
 }
 
-void NaniteCulling::TransitionHzbMipsToSrv(ID3D12GraphicsCommandList10* commandList, HzbPyramid& hzb) {
+void EternaPolyCulling::TransitionHzbMipsToSrv(ID3D12GraphicsCommandList10* commandList, HzbPyramid& hzb) {
     std::vector<D3D12_TEXTURE_BARRIER> barriers;
     for (uint32_t m = 0; m < hzb.mipCount; ++m) {
         if (hzb.mipLayouts[m] == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE) {
@@ -924,10 +924,10 @@ void NaniteCulling::TransitionHzbMipsToSrv(ID3D12GraphicsCommandList10* commandL
     }
 }
 
-void NaniteCulling::ExecutePhase1Cull(
+void EternaPolyCulling::ExecutePhase1Cull(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
-    const NaniteScene& scene) {
+    const EternaPolyScene& scene) {
     if (!m_initialized) {
         return;
     }
@@ -1055,7 +1055,7 @@ void NaniteCulling::ExecutePhase1Cull(
     TransitionDrawQueuesForPhase(commandList, 0u, true);
 }
 
-void NaniteCulling::PrepareCurrHzbMip0ForWrite(ID3D12GraphicsCommandList10* commandList) {
+void EternaPolyCulling::PrepareCurrHzbMip0ForWrite(ID3D12GraphicsCommandList10* commandList) {
     HzbPyramid& currHzb = m_hzbPyramids[m_currHzbIdx];
     if (currHzb.mipLayouts.empty() || currHzb.mipLayouts[0] == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS) {
         return;
@@ -1088,7 +1088,7 @@ void NaniteCulling::PrepareCurrHzbMip0ForWrite(ID3D12GraphicsCommandList10* comm
     currHzb.mipLayouts[0] = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
 }
 
-uint32_t NaniteCulling::PrepareCurrHzbMipsForFusedResolve(ID3D12GraphicsCommandList10* commandList) {
+uint32_t EternaPolyCulling::PrepareCurrHzbMipsForFusedResolve(ID3D12GraphicsCommandList10* commandList) {
     HzbPyramid& currHzb = m_hzbPyramids[m_currHzbIdx];
     if (currHzb.mipCount <= 1u) {
         PrepareCurrHzbMip0ForWrite(commandList);
@@ -1156,7 +1156,7 @@ uint32_t NaniteCulling::PrepareCurrHzbMipsForFusedResolve(ID3D12GraphicsCommandL
     return dstMipCount;
 }
 
-void NaniteCulling::FinalizeCurrHzbMipsAfterFusedResolve(ID3D12GraphicsCommandList10* commandList, uint32_t dstMipCount) {
+void EternaPolyCulling::FinalizeCurrHzbMipsAfterFusedResolve(ID3D12GraphicsCommandList10* commandList, uint32_t dstMipCount) {
     HzbPyramid& currHzb = m_hzbPyramids[m_currHzbIdx];
     const uint32_t totalMips = std::min(currHzb.mipCount, 1u + dstMipCount);
     D3D12_TEXTURE_BARRIER barriers[5]{};
@@ -1195,7 +1195,7 @@ void NaniteCulling::FinalizeCurrHzbMipsAfterFusedResolve(ID3D12GraphicsCommandLi
     }
 }
 
-void NaniteCulling::BuildCurrHzbPyramid(
+void EternaPolyCulling::BuildCurrHzbPyramid(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
     uint32_t startBaseMip) {
@@ -1300,7 +1300,7 @@ void NaniteCulling::BuildCurrHzbPyramid(
         const uint32_t m2 = (batchCount >= 3u) ? (baseMip + 3u) : 0u;
         const uint32_t m3 = (batchCount >= 4u) ? (baseMip + 4u) : 0u;
 
-        const NaniteHzbRootConstants rc{
+        const EternaPolyHzbRootConstants rc{
             .srcSrvIndex = currHzb.mipSrvIndices[baseMip],
             .dstUav0 = currHzb.mipUavIndices[m0],
             .dstUav1 = (batchCount >= 2u) ? currHzb.mipUavIndices[m1] : 0u,
@@ -1356,10 +1356,10 @@ void NaniteCulling::BuildCurrHzbPyramid(
     }
 }
 
-void NaniteCulling::ExecutePhase2Cull(
+void EternaPolyCulling::ExecutePhase2Cull(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
-    const NaniteScene& scene,
+    const EternaPolyScene& scene,
     GpuProfiler* profiler) {
     if (!m_initialized) {
         return;
@@ -1422,8 +1422,8 @@ void NaniteCulling::ExecutePhase2Cull(
     // 3. Test Phase 1 HZB-occluded instances -> appends root BVH nodes to Phase2BvhQueue
     commandList->SetPipelineState(m_phase2InstanceCullPso.Get());
     {
-        const NaniteCullRootConstants p2InstRc{
-            .naniteCbvIndex = m_currentCbvIndex,
+        const EternaPolyCullRootConstants p2InstRc{
+            .eternaPolyCbvIndex = m_currentCbvIndex,
             .instancesSrvIndex = scene.GetInstancesSrvIndex(),
             .primInfoSrvIndex = scene.GetPrimInfoSrvIndex(),
             .bvhNodesSrvIndex = scene.GetBvhNodesSrvIndex(),
@@ -1588,7 +1588,7 @@ void NaniteCulling::ExecutePhase2Cull(
     }
 }
 
-void NaniteCulling::EndFrame(
+void EternaPolyCulling::EndFrame(
     ID3D12GraphicsCommandList10* commandList,
     uint32_t backBufferIndex,
     const Camera& camera) {
@@ -1669,7 +1669,7 @@ void NaniteCulling::EndFrame(
     m_currHzbIdx = 1u - m_currHzbIdx;
 }
 
-void NaniteCulling::Shutdown(Dx12Context& dx12) {
+void EternaPolyCulling::Shutdown(Dx12Context& dx12) {
     m_clearFramePso.Reset();
     m_resetPhase2QueuesPso.Reset();
     m_instanceCullPso.Reset();

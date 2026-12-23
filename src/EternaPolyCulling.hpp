@@ -1,7 +1,7 @@
 #pragma once
 
-#include "NaniteRadixSort.hpp"
-#include "NaniteTypes.hpp"
+#include "EternaPolyRadixSort.hpp"
+#include "EternaPolyTypes.hpp"
 
 #include <D3D12MemAlloc.h>
 #include <DirectXMath.h>
@@ -15,9 +15,9 @@
 class Camera;
 class Dx12Context;
 class GpuProfiler;
-class NaniteScene;
+class EternaPolyScene;
 
-struct NaniteRenderOptions {
+struct EternaPolyRenderOptions {
     float errorThresholdPx = 1.0f;
     float swMaxExtentPx = 12.0f;
     bool enableFrustumCull = true;
@@ -28,7 +28,7 @@ struct NaniteRenderOptions {
     uint32_t viewMode = 0u;
 };
 
-struct NaniteCullingStats {
+struct EternaPolyCullingStats {
     uint32_t visibleClusters = 0;
     uint32_t phase1HwClusters = 0;
     uint32_t phase1SwClusters = 0;
@@ -43,7 +43,7 @@ struct NaniteCullingStats {
     bool valid = false;
 };
 
-class NaniteCulling final {
+class EternaPolyCulling final {
 public:
     static constexpr uint32_t kFrameCount = 3u;
     static constexpr uint32_t kMaxBvhQueueCapacity = 2u * 1024u * 1024u;
@@ -52,17 +52,17 @@ public:
     static constexpr uint32_t kMaxVisibleClusterCapacity = 1024u * 1024u;
     static constexpr uint32_t kMaxDrawQueueCapacity = 512u * 1024u;
 
-    NaniteCulling();
-    ~NaniteCulling();
+    EternaPolyCulling();
+    ~EternaPolyCulling();
 
-    NaniteCulling(const NaniteCulling&) = delete;
-    NaniteCulling& operator=(const NaniteCulling&) = delete;
-    NaniteCulling(NaniteCulling&&) = delete;
-    NaniteCulling& operator=(NaniteCulling&&) = delete;
+    EternaPolyCulling(const EternaPolyCulling&) = delete;
+    EternaPolyCulling& operator=(const EternaPolyCulling&) = delete;
+    EternaPolyCulling(EternaPolyCulling&&) = delete;
+    EternaPolyCulling& operator=(EternaPolyCulling&&) = delete;
 
     [[nodiscard]] bool Initialize(
         Dx12Context& dx12,
-        const NaniteScene& scene,
+        const EternaPolyScene& scene,
         uint32_t width,
         uint32_t height,
         bool supportsSwRaster);
@@ -73,13 +73,13 @@ public:
     void BeginFrame(
         uint32_t backBufferIndex,
         const Camera& camera,
-        const NaniteScene& scene,
-        const NaniteRenderOptions& options);
+        const EternaPolyScene& scene,
+        const EternaPolyRenderOptions& options);
 
     void ExecutePhase1Cull(
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
-        const NaniteScene& scene);
+        const EternaPolyScene& scene);
 
     // Call before ResolveVisAndDepthCS writes HZB Mip 0, and after it finishes to build Mips 1..N-1.
     void PrepareCurrHzbMip0ForWrite(ID3D12GraphicsCommandList10* commandList);
@@ -94,7 +94,7 @@ public:
     void ExecutePhase2Cull(
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
-        const NaniteScene& scene,
+        const EternaPolyScene& scene,
         GpuProfiler* profiler = nullptr);
 
     void EndFrame(
@@ -109,7 +109,7 @@ public:
         return m_indirectArgsBuffer.allocation ? m_indirectArgsBuffer.allocation->GetResource() : nullptr;
     }
 
-    [[nodiscard]] uint32_t GetNaniteCbvIndex() const noexcept { return m_currentCbvIndex; }
+    [[nodiscard]] uint32_t GetEternaPolyCbvIndex() const noexcept { return m_currentCbvIndex; }
     [[nodiscard]] uint32_t GetVisibleClustersSrvIndex() const noexcept { return m_visibleClustersBuffer.srvIndex; }
     [[nodiscard]] uint32_t GetCountersSrvIndex() const noexcept { return m_countersBuffer.srvIndex; }
     [[nodiscard]] uint32_t GetPhase1HwQueueSrvIndex() const noexcept { return m_phase1HwQueue.srvIndex; }
@@ -133,7 +133,7 @@ public:
     [[nodiscard]] uint32_t GetCurrHzbFullSrvIndex() const noexcept { return m_hzbPyramids[m_currHzbIdx].fullSrvIndex; }
     [[nodiscard]] uint32_t GetHzbMipCount() const noexcept { return m_hzbPyramids[m_currHzbIdx].mipCount; }
 
-    [[nodiscard]] const NaniteCullingStats& GetLastStats() const noexcept { return m_lastStats; }
+    [[nodiscard]] const EternaPolyCullingStats& GetLastStats() const noexcept { return m_lastStats; }
 
 private:
     struct GpuBuffer {
@@ -174,7 +174,7 @@ private:
 
     void SetCullRootConstants(
         ID3D12GraphicsCommandList10* commandList,
-        const NaniteScene& scene,
+        const EternaPolyScene& scene,
         uint32_t auxCbvOrValue,
         uint32_t phase2ItemsUav,
         uint32_t hzbSrv) const;
@@ -201,7 +201,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildIndirectArgsPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildPhase2BvhArgPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_hzbDownsamplePso;
-    NaniteRadixSort m_radixSort;
+    EternaPolyRadixSort m_radixSort;
 
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_dispatchCmdSig;
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_dispatchMeshCmdSig;
@@ -235,7 +235,7 @@ private:
     uint8_t* m_statsReadbackMapped[kFrameCount]{};
     bool m_statsReadbackValid[kFrameCount]{};
     bool m_statsReadbackUsedOnce[kFrameCount]{};
-    NaniteCullingStats m_lastStats{};
+    EternaPolyCullingStats m_lastStats{};
 
     HzbPyramid m_hzbPyramids[2]{};
     uint32_t m_currHzbIdx = 0;

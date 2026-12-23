@@ -1,8 +1,8 @@
-#include "NaniteScene.hpp"
+#include "EternaPolyScene.hpp"
 
 #include "Dx12Context.hpp"
 #include "GpuUploader.hpp"
-#include "NaniteClodHelpers.hpp"
+#include "EternaPolyClodHelpers.hpp"
 
 #include <clusterlod.h>
 #include <d3dx12.h>
@@ -49,7 +49,7 @@ struct BuiltPrimitiveResult {
     std::vector<MeshletVertex> uniqueVertices;
     std::vector<BuiltLocalGroup> groups;
     std::vector<BuiltLocalCluster> clusters;
-    std::vector<NaniteBvhNode> bvhNodes;
+    std::vector<EternaPolyBvhNode> bvhNodes;
     uint32_t bvhLevelCount = 0;
     uint32_t bvhTreeDepth = 1;
     uint32_t rootGroupLocalIndex = UINT32_MAX;
@@ -161,7 +161,7 @@ BuiltPrimitiveResult BuildSinglePrimitiveClod(const MeshletScene::CpuPrimitiveMe
         };
     }
 
-    const clodConfig cfg = nanite_clod::MakeNaniteClodConfig();
+    const clodConfig cfg = eterna_poly_clod::MakeEternaPolyClodConfig();
 
     static constexpr float kAttributeWeights[5] = { 0.5f, 0.5f, 0.5f, 0.25f, 0.25f };
     clodMesh clodInput{};
@@ -245,23 +245,23 @@ BuiltPrimitiveResult BuildSinglePrimitiveClod(const MeshletScene::CpuPrimitiveMe
     // Replace raw QEM error estimates with conservative accumulated bidirectional Hausdorff bounds
     // before building the BVH hierarchy so both groups and BVH nodes uphold <= threshold px guarantees.
     {
-        std::vector<nanite_clod::ErrorGroupView> errGroups(out.groups.size());
+        std::vector<eterna_poly_clod::ErrorGroupView> errGroups(out.groups.size());
         for (size_t gi = 0; gi < out.groups.size(); ++gi) {
-            errGroups[gi] = nanite_clod::ErrorGroupView{
+            errGroups[gi] = eterna_poly_clod::ErrorGroupView{
                 .clusterOffset = out.groups[gi].clusterOffset,
                 .clusterCount = out.groups[gi].clusterCount,
                 .reportedError = rawGroups[gi].simplified.error,
             };
         }
-        std::vector<nanite_clod::ErrorClusterView> errClusters(out.clusters.size());
+        std::vector<eterna_poly_clod::ErrorClusterView> errClusters(out.clusters.size());
         for (size_t ci = 0; ci < out.clusters.size(); ++ci) {
-            errClusters[ci] = nanite_clod::ErrorClusterView{
+            errClusters[ci] = eterna_poly_clod::ErrorClusterView{
                 .refinedGroup = out.clusters[ci].refinedLocalGroup,
                 .primVertexIndices = out.clusters[ci].primVertexIndices,
                 .localTriangles = out.clusters[ci].localTriangles,
             };
         }
-        const std::vector<float> conservativeErrors = nanite_clod::ComputeConservativeGroupErrors(
+        const std::vector<float> conservativeErrors = eterna_poly_clod::ComputeConservativeGroupErrors(
             errGroups,
             errClusters,
             remappedPositions,
@@ -277,19 +277,19 @@ BuiltPrimitiveResult BuildSinglePrimitiveClod(const MeshletScene::CpuPrimitiveMe
         maxDepth = std::max(maxDepth, g.depth);
     }
     const size_t levelCount = static_cast<size_t>(maxDepth + 1);
-    std::vector<clodNode> nodes(clodBuildHierarchyBound(rawGroups.size(), kNaniteBvhNodeWidth, levelCount));
+    std::vector<clodNode> nodes(clodBuildHierarchyBound(rawGroups.size(), kEternaPolyBvhNodeWidth, levelCount));
     const size_t actualNodes = clodBuildHierarchy(
         nodes.data(),
         rawGroups.data(),
         rawGroups.size(),
-        kNaniteBvhNodeWidth,
+        kEternaPolyBvhNodeWidth,
         levelCount);
     nodes.resize(actualNodes);
 
     out.bvhNodes.resize(actualNodes);
     for (size_t i = 0; i < actualNodes; ++i) {
         const clodNode& src = nodes[i];
-        out.bvhNodes[i] = NaniteBvhNode{
+        out.bvhNodes[i] = EternaPolyBvhNode{
             .center = DirectX::XMFLOAT3{ src.bounds.center[0], src.bounds.center[1], src.bounds.center[2] },
             .radius = src.bounds.radius,
             .error = src.bounds.error,
@@ -313,7 +313,7 @@ BuiltPrimitiveResult BuildSinglePrimitiveClod(const MeshletScene::CpuPrimitiveMe
         maxLevelGroups = std::max(maxLevelGroups, lc);
     }
     uint32_t treeDepth = 1u;
-    for (uint32_t c = maxLevelGroups; c > 1u; c = (c + kNaniteBvhNodeWidth - 1u) / kNaniteBvhNodeWidth) {
+    for (uint32_t c = maxLevelGroups; c > 1u; c = (c + kEternaPolyBvhNodeWidth - 1u) / kEternaPolyBvhNodeWidth) {
         ++treeDepth;
     }
     out.bvhTreeDepth = treeDepth;
@@ -391,7 +391,7 @@ bool CreateBufferWithSrv(
         IID_NULL,
         nullptr);
     if (FAILED(hr)) {
-        std::fprintf(stderr, "[NANITE ERROR] CreateResource3 failed for %ls (0x%08lX)\n", debugName, static_cast<unsigned long>(hr));
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] CreateResource3 failed for %ls (0x%08lX)\n", debugName, static_cast<unsigned long>(hr));
         return false;
     }
     outAlloc->SetName(debugName);
@@ -399,7 +399,7 @@ bool CreateBufferWithSrv(
 
     outSrvIndex = dx12.AllocateBindlessSlot();
     if (outSrvIndex == Dx12Context::kInvalidDescriptorIndex) {
-        std::fprintf(stderr, "[NANITE ERROR] Bindless descriptor heap exhausted for SRV.\n");
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] Bindless descriptor heap exhausted for SRV.\n");
         return false;
     }
 
@@ -424,7 +424,7 @@ bool CreateBufferWithSrv(
     if (allocateUav) {
         outUavIndex = dx12.AllocateBindlessSlot();
         if (outUavIndex == Dx12Context::kInvalidDescriptorIndex) {
-            std::fprintf(stderr, "[NANITE ERROR] Bindless descriptor heap exhausted for UAV.\n");
+            std::fprintf(stderr, "[ETERNAPOLY ERROR] Bindless descriptor heap exhausted for UAV.\n");
             return false;
         }
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
@@ -443,7 +443,7 @@ bool CreateBufferWithSrv(
 
 } // namespace
 
-NaniteScene::~NaniteScene() {
+EternaPolyScene::~EternaPolyScene() {
     m_primInfoBuffer.allocation.Reset();
     m_bvhNodesBuffer.allocation.Reset();
     m_groupsBuffer.allocation.Reset();
@@ -469,7 +469,7 @@ NaniteScene::~NaniteScene() {
     }
 }
 
-bool NaniteScene::BuildNaniteSceneData(
+bool EternaPolyScene::BuildEternaPolySceneData(
     const MeshletScene::CpuSceneData& cpuScene,
     uint32_t stressGridSize,
     BuiltSceneData& outData) {
@@ -494,7 +494,7 @@ bool NaniteScene::BuildNaniteSceneData(
     for (size_t primIdx = 0; primIdx < primCount; ++primIdx) {
         const BuiltPrimitiveResult& pr = primResults[primIdx];
         if (!pr.valid) {
-            outData.primInfos[primIdx] = NanitePrimitiveInfo{
+            outData.primInfos[primIdx] = EternaPolyPrimitiveInfo{
                 .bvhNodeOffset = 0,
                 .bvhLevelCount = 0,
                 .groupOffset = 0,
@@ -517,8 +517,8 @@ bool NaniteScene::BuildNaniteSceneData(
         outData.sourceUniqueTriangles += pr.sourceTriangles;
 
         outData.bvhNodes.reserve(outData.bvhNodes.size() + pr.bvhNodes.size());
-        for (const NaniteBvhNode& n : pr.bvhNodes) {
-            NaniteBvhNode gn = n;
+        for (const EternaPolyBvhNode& n : pr.bvhNodes) {
+            EternaPolyBvhNode gn = n;
             if (gn.group >= 0) {
                 gn.group += static_cast<int32_t>(groupOffset);
             } else {
@@ -530,7 +530,7 @@ bool NaniteScene::BuildNaniteSceneData(
         outData.groups.reserve(outData.groups.size() + pr.groups.size());
         groupOwnerPrim.reserve(outData.groups.size() + pr.groups.size());
         for (const BuiltLocalGroup& lg : pr.groups) {
-            outData.groups.push_back(NaniteGroup{
+            outData.groups.push_back(EternaPolyGroup{
                 .center = DirectX::XMFLOAT3{ lg.simplified.center[0], lg.simplified.center[1], lg.simplified.center[2] },
                 .radius = lg.simplified.radius,
                 .error = lg.simplified.error,
@@ -547,11 +547,11 @@ bool NaniteScene::BuildNaniteSceneData(
             const BuiltLocalCluster& lc = pr.clusters[ci];
             const uint32_t vertCount = static_cast<uint32_t>(lc.primVertexIndices.size());
             const uint32_t triCount = static_cast<uint32_t>(lc.localTriangles.size() / 3);
-            assert(vertCount <= kNaniteMaxVerticesPerCluster);
-            assert(triCount <= kNaniteMaxTrianglesPerCluster);
+            assert(vertCount <= kEternaPolyMaxVerticesPerCluster);
+            assert(triCount <= kEternaPolyMaxTrianglesPerCluster);
 
             // Find depth from parent group later; temporarily set 0, filled below.
-            outData.clusters.push_back(NaniteCluster{
+            outData.clusters.push_back(EternaPolyCluster{
                 .center = DirectX::XMFLOAT3{ lc.bounds.center[0], lc.bounds.center[1], lc.bounds.center[2] },
                 .radius = lc.bounds.radius,
                 .coneApex = lc.coneApex,
@@ -567,7 +567,7 @@ bool NaniteScene::BuildNaniteSceneData(
             });
         }
 
-        outData.primInfos[primIdx] = NanitePrimitiveInfo{
+        outData.primInfos[primIdx] = EternaPolyPrimitiveInfo{
             .bvhNodeOffset = bvhOffset,
             .bvhLevelCount = pr.bvhLevelCount,
             .groupOffset = groupOffset,
@@ -589,12 +589,12 @@ bool NaniteScene::BuildNaniteSceneData(
     const uint32_t totalGroups = static_cast<uint32_t>(outData.groups.size());
     outData.groupParents.resize(totalGroups);
     for (uint32_t g = 0; g < totalGroups; ++g) {
-        const NaniteGroup& grp = outData.groups[g];
+        const EternaPolyGroup& grp = outData.groups[g];
         const uint32_t cOff = grp.clusterOffset;
         const uint32_t cCount = grp.clusterCountAndDepth & 0xFFFFu;
         const uint32_t depth = (grp.clusterCountAndDepth >> 16u) & 0xFFFFu;
         for (uint32_t i = 0; i < cCount; ++i) {
-            NaniteCluster& cl = outData.clusters[cOff + i];
+            EternaPolyCluster& cl = outData.clusters[cOff + i];
             cl.countsAndDepth = (cl.countsAndDepth & 0xFFFFu) | ((depth & 0xFFu) << 16u);
             if (cl.refinedGroup >= 0) {
                 auto& parents = outData.groupParents[static_cast<size_t>(cl.refinedGroup)];
@@ -655,8 +655,8 @@ bool NaniteScene::BuildNaniteSceneData(
 
                 const uint32_t primIdx = groupOwnerPrim[g];
                 const BuiltPrimitiveResult& pr = primResults[primIdx];
-                const NanitePrimitiveInfo& pi = outData.primInfos[primIdx];
-                const NaniteGroup& grp = outData.groups[g];
+                const EternaPolyPrimitiveInfo& pi = outData.primInfos[primIdx];
+                const EternaPolyGroup& grp = outData.groups[g];
                 const uint32_t cCount = grp.clusterCountAndDepth & 0xFFFFu;
 
                 // Estimate incremental bytes for group g
@@ -683,10 +683,10 @@ bool NaniteScene::BuildNaniteSceneData(
                 const size_t candidateTotalBytes =
                     (pageVertices.size() + extraVerts) * sizeof(MeshletVertex) +
                     indexRegionBytes + extraIdxBytes;
-                if (candidateTotalBytes > kNanitePageSizeBytes) {
+                if (candidateTotalBytes > kEternaPolyPageSizeBytes) {
                     if (chosenGroups.empty()) {
-                        std::fprintf(stderr, "[NANITE ERROR] Single group %u exceeds page size (%zu > %u bytes).\n",
-                            g, candidateTotalBytes, kNanitePageSizeBytes);
+                        std::fprintf(stderr, "[ETERNAPOLY ERROR] Single group %u exceeds page size (%zu > %u bytes).\n",
+                            g, candidateTotalBytes, kEternaPolyPageSizeBytes);
                         return false;
                     }
                     break;
@@ -714,18 +714,18 @@ bool NaniteScene::BuildNaniteSceneData(
 
             uint32_t writeCursor = vertRegionBytes;
             for (uint32_t g : chosenGroups) {
-                NaniteGroup& grp = outData.groups[g];
+                EternaPolyGroup& grp = outData.groups[g];
                 grp.pageId = pageId;
                 const uint32_t primIdx = groupOwnerPrim[g];
                 const BuiltPrimitiveResult& pr = primResults[primIdx];
-                const NanitePrimitiveInfo& pi = outData.primInfos[primIdx];
+                const EternaPolyPrimitiveInfo& pi = outData.primInfos[primIdx];
                 const uint32_t cCount = grp.clusterCountAndDepth & 0xFFFFu;
 
                 for (uint32_t ci = 0; ci < cCount; ++ci) {
                     const uint32_t globalClusterIdx = grp.clusterOffset + ci;
                     const uint32_t localClusterIdx = globalClusterIdx - pi.clusterOffset;
                     const BuiltLocalCluster& lc = pr.clusters[localClusterIdx];
-                    NaniteCluster& cl = outData.clusters[globalClusterIdx];
+                    EternaPolyCluster& cl = outData.clusters[globalClusterIdx];
 
                     cl.pageId = pageId;
                     cl.pageVertIdxByteOffset = writeCursor;
@@ -784,7 +784,7 @@ bool NaniteScene::BuildNaniteSceneData(
     }
 
     // 4. Build base instances & compute single-copy world bounds (for stress-grid spacing).
-    std::vector<NaniteInstanceData> baseInstances;
+    std::vector<EternaPolyInstanceData> baseInstances;
     baseInstances.reserve(cpuScene.instances.size());
 
     DirectX::XMFLOAT3 minWorld{
@@ -804,20 +804,20 @@ bool NaniteScene::BuildNaniteSceneData(
             continue;
         }
         const MeshletScene::CpuPrimitiveMesh& prim = cpuScene.primitives[ci.primitiveIndex];
-        const NanitePrimitiveInfo& pi = outData.primInfos[ci.primitiveIndex];
+        const EternaPolyPrimitiveInfo& pi = outData.primInfos[ci.primitiveIndex];
         const uint32_t matFlags = cpuScene.materials[ci.materialIndex].flags;
 
-        uint32_t instFlags = kNaniteInstanceFlagNone;
+        uint32_t instFlags = kEternaPolyInstanceFlagNone;
         if (ci.flipWinding) {
-            instFlags |= kNaniteInstanceFlagFlipWinding;
+            instFlags |= kEternaPolyInstanceFlagFlipWinding;
         }
         if ((matFlags & kMaterialFlagDoubleSided) != 0u) {
-            instFlags |= kNaniteInstanceFlagDoubleSided;
+            instFlags |= kEternaPolyInstanceFlagDoubleSided;
         }
         if ((matFlags & kMaterialFlagAlphaBlend) != 0u) {
-            instFlags |= kNaniteInstanceFlagAlphaBlend;
+            instFlags |= kEternaPolyInstanceFlagAlphaBlend;
         } else if ((matFlags & kMaterialFlagAlphaMask) != 0u) {
-            instFlags |= kNaniteInstanceFlagAlphaMask;
+            instFlags |= kEternaPolyInstanceFlagAlphaMask;
         }
 
         // Precompute orthogonality & uniform-scale check for cone culling (mirrors shader check).
@@ -838,7 +838,7 @@ bool NaniteScene::BuildNaniteSceneData(
                 std::abs(r0r2) <= shearEps &&
                 std::abs(r1r2) <= shearEps;
             if (isOrthogonal && (maxScale <= minScale * 1.01f)) {
-                instFlags |= kNaniteInstanceFlagUniformScale;
+                instFlags |= kEternaPolyInstanceFlagUniformScale;
             }
         }
 
@@ -879,7 +879,7 @@ bool NaniteScene::BuildNaniteSceneData(
             maxWorld.z = std::max(maxWorld.z, wcf.z);
         }
 
-        baseInstances.push_back(NaniteInstanceData{
+        baseInstances.push_back(EternaPolyInstanceData{
             .worldMatrix = ci.worldMatrix,
             .normalMatrix = ci.normalMatrix,
             .posOffset = prim.posOffset,
@@ -914,8 +914,8 @@ bool NaniteScene::BuildNaniteSceneData(
             const float oz = (static_cast<float>(gz) - 0.5f * static_cast<float>(gridN - 1)) * spanZ;
             const DirectX::XMMATRIX offsetMat = DirectX::XMMatrixTranslation(ox, 0.0f, oz);
 
-            for (const NaniteInstanceData& base : baseInstances) {
-                NaniteInstanceData inst = base;
+            for (const EternaPolyInstanceData& base : baseInstances) {
+                EternaPolyInstanceData inst = base;
                 if (gridN > 1u) {
                     const DirectX::XMMATRIX w = DirectX::XMMatrixMultiply(
                         DirectX::XMLoadFloat4x4(&base.worldMatrix),
@@ -937,8 +937,8 @@ bool NaniteScene::BuildNaniteSceneData(
 
     outData.totalInstancedTriangles = baseInstancedTris * static_cast<uint64_t>(gridN) * static_cast<uint64_t>(gridN);
     uint64_t alphaBlendClusterUpperBound = 0;
-    for (const NaniteInstanceData& inst : outData.instances) {
-        if ((inst.flags & kNaniteInstanceFlagAlphaBlend) != 0u) {
+    for (const EternaPolyInstanceData& inst : outData.instances) {
+        if ((inst.flags & kEternaPolyInstanceFlagAlphaBlend) != 0u) {
             alphaBlendClusterUpperBound += primResults[inst.primitiveIndex].lod0ClusterCount;
         }
     }
@@ -956,10 +956,10 @@ bool NaniteScene::BuildNaniteSceneData(
     return true;
 }
 
-bool NaniteScene::Initialize(
+bool EternaPolyScene::Initialize(
     Dx12Context& dx12,
     const std::filesystem::path& scenePath,
-    const NaniteSceneBuildOptions& options,
+    const EternaPolySceneBuildOptions& options,
     const LoadingProgressFn& onProgress) {
     static_cast<void>(dx12.WaitForGpu());
     static_cast<void>(dx12.GetGpuUploader().Flush());
@@ -984,7 +984,7 @@ bool NaniteScene::Initialize(
         }
         std::fprintf(
             stderr,
-            "[NANITE] Loaded glTF '%s': %zu material(s), %zu unique primitive(s), %zu base instance(s).\n",
+            "[ETERNAPOLY] Loaded glTF '%s': %zu material(s), %zu unique primitive(s), %zu base instance(s).\n",
             scenePath.string().c_str(),
             cpuScene.materials.size(),
             cpuScene.primitives.size(),
@@ -998,7 +998,7 @@ bool NaniteScene::Initialize(
         cpuScene = MeshletScene::BuildProceduralIcosphere(dx12, subdiv);
         std::fprintf(
             stderr,
-            "[NANITE] Generated procedural icosphere (subdiv %u): %zu vertices, %zu triangles.\n",
+            "[ETERNAPOLY] Generated procedural icosphere (subdiv %u): %zu vertices, %zu triangles.\n",
             subdiv,
             cpuScene.primitives[0].positions.size(),
             cpuScene.primitives[0].indices.size() / 3);
@@ -1006,11 +1006,11 @@ bool NaniteScene::Initialize(
     }
 
     if (onProgress) {
-        onProgress(0.45f, "Building Nanite CLOD DAG & virtual geometry pages...");
+        onProgress(0.45f, "Building EternaPoly CLOD DAG & virtual geometry pages...");
     }
     BuiltSceneData builtData{};
-    if (!BuildNaniteSceneData(cpuScene, options.stressGridSize, builtData)) {
-        std::fprintf(stderr, "[NANITE ERROR] Failed to build Nanite CLOD DAG & Virtual Pages.\n");
+    if (!BuildEternaPolySceneData(cpuScene, options.stressGridSize, builtData)) {
+        std::fprintf(stderr, "[ETERNAPOLY ERROR] Failed to build EternaPoly CLOD DAG & Virtual Pages.\n");
         cleanupOnFailure();
         return false;
     }
@@ -1029,7 +1029,7 @@ bool NaniteScene::Initialize(
     m_totalInstancedTriangles = builtData.totalInstancedTriangles;
 
     if (onProgress) {
-        onProgress(0.75f, "Uploading Nanite GPU buffers & page pool...");
+        onProgress(0.75f, "Uploading EternaPoly GPU buffers & page pool...");
     }
     if (!CreateAndUploadBuffers(dx12, std::move(builtData), options)) {
         cleanupOnFailure();
@@ -1046,7 +1046,7 @@ bool NaniteScene::Initialize(
 
     std::fprintf(
         stderr,
-        "[NANITE] Built %u cluster(s) (%u LOD0) in %u group(s) across %u DAG level(s), %u BVH node(s), %u page(s) (pool: %u/%u slots = %.1f MB), %llu total virtual tris.\n",
+        "[ETERNAPOLY] Built %u cluster(s) (%u LOD0) in %u group(s) across %u DAG level(s), %u BVH node(s), %u page(s) (pool: %u/%u slots = %.1f MB), %llu total virtual tris.\n",
         m_uniqueClusterCount,
         m_lod0ClusterCount,
         m_groupCount,
@@ -1061,10 +1061,10 @@ bool NaniteScene::Initialize(
     return true;
 }
 
-bool NaniteScene::CreateAndUploadBuffers(
+bool EternaPolyScene::CreateAndUploadBuffers(
     Dx12Context& dx12,
     BuiltSceneData&& builtData,
-    const NaniteSceneBuildOptions& options) {
+    const EternaPolySceneBuildOptions& options) {
     GpuUploader& uploader = dx12.GetGpuUploader();
     D3D12MA::Allocator* allocator = dx12.GetAllocator();
     if (!allocator) {
@@ -1086,14 +1086,14 @@ bool NaniteScene::CreateAndUploadBuffers(
         }
     }
 
-    const uint32_t budgetPages = std::max<uint32_t>(1u, (options.vramBudgetMb * 1024u * 1024u) / kNanitePageSizeBytes);
+    const uint32_t budgetPages = std::max<uint32_t>(1u, (options.vramBudgetMb * 1024u * 1024u) / kEternaPolyPageSizeBytes);
     // Ensure all pinned root pages plus at least a small streaming scratch pool fit.
     m_physicalSlotCount = std::min(m_totalPages, std::max(budgetPages, pinnedCount + 4u));
     if (m_physicalSlotCount < pinnedCount) {
         m_physicalSlotCount = pinnedCount;
     }
 
-    m_pageTableCpu.assign(m_totalPages, kNaniteInvalidPageSlot);
+    m_pageTableCpu.assign(m_totalPages, kEternaPolyInvalidPageSlot);
     m_groupResidencyCpu.assign(m_groupCount, 0u);
     m_pageLastUsedFrame.assign(m_totalPages, 0u);
     m_pageResidentChildRefCount.assign(m_totalPages, 0u);
@@ -1131,16 +1131,16 @@ bool NaniteScene::CreateAndUploadBuffers(
         return uploader.UploadBuffer(dst.allocation->GetResource(), srcData, byteSize);
     };
 
-    if (!createAndUploadStatic(m_primInfoBuffer, builtData.primInfos.data(), static_cast<uint32_t>(builtData.primInfos.size()), sizeof(NanitePrimitiveInfo), L"NanitePrimInfo") ||
-        !createAndUploadStatic(m_bvhNodesBuffer, builtData.bvhNodes.data(), static_cast<uint32_t>(builtData.bvhNodes.size()), sizeof(NaniteBvhNode), L"NaniteBvhNodes") ||
-        !createAndUploadStatic(m_groupsBuffer, builtData.groups.data(), static_cast<uint32_t>(builtData.groups.size()), sizeof(NaniteGroup), L"NaniteGroups") ||
-        !createAndUploadStatic(m_clustersBuffer, builtData.clusters.data(), static_cast<uint32_t>(builtData.clusters.size()), sizeof(NaniteCluster), L"NaniteClusters") ||
-        !createAndUploadStatic(m_materialsBuffer, builtData.materials.data(), static_cast<uint32_t>(builtData.materials.size()), sizeof(MaterialData), L"NaniteMaterials") ||
-        !createAndUploadStatic(m_instancesBuffer, builtData.instances.data(), static_cast<uint32_t>(builtData.instances.size()), sizeof(NaniteInstanceData), L"NaniteInstances")) {
+    if (!createAndUploadStatic(m_primInfoBuffer, builtData.primInfos.data(), static_cast<uint32_t>(builtData.primInfos.size()), sizeof(EternaPolyPrimitiveInfo), L"EternaPolyPrimInfo") ||
+        !createAndUploadStatic(m_bvhNodesBuffer, builtData.bvhNodes.data(), static_cast<uint32_t>(builtData.bvhNodes.size()), sizeof(EternaPolyBvhNode), L"EternaPolyBvhNodes") ||
+        !createAndUploadStatic(m_groupsBuffer, builtData.groups.data(), static_cast<uint32_t>(builtData.groups.size()), sizeof(EternaPolyGroup), L"EternaPolyGroups") ||
+        !createAndUploadStatic(m_clustersBuffer, builtData.clusters.data(), static_cast<uint32_t>(builtData.clusters.size()), sizeof(EternaPolyCluster), L"EternaPolyClusters") ||
+        !createAndUploadStatic(m_materialsBuffer, builtData.materials.data(), static_cast<uint32_t>(builtData.materials.size()), sizeof(MaterialData), L"EternaPolyMaterials") ||
+        !createAndUploadStatic(m_instancesBuffer, builtData.instances.data(), static_cast<uint32_t>(builtData.instances.size()), sizeof(EternaPolyInstanceData), L"EternaPolyInstances")) {
         return false;
     }
 
-    const uint64_t poolBytes = static_cast<uint64_t>(m_physicalSlotCount) * static_cast<uint64_t>(kNanitePageSizeBytes);
+    const uint64_t poolBytes = static_cast<uint64_t>(m_physicalSlotCount) * static_cast<uint64_t>(kEternaPolyPageSizeBytes);
     if (!CreateBufferWithSrv(
             dx12,
             D3D12_HEAP_TYPE_DEFAULT,
@@ -1150,7 +1150,7 @@ bool NaniteScene::CreateAndUploadBuffers(
             4u,
             true,
             false,
-            L"NaniteVirtualPagePool",
+            L"EternaPolyVirtualPagePool",
             m_pagePoolBuffer.allocation,
             m_pagePoolBuffer.srvIndex,
             m_pagePoolBuffer.uavIndex)) {
@@ -1166,7 +1166,7 @@ bool NaniteScene::CreateAndUploadBuffers(
             sizeof(uint32_t),
             false,
             false,
-            L"NanitePageTable",
+            L"EternaPolyPageTable",
             m_pageTableBuffer.allocation,
             m_pageTableBuffer.srvIndex,
             m_pageTableBuffer.uavIndex)) {
@@ -1182,7 +1182,7 @@ bool NaniteScene::CreateAndUploadBuffers(
             sizeof(uint32_t),
             false,
             false,
-            L"NaniteGroupResidency",
+            L"EternaPolyGroupResidency",
             m_groupResidencyBuffer.allocation,
             m_groupResidencyBuffer.srvIndex,
             m_groupResidencyBuffer.uavIndex)) {
@@ -1198,7 +1198,7 @@ bool NaniteScene::CreateAndUploadBuffers(
             sizeof(uint32_t),
             false,
             true,
-            L"NanitePageRequests",
+            L"EternaPolyPageRequests",
             m_pageRequestsBuffer.allocation,
             m_pageRequestsBuffer.srvIndex,
             m_pageRequestsBuffer.uavIndex)) {
@@ -1239,11 +1239,11 @@ bool NaniteScene::CreateAndUploadBuffers(
             IID_NULL,
             nullptr);
         if (FAILED(hr)) {
-            std::fprintf(stderr, "[NANITE ERROR] CreateResource3(PageRequestReadback) failed (0x%08lX)\n", static_cast<unsigned long>(hr));
+            std::fprintf(stderr, "[ETERNAPOLY ERROR] CreateResource3(PageRequestReadback) failed (0x%08lX)\n", static_cast<unsigned long>(hr));
             return false;
         }
         wchar_t rbName[64];
-        swprintf_s(rbName, L"NanitePageRequestReadback_%u", i);
+        swprintf_s(rbName, L"EternaPolyPageRequestReadback_%u", i);
         m_requestReadbackAllocations[i]->SetName(rbName);
         m_requestReadbackAllocations[i]->GetResource()->SetName(rbName);
 
@@ -1258,7 +1258,7 @@ bool NaniteScene::CreateAndUploadBuffers(
 
     // Create triple-buffered UPLOAD staging buffers for race-free per-frame DIRECT queue streaming copies.
     m_streamStagingCapacity =
-        static_cast<uint64_t>(kMaxPageUploadsPerFrame) * kNanitePageSizeBytes +
+        static_cast<uint64_t>(kMaxPageUploadsPerFrame) * kEternaPolyPageSizeBytes +
         static_cast<uint64_t>(m_totalPages) * sizeof(uint32_t) +
         static_cast<uint64_t>(m_groupCount) * sizeof(uint32_t) +
         256u;
@@ -1294,11 +1294,11 @@ bool NaniteScene::CreateAndUploadBuffers(
             IID_NULL,
             nullptr);
         if (FAILED(hr)) {
-            std::fprintf(stderr, "[NANITE ERROR] CreateResource3(StreamStaging) failed (0x%08lX)\n", static_cast<unsigned long>(hr));
+            std::fprintf(stderr, "[ETERNAPOLY ERROR] CreateResource3(StreamStaging) failed (0x%08lX)\n", static_cast<unsigned long>(hr));
             return false;
         }
         wchar_t sName[64];
-        swprintf_s(sName, L"NaniteStreamStaging_%u", i);
+        swprintf_s(sName, L"EternaPolyStreamStaging_%u", i);
         m_streamStagingAllocations[i]->SetName(sName);
         m_streamStagingAllocations[i]->GetResource()->SetName(sName);
 
@@ -1313,13 +1313,13 @@ bool NaniteScene::CreateAndUploadBuffers(
     std::vector<uint32_t> dirtyPages;
     std::vector<uint32_t> dirtyGroups;
     uint32_t residentCount = 0;
-    std::vector<uint8_t> initialPoolStaging(static_cast<size_t>(m_physicalSlotCount) * kNanitePageSizeBytes, 0);
+    std::vector<uint8_t> initialPoolStaging(static_cast<size_t>(m_physicalSlotCount) * kEternaPolyPageSizeBytes, 0);
 
     auto stageInitialPage = [&](uint32_t pageId, uint32_t slot) {
         const std::vector<uint8_t>& payload = m_cpuPagePayloads[pageId];
         if (!payload.empty()) {
             std::memcpy(
-                initialPoolStaging.data() + static_cast<size_t>(slot) * kNanitePageSizeBytes,
+                initialPoolStaging.data() + static_cast<size_t>(slot) * kEternaPolyPageSizeBytes,
                 payload.data(),
                 payload.size());
         }
@@ -1341,12 +1341,12 @@ bool NaniteScene::CreateAndUploadBuffers(
 
     if (!options.streamOnDemand) {
         for (uint32_t p = 0; p < m_totalPages && !m_freePhysicalSlots.empty(); ++p) {
-            if (m_pageTableCpu[p] != kNaniteInvalidPageSlot) {
+            if (m_pageTableCpu[p] != kEternaPolyInvalidPageSlot) {
                 continue;
             }
             bool parentsReady = true;
             for (uint32_t parentPage : m_pageParentPages[p]) {
-                if (m_pageTableCpu[parentPage] == kNaniteInvalidPageSlot) {
+                if (m_pageTableCpu[parentPage] == kEternaPolyInvalidPageSlot) {
                     parentsReady = false;
                     break;
                 }
@@ -1360,7 +1360,7 @@ bool NaniteScene::CreateAndUploadBuffers(
         }
     }
 
-    const uint64_t initialPoolBytes = static_cast<uint64_t>(residentCount) * kNanitePageSizeBytes;
+    const uint64_t initialPoolBytes = static_cast<uint64_t>(residentCount) * kEternaPolyPageSizeBytes;
     if (initialPoolBytes > 0) {
         if (!uploader.UploadBuffer(
                 m_pagePoolBuffer.allocation->GetResource(),
@@ -1395,7 +1395,7 @@ bool NaniteScene::CreateAndUploadBuffers(
     }
     m_requestsInitializedForClear = true;
 
-    m_streamingStats = NaniteStreamingStats{
+    m_streamingStats = EternaPolyStreamingStats{
         .residentPages = residentCount,
         .pinnedPages = pinnedCount,
         .totalPages = m_totalPages,
@@ -1403,13 +1403,13 @@ bool NaniteScene::CreateAndUploadBuffers(
         .pagesUploadedLastFrame = residentCount,
         .pagesEvictedLastFrame = 0,
         .poolCapacityBytes = poolBytes,
-        .residentBytes = static_cast<uint64_t>(residentCount) * kNanitePageSizeBytes,
+        .residentBytes = static_cast<uint64_t>(residentCount) * kEternaPolyPageSizeBytes,
     };
 
     return true;
 }
 
-void NaniteScene::RecomputeGroupResidencyForPages(
+void EternaPolyScene::RecomputeGroupResidencyForPages(
     const std::vector<uint32_t>& affectedPages,
     std::vector<uint32_t>& outDirtyGroups) {
     // Propagate residency from modified pages to their groups and child groups.
@@ -1426,7 +1426,7 @@ void NaniteScene::RecomputeGroupResidencyForPages(
 
         bool pageChanged = false;
         for (uint32_t g : m_pageGroups[p]) {
-            uint32_t nextRes = (m_pageTableCpu[p] != kNaniteInvalidPageSlot) ? 1u : 0u;
+            uint32_t nextRes = (m_pageTableCpu[p] != kEternaPolyInvalidPageSlot) ? 1u : 0u;
             if (nextRes != 0u) {
                 for (uint32_t parentG : m_groupParents[g]) {
                     if (m_groupResidencyCpu[parentG] == 0u) {
@@ -1450,12 +1450,12 @@ void NaniteScene::RecomputeGroupResidencyForPages(
     }
 }
 
-void NaniteScene::ActivatePage(
+void EternaPolyScene::ActivatePage(
     uint32_t pageId,
     uint32_t physicalSlot,
     std::vector<uint32_t>& outDirtyPages,
     std::vector<uint32_t>& outDirtyGroups) {
-    assert(m_pageTableCpu[pageId] == kNaniteInvalidPageSlot);
+    assert(m_pageTableCpu[pageId] == kEternaPolyInvalidPageSlot);
     m_pageTableCpu[pageId] = physicalSlot;
     m_pageLastUsedFrame[pageId] = m_frameNumber;
     for (uint32_t parentPage : m_pageParentPages[pageId]) {
@@ -1465,7 +1465,7 @@ void NaniteScene::ActivatePage(
     RecomputeGroupResidencyForPages({ pageId }, outDirtyGroups);
 }
 
-void NaniteScene::EvictUnusedPagesIfNeeded(
+void EternaPolyScene::EvictUnusedPagesIfNeeded(
     uint32_t neededSlots,
     std::vector<uint32_t>& outDirtyPages,
     std::vector<uint32_t>& outDirtyGroups) {
@@ -1475,7 +1475,7 @@ void NaniteScene::EvictUnusedPagesIfNeeded(
         uint32_t bestPage = UINT32_MAX;
         uint64_t oldestFrame = UINT64_MAX;
         for (uint32_t p = 0; p < m_totalPages; ++p) {
-            if (m_pageIsRoot[p] || m_pageTableCpu[p] == kNaniteInvalidPageSlot) {
+            if (m_pageIsRoot[p] || m_pageTableCpu[p] == kEternaPolyInvalidPageSlot) {
                 continue;
             }
             if (m_pageResidentChildRefCount[p] > 0u) {
@@ -1492,7 +1492,7 @@ void NaniteScene::EvictUnusedPagesIfNeeded(
         // Only evict pages not touched in the last couple frames if possible; if pressure is tight, evict anyway
         // and place the physical slot in m_pendingFreeSlots so GPU frames in flight never see overwritten memory.
         const uint32_t slot = m_pageTableCpu[bestPage];
-        m_pageTableCpu[bestPage] = kNaniteInvalidPageSlot;
+        m_pageTableCpu[bestPage] = kEternaPolyInvalidPageSlot;
         for (uint32_t parentPage : m_pageParentPages[bestPage]) {
             assert(m_pageResidentChildRefCount[parentPage] > 0u);
             --m_pageResidentChildRefCount[parentPage];
@@ -1514,7 +1514,7 @@ void NaniteScene::EvictUnusedPagesIfNeeded(
     m_streamingStats.pagesEvictedLastFrame = evictedCount;
 }
 
-bool NaniteScene::UpdateStreaming(uint32_t backBufferIndex) {
+bool EternaPolyScene::UpdateStreaming(uint32_t backBufferIndex) {
     ++m_frameNumber;
     m_streamingStats.pagesUploadedLastFrame = 0;
     m_streamingStats.pagesEvictedLastFrame = 0;
@@ -1546,7 +1546,7 @@ bool NaniteScene::UpdateStreaming(uint32_t backBufferIndex) {
             m_pageLastUsedFrame[p] = m_frameNumber;
         }
         const uint32_t prio = word & 0x7FFFFFFFu;
-        if (prio > 0u && m_pageTableCpu[p] == kNaniteInvalidPageSlot) {
+        if (prio > 0u && m_pageTableCpu[p] == kEternaPolyInvalidPageSlot) {
             // Note: do not block page p on sibling/cross-group parents packed onto p;
             // group residency still strictly enforces parent-before-child cut activation.
             missingRequests.push_back(PendingRequest{ p, prio });
@@ -1596,7 +1596,7 @@ bool NaniteScene::UpdateStreaming(uint32_t backBufferIndex) {
     uint32_t uploadedCount = 0;
     for (uint32_t i = 0; i < maxUploads && !m_freePhysicalSlots.empty(); ++i) {
         const uint32_t pageId = missingRequests[i].pageId;
-        if (m_pageTableCpu[pageId] != kNaniteInvalidPageSlot) {
+        if (m_pageTableCpu[pageId] != kEternaPolyInvalidPageSlot) {
             continue;
         }
         const uint32_t slot = m_freePhysicalSlots.back();
@@ -1604,7 +1604,7 @@ bool NaniteScene::UpdateStreaming(uint32_t backBufferIndex) {
 
         if (!stageCopy(
                 m_pagePoolBuffer.allocation->GetResource(),
-                static_cast<uint64_t>(slot) * kNanitePageSizeBytes,
+                static_cast<uint64_t>(slot) * kEternaPolyPageSizeBytes,
                 m_cpuPagePayloads[pageId].data(),
                 m_cpuPagePayloads[pageId].size())) {
             m_freePhysicalSlots.push_back(slot);
@@ -1635,18 +1635,18 @@ bool NaniteScene::UpdateStreaming(uint32_t backBufferIndex) {
 
     uint32_t residentCount = 0;
     for (uint32_t slot : m_pageTableCpu) {
-        if (slot != kNaniteInvalidPageSlot) {
+        if (slot != kEternaPolyInvalidPageSlot) {
             ++residentCount;
         }
     }
     m_streamingStats.residentPages = residentCount;
     m_streamingStats.pagesUploadedLastFrame = uploadedCount;
-    m_streamingStats.residentBytes = static_cast<uint64_t>(residentCount) * kNanitePageSizeBytes;
+    m_streamingStats.residentBytes = static_cast<uint64_t>(residentCount) * kEternaPolyPageSizeBytes;
 
     return true;
 }
 
-void NaniteScene::RecordStreamingCopies(ID3D12GraphicsCommandList10* commandList) {
+void EternaPolyScene::RecordStreamingCopies(ID3D12GraphicsCommandList10* commandList) {
     if (!commandList || m_pendingCopyOps.empty()) {
         return;
     }
@@ -1701,7 +1701,7 @@ void NaniteScene::RecordStreamingCopies(ID3D12GraphicsCommandList10* commandList
     m_pendingCopyOps.clear();
 }
 
-void NaniteScene::RecordRequestReadback(ID3D12GraphicsCommandList10* commandList, uint32_t backBufferIndex) {
+void EternaPolyScene::RecordRequestReadback(ID3D12GraphicsCommandList10* commandList, uint32_t backBufferIndex) {
     if (!commandList || backBufferIndex >= kReadbackFrames ||
         !m_pageRequestsBuffer.allocation || !m_requestReadbackAllocations[backBufferIndex]) {
         return;
@@ -1760,7 +1760,7 @@ void NaniteScene::RecordRequestReadback(ID3D12GraphicsCommandList10* commandList
     m_requestReadbackUsedOnce[backBufferIndex] = true;
 }
 
-void NaniteScene::Shutdown(Dx12Context& dx12) {
+void EternaPolyScene::Shutdown(Dx12Context& dx12) {
     auto releaseBuf = [&dx12](GpuBuffer& buf) {
         if (buf.srvIndex != Dx12Context::kInvalidDescriptorIndex) {
             dx12.FreeBindlessSlot(buf.srvIndex);

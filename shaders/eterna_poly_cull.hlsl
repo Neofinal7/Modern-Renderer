@@ -1,7 +1,7 @@
-#include "nanite_common.hlsli"
+#include "eterna_poly_common.hlsli"
 
 cbuffer RootConstants : register(b0) {
-    uint naniteCbvIndex;
+    uint eternaPolyCbvIndex;
     uint instancesSrvIndex;
     uint primInfoSrvIndex;
     uint bvhNodesSrvIndex;
@@ -15,7 +15,7 @@ cbuffer RootConstants : register(b0) {
     uint queueBUavIndex;
     uint candidateGroupsUavIndex;
     uint phase2ItemsUavIndex;
-    uint auxUavIndex; // CBV index of NaniteQueueTable
+    uint auxUavIndex; // CBV index of EternaPolyQueueTable
     uint hzbSrvIndex;
 };
 
@@ -24,7 +24,7 @@ float ComputeBoundsErrorPx(
     float worldRadius,
     float localError,
     float boundScale,
-    ConstantBuffer<NaniteFrameConstants> fc)
+    ConstantBuffer<EternaPolyFrameConstants> fc)
 {
     if (localError >= 1e29f) {
         return 1e30f;
@@ -35,7 +35,7 @@ float ComputeBoundsErrorPx(
     return (worldErr / denom) * (fc.proj11 * 0.5f) * float(fc.screenHeight);
 }
 
-bool IsSphereInFrustum(float3 worldCenter, float worldRadius, ConstantBuffer<NaniteFrameConstants> fc) {
+bool IsSphereInFrustum(float3 worldCenter, float worldRadius, ConstantBuffer<EternaPolyFrameConstants> fc) {
     [unroll]
     for (uint i = 0u; i < 6u; ++i) {
         const float4 plane = fc.frustumPlanes[i];
@@ -134,13 +134,13 @@ bool IsOccludedByHzb(
 }
 
 bool IsClusterBackfaceCulled(
-    NaniteCluster cl,
-    NaniteInstanceData inst,
-    ConstantBuffer<NaniteFrameConstants> fc)
+    EternaPolyCluster cl,
+    EternaPolyInstanceData inst,
+    ConstantBuffer<EternaPolyFrameConstants> fc)
 {
     if (fc.enableConeCull == 0u ||
-        (inst.flags & NANITE_INSTANCE_FLAG_DOUBLE_SIDED) != 0u ||
-        (inst.flags & NANITE_INSTANCE_FLAG_UNIFORM_SCALE) == 0u ||
+        (inst.flags & ETERNA_POLY_INSTANCE_FLAG_DOUBLE_SIDED) != 0u ||
+        (inst.flags & ETERNA_POLY_INSTANCE_FLAG_UNIFORM_SCALE) == 0u ||
         cl.coneCutoff >= 1.0f) {
         return false;
     }
@@ -161,10 +161,10 @@ bool IsClusterBackfaceCulled(
 void WavePushCandidateItem(
     RWStructuredBuffer<uint> counters,
     uint counterIdx,
-    RWStructuredBuffer<NaniteCandidateItem> dstQueue,
+    RWStructuredBuffer<EternaPolyCandidateItem> dstQueue,
     uint capacity,
     bool active,
-    NaniteCandidateItem item)
+    EternaPolyCandidateItem item)
 {
     const uint count = WaveActiveCountBits(active);
     if (count == 0u) {
@@ -206,11 +206,11 @@ void ClassifyAndEmitCluster(
     uint clusterIndex,
     uint instanceIndex,
     bool performCutAndFrustumCone,
-    ConstantBuffer<NaniteFrameConstants> fc,
-    ConstantBuffer<NaniteQueueTable> qt,
-    StructuredBuffer<NaniteCluster> clusters,
-    StructuredBuffer<NaniteGroup> groups,
-    StructuredBuffer<NaniteInstanceData> instances,
+    ConstantBuffer<EternaPolyFrameConstants> fc,
+    ConstantBuffer<EternaPolyQueueTable> qt,
+    StructuredBuffer<EternaPolyCluster> clusters,
+    StructuredBuffer<EternaPolyGroup> groups,
+    StructuredBuffer<EternaPolyInstanceData> instances,
     StructuredBuffer<uint> groupResidency,
     RWStructuredBuffer<uint> pageRequests,
     RWStructuredBuffer<uint> counters,
@@ -226,14 +226,14 @@ void ClassifyAndEmitCluster(
     uint triCount = 0u;
 
     if (clusterIndex != 0xFFFFFFFFu) {
-        const NaniteCluster cl = clusters[clusterIndex];
-        const NaniteInstanceData inst = instances[instanceIndex];
+        const EternaPolyCluster cl = clusters[clusterIndex];
+        const EternaPolyInstanceData inst = instances[instanceIndex];
         instFlags = inst.flags;
         triCount = (cl.countsAndDepth >> 8u) & 0xFFu;
 
         bool passCut = true;
         if (performCutAndFrustumCone && cl.refinedGroup >= 0) {
-            const NaniteGroup refGrp = groups[uint(cl.refinedGroup)];
+            const EternaPolyGroup refGrp = groups[uint(cl.refinedGroup)];
             const float3 refWc = mul(float4(refGrp.center, 1.0f), inst.worldMatrix).xyz;
             const float refWr = refGrp.radius * inst.boundScale;
             const float refErr = ComputeBoundsErrorPx(refWc, refWr, refGrp.error, inst.boundScale, fc);
@@ -321,7 +321,7 @@ void ClassifyAndEmitCluster(
     }
 
     // Defer Phase 1 HZB-occluded clusters to Phase 2
-    RWStructuredBuffer<NaniteCandidateItem> phase2Clusters = ResourceDescriptorHeap[qt.phase2ClustersUavIndex];
+    RWStructuredBuffer<EternaPolyCandidateItem> phase2Clusters = ResourceDescriptorHeap[qt.phase2ClustersUavIndex];
     WavePushCandidateItem(
         counters,
         COUNTER_PHASE2_CLUSTERS,
@@ -345,12 +345,12 @@ void ClassifyAndEmitCluster(
     const uint visSlot = WaveReadLaneFirst(visBase) + WavePrefixCountBits(survived);
     const bool validVisSlot = survived && (visSlot < fc.maxVisibleClusterCapacity);
     if (validVisSlot) {
-        RWStructuredBuffer<NaniteVisibleCluster> visibleClusters = ResourceDescriptorHeap[qt.visibleClustersUavIndex];
+        RWStructuredBuffer<EternaPolyVisibleCluster> visibleClusters = ResourceDescriptorHeap[qt.visibleClustersUavIndex];
         visibleClusters[visSlot] = MakeVisibleCluster(clusterIndex, instanceIndex);
     }
 
-    const bool isBlend = validVisSlot && ((instFlags & NANITE_INSTANCE_FLAG_ALPHA_BLEND) != 0u);
-    const bool isMask = validVisSlot && !isBlend && ((instFlags & NANITE_INSTANCE_FLAG_ALPHA_MASK) != 0u);
+    const bool isBlend = validVisSlot && ((instFlags & ETERNA_POLY_INSTANCE_FLAG_ALPHA_BLEND) != 0u);
+    const bool isMask = validVisSlot && !isBlend && ((instFlags & ETERNA_POLY_INSTANCE_FLAG_ALPHA_MASK) != 0u);
     const bool isOpaque = validVisSlot && !isBlend && !isMask;
     const bool useSw = isOpaque && (fc.enableSwRaster != 0u) && !crossesNear && (maxExtentPx <= fc.swMaxExtentPx);
     const bool useHw = isOpaque && !useSw;
@@ -391,8 +391,8 @@ void ClearFrameCS(uint3 dtid : SV_DispatchThreadID) {
 // -----------------------------------------------------------------------------
 [numthreads(1, 1, 1)]
 void ResetPhase2QueuesCS() {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
-    ConstantBuffer<NaniteQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
+    ConstantBuffer<EternaPolyQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
     RWByteAddressBuffer indirectArgs = ResourceDescriptorHeap[qt.indirectArgsUavIndex];
 
@@ -411,7 +411,7 @@ void ResetPhase2QueuesCS() {
 // -----------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
 void InstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
 
     const uint instIdx = dtid.x;
@@ -419,12 +419,12 @@ void InstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
     bool occludedToPhase2 = false;
     uint levelMask = 0u;
 
-    NaniteInstanceData inst = (NaniteInstanceData)0;
-    NanitePrimitiveInfo primInfo = (NanitePrimitiveInfo)0;
+    EternaPolyInstanceData inst = (EternaPolyInstanceData)0;
+    EternaPolyPrimitiveInfo primInfo = (EternaPolyPrimitiveInfo)0;
 
     if (visible) {
-        StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
-        StructuredBuffer<NanitePrimitiveInfo> primInfos = ResourceDescriptorHeap[primInfoSrvIndex];
+        StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+        StructuredBuffer<EternaPolyPrimitiveInfo> primInfos = ResourceDescriptorHeap[primInfoSrvIndex];
         inst = instances[instIdx];
         primInfo = primInfos[inst.primitiveIndex];
         if (primInfo.bvhLevelCount == 0u) {
@@ -464,10 +464,10 @@ void InstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
     WavePushUintItem(counters, COUNTER_PHASE2_INSTANCES, phase2Instances, fc.instanceCount, occludedToPhase2, instIdx);
 
     if (visible) {
-        StructuredBuffer<NaniteBvhNode> bvhNodes = ResourceDescriptorHeap[bvhNodesSrvIndex];
+        StructuredBuffer<EternaPolyBvhNode> bvhNodes = ResourceDescriptorHeap[bvhNodesSrvIndex];
         const uint maxLevels = min(primInfo.bvhLevelCount, 32u);
         for (uint lvl = 0u; lvl < maxLevels; ++lvl) {
-            const NaniteBvhNode rootNode = bvhNodes[primInfo.bvhNodeOffset + lvl];
+            const EternaPolyBvhNode rootNode = bvhNodes[primInfo.bvhNodeOffset + lvl];
             const float3 wc = mul(float4(rootNode.center, 1.0f), inst.worldMatrix).xyz;
             const float wr = rootNode.radius * inst.boundScale;
             if (ComputeBoundsErrorPx(wc, wr, rootNode.error, inst.boundScale, fc) > fc.errorThresholdPx) {
@@ -483,7 +483,7 @@ void InstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
         InterlockedAdd(counters[COUNTER_BVH_QUEUE_A], waveTotal, waveBase);
     }
     uint writeIdx = WaveReadLaneFirst(waveBase) + WavePrefixSum(myPush);
-    RWStructuredBuffer<NaniteCandidateItem> queueA = ResourceDescriptorHeap[queueAUavIndex];
+    RWStructuredBuffer<EternaPolyCandidateItem> queueA = ResourceDescriptorHeap[queueAUavIndex];
     while (levelMask != 0u) {
         const uint lvl = firstbitlow(levelMask);
         levelMask &= (levelMask - 1u);
@@ -499,21 +499,21 @@ void InstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
 // -----------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
 void Phase2InstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
     const uint phase2InstCount = min(counters[COUNTER_PHASE2_INSTANCES], fc.instanceCount);
 
     bool visible = (dtid.x < phase2InstCount);
     uint instIdx = 0u;
     uint levelMask = 0u;
-    NaniteInstanceData inst = (NaniteInstanceData)0;
-    NanitePrimitiveInfo primInfo = (NanitePrimitiveInfo)0;
+    EternaPolyInstanceData inst = (EternaPolyInstanceData)0;
+    EternaPolyPrimitiveInfo primInfo = (EternaPolyPrimitiveInfo)0;
 
     bool culledHzb = false;
     if (visible) {
         StructuredBuffer<uint> phase2Instances = ResourceDescriptorHeap[phase2ItemsUavIndex];
-        StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
-        StructuredBuffer<NanitePrimitiveInfo> primInfos = ResourceDescriptorHeap[primInfoSrvIndex];
+        StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+        StructuredBuffer<EternaPolyPrimitiveInfo> primInfos = ResourceDescriptorHeap[primInfoSrvIndex];
         instIdx = phase2Instances[dtid.x];
         inst = instances[instIdx];
         primInfo = primInfos[inst.primitiveIndex];
@@ -541,10 +541,10 @@ void Phase2InstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
     }
 
     if (visible) {
-        StructuredBuffer<NaniteBvhNode> bvhNodes = ResourceDescriptorHeap[bvhNodesSrvIndex];
+        StructuredBuffer<EternaPolyBvhNode> bvhNodes = ResourceDescriptorHeap[bvhNodesSrvIndex];
         const uint maxLevels = min(primInfo.bvhLevelCount, 32u);
         for (uint lvl = 0u; lvl < maxLevels; ++lvl) {
-            const NaniteBvhNode rootNode = bvhNodes[primInfo.bvhNodeOffset + lvl];
+            const EternaPolyBvhNode rootNode = bvhNodes[primInfo.bvhNodeOffset + lvl];
             const float3 wc = mul(float4(rootNode.center, 1.0f), inst.worldMatrix).xyz;
             const float wr = rootNode.radius * inst.boundScale;
             if (ComputeBoundsErrorPx(wc, wr, rootNode.error, inst.boundScale, fc) > fc.errorThresholdPx) {
@@ -561,7 +561,7 @@ void Phase2InstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
     }
     uint writeIdx = WaveReadLaneFirst(waveBase) + WavePrefixSum(myPush);
     // queueAUavIndex holds Phase2BvhQueue during this pass
-    RWStructuredBuffer<NaniteCandidateItem> p2BvhQueue = ResourceDescriptorHeap[queueAUavIndex];
+    RWStructuredBuffer<EternaPolyCandidateItem> p2BvhQueue = ResourceDescriptorHeap[queueAUavIndex];
     while (levelMask != 0u) {
         const uint lvl = firstbitlow(levelMask);
         levelMask &= (levelMask - 1u);
@@ -577,8 +577,8 @@ void Phase2InstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
 // -----------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
 void BvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
-    ConstantBuffer<NaniteQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
+    ConstantBuffer<EternaPolyQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
 
     // qt.indirectSlot: 0 = read QueueA -> write QueueB; 1 = read QueueB -> write QueueA; 2 = read Phase2Bvh -> write QueueA
@@ -601,17 +601,17 @@ void BvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
     const uint inCount = min(counters[inCounterIdx], fc.maxBvhQueueCapacity);
     bool active = (dtid.x < inCount);
 
-    NaniteCandidateItem item = { 0u, 0u };
-    NaniteBvhNode node = (NaniteBvhNode)0;
-    NaniteInstanceData inst = (NaniteInstanceData)0;
+    EternaPolyCandidateItem item = { 0u, 0u };
+    EternaPolyBvhNode node = (EternaPolyBvhNode)0;
+    EternaPolyInstanceData inst = (EternaPolyInstanceData)0;
     bool occludedToPhase2 = false;
     bool emitLeafGroup = false;
     uint childPushMask = 0u;
 
     if (active) {
-        RWStructuredBuffer<NaniteCandidateItem> inQueue = ResourceDescriptorHeap[inQueueUav];
-        StructuredBuffer<NaniteBvhNode> bvhNodes = ResourceDescriptorHeap[bvhNodesSrvIndex];
-        StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+        RWStructuredBuffer<EternaPolyCandidateItem> inQueue = ResourceDescriptorHeap[inQueueUav];
+        StructuredBuffer<EternaPolyBvhNode> bvhNodes = ResourceDescriptorHeap[bvhNodesSrvIndex];
+        StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
 
         item = inQueue[dtid.x];
         node = bvhNodes[item.itemIndex];
@@ -660,7 +660,7 @@ void BvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
-    RWStructuredBuffer<NaniteCandidateItem> p2BvhQueue = ResourceDescriptorHeap[qt.phase2BvhQueueUavIndex];
+    RWStructuredBuffer<EternaPolyCandidateItem> p2BvhQueue = ResourceDescriptorHeap[qt.phase2BvhQueueUavIndex];
     WavePushCandidateItem(
         counters,
         COUNTER_PHASE2_BVH_NODES,
@@ -681,7 +681,7 @@ void BvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
-    RWStructuredBuffer<NaniteCandidateItem> candGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
+    RWStructuredBuffer<EternaPolyCandidateItem> candGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
     WavePushCandidateItem(
         counters,
         COUNTER_CANDIDATE_GROUPS,
@@ -697,7 +697,7 @@ void BvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
         InterlockedAdd(counters[outCounterIdx], waveTotal, waveBase);
     }
     uint writeIdx = WaveReadLaneFirst(waveBase) + WavePrefixSum(myChildren);
-    RWStructuredBuffer<NaniteCandidateItem> outQueue = ResourceDescriptorHeap[outQueueUav];
+    RWStructuredBuffer<EternaPolyCandidateItem> outQueue = ResourceDescriptorHeap[outQueueUav];
     while (childPushMask != 0u) {
         const uint c = firstbitlow(childPushMask);
         childPushMask &= (childPushMask - 1u);
@@ -714,8 +714,8 @@ void BvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
 // -----------------------------------------------------------------------------
 [numthreads(32, 1, 1)]
 void GroupCutAndClassifyCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
-    ConstantBuffer<NaniteQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
+    ConstantBuffer<EternaPolyQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
 
     const uint candCount = min(counters[COUNTER_CANDIDATE_GROUPS], fc.maxCandidateGroupCapacity);
@@ -724,11 +724,11 @@ void GroupCutAndClassifyCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID)
         return;
     }
 
-    RWStructuredBuffer<NaniteCandidateItem> candGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
-    const NaniteCandidateItem cand = candGroups[groupSlot];
+    RWStructuredBuffer<EternaPolyCandidateItem> candGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
+    const EternaPolyCandidateItem cand = candGroups[groupSlot];
 
-    StructuredBuffer<NaniteGroup> groups = ResourceDescriptorHeap[groupsSrvIndex];
-    const NaniteGroup grp = groups[cand.itemIndex];
+    StructuredBuffer<EternaPolyGroup> groups = ResourceDescriptorHeap[groupsSrvIndex];
+    const EternaPolyGroup grp = groups[cand.itemIndex];
     const uint clusterCount = grp.clusterCountAndDepth & 0xFFFFu;
 
     RWStructuredBuffer<uint> pageRequests = ResourceDescriptorHeap[pageRequestsUavIndex];
@@ -736,8 +736,8 @@ void GroupCutAndClassifyCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID)
         InterlockedOr(pageRequests[grp.pageId], 0x80000000u);
     }
 
-    StructuredBuffer<NaniteCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
-    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+    StructuredBuffer<EternaPolyCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
+    StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
     StructuredBuffer<uint> groupResidency = ResourceDescriptorHeap[groupResidencySrvIndex];
     Texture2D<float> hzbTex = ResourceDescriptorHeap[hzbSrvIndex];
 
@@ -765,23 +765,23 @@ void GroupCutAndClassifyCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID)
 // -----------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
 void Phase2ClusterCullCS(uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
-    ConstantBuffer<NaniteQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
+    ConstantBuffer<EternaPolyQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
 
     const uint p2Count = min(counters[COUNTER_PHASE2_CLUSTERS], fc.maxPhase2ClusterCapacity);
     uint clusterIdx = 0xFFFFFFFFu;
     uint instIdx = 0u;
     if (dtid.x < p2Count) {
-        RWStructuredBuffer<NaniteCandidateItem> p2Clusters = ResourceDescriptorHeap[qt.phase2ClustersUavIndex];
-        const NaniteCandidateItem item = p2Clusters[dtid.x];
+        RWStructuredBuffer<EternaPolyCandidateItem> p2Clusters = ResourceDescriptorHeap[qt.phase2ClustersUavIndex];
+        const EternaPolyCandidateItem item = p2Clusters[dtid.x];
         clusterIdx = item.itemIndex;
         instIdx = item.instanceIndex;
     }
 
-    StructuredBuffer<NaniteCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
-    StructuredBuffer<NaniteGroup> groups = ResourceDescriptorHeap[groupsSrvIndex];
-    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+    StructuredBuffer<EternaPolyCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
+    StructuredBuffer<EternaPolyGroup> groups = ResourceDescriptorHeap[groupsSrvIndex];
+    StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
     StructuredBuffer<uint> groupResidency = ResourceDescriptorHeap[groupResidencySrvIndex];
     RWStructuredBuffer<uint> pageRequests = ResourceDescriptorHeap[pageRequestsUavIndex];
     Texture2D<float> hzbTex = ResourceDescriptorHeap[hzbSrvIndex];
@@ -806,8 +806,8 @@ void Phase2ClusterCullCS(uint3 dtid : SV_DispatchThreadID) {
 // -----------------------------------------------------------------------------
 [numthreads(16, 1, 1)]
 void BuildIndirectArgsCS(uint3 dtid : SV_DispatchThreadID, uint gtid : SV_GroupThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
-    ConstantBuffer<NaniteQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
+    ConstantBuffer<EternaPolyQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
 
     const uint slot = dtid.x;
@@ -856,8 +856,8 @@ void BuildIndirectArgsCS(uint3 dtid : SV_DispatchThreadID, uint gtid : SV_GroupT
 // Entry 9: Build Indirect arg specifically for Phase2BvhQueue -> INDIRECT_BVH_A slot
 [numthreads(1, 1, 1)]
 void BuildPhase2BvhArgCS() {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
-    ConstantBuffer<NaniteQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
+    ConstantBuffer<EternaPolyQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
     RWByteAddressBuffer indirectArgs = ResourceDescriptorHeap[qt.indirectArgsUavIndex];
 

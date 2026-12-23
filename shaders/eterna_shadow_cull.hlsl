@@ -1,8 +1,8 @@
-#include "nanite_common.hlsli"
-#include "vsm_common.hlsli"
+#include "eterna_poly_common.hlsli"
+#include "eterna_shadow_common.hlsli"
 
 cbuffer RootConstants : register(b0) {
-    uint vsmCbvIndex;
+    uint eternaShadowCbvIndex;
     uint instancesSrvIndex;
     uint primInfoSrvIndex;
     uint bvhNodesSrvIndex;
@@ -20,19 +20,19 @@ cbuffer RootConstants : register(b0) {
     uint auxIndex; // indirectArgsUavIndex OR srcCounter/dstCounter selector
 };
 
-bool VsmSphereOverlapsDirtyPages(
-    VsmFrameConstants vsm,
+bool EternaShadowSphereOverlapsDirtyPages(
+    EternaShadowFrameConstants eternaShadow,
     StructuredBuffer<uint> dirtyRowMasks,
     StructuredBuffer<uint> levelDirtyFlags,
     uint level,
     float3 worldCenter,
     float worldRadius)
 {
-    if (level >= VSM_CLIPMAP_LEVELS || levelDirtyFlags[level] == 0u) {
+    if (level >= ETERNA_SHADOW_CLIPMAP_LEVELS || levelDirtyFlags[level] == 0u) {
         return false;
     }
 
-    const VsmClipmapLevel cl = vsm.clipmaps[level];
+    const EternaShadowClipmapLevel cl = eternaShadow.clipmaps[level];
     const float4 clipPos = mul(float4(worldCenter, 1.0f), cl.viewProj);
     const float2 ndc = clipPos.xy;
     const float rNdc = (worldRadius * 2.0f) / max(cl.worldExtent, 1e-6f);
@@ -47,16 +47,16 @@ bool VsmSphereOverlapsDirtyPages(
     const float minUvY = clamp(0.5f - (ndc.y + rNdc) * 0.5f, 0.0f, 0.9999f);
     const float maxUvY = clamp(0.5f - (ndc.y - rNdc) * 0.5f, 0.0f, 0.9999f);
 
-    const uint minPx = uint(minUvX * float(VSM_PAGES_PER_AXIS));
-    const uint maxPx = uint(maxUvX * float(VSM_PAGES_PER_AXIS));
-    const uint minPy = uint(minUvY * float(VSM_PAGES_PER_AXIS));
-    const uint maxPy = uint(maxUvY * float(VSM_PAGES_PER_AXIS));
+    const uint minPx = uint(minUvX * float(ETERNA_SHADOW_PAGES_PER_AXIS));
+    const uint maxPx = uint(maxUvX * float(ETERNA_SHADOW_PAGES_PER_AXIS));
+    const uint minPy = uint(minUvY * float(ETERNA_SHADOW_PAGES_PER_AXIS));
+    const uint maxPy = uint(maxUvY * float(ETERNA_SHADOW_PAGES_PER_AXIS));
 
     const uint hiMask = (maxPx >= 31u) ? 0xFFFFFFFFu : ((1u << (maxPx + 1u)) - 1u);
     const uint loMask = (1u << minPx) - 1u;
     const uint xMask = hiMask & ~loMask;
 
-    const uint rowBase = level * VSM_PAGES_PER_AXIS;
+    const uint rowBase = level * ETERNA_SHADOW_PAGES_PER_AXIS;
     for (uint y = minPy; y <= maxPy; ++y) {
         if ((dirtyRowMasks[rowBase + y] & xMask) != 0u) {
             return true;
@@ -65,7 +65,7 @@ bool VsmSphereOverlapsDirtyPages(
     return false;
 }
 
-float VsmOrthoErrorPx(float localError, float boundScale, float texelWorldSize) {
+float EternaShadowOrthoErrorPx(float localError, float boundScale, float texelWorldSize) {
     if (localError >= 1e29f) {
         return 1e30f;
     }
@@ -76,46 +76,46 @@ float VsmOrthoErrorPx(float localError, float boundScale, float texelWorldSize) 
 // 1. Instance Cull -> Seed BVH Queue A or direct root candidate groups
 // -----------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
-void VsmInstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
+void EternaShadowInstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
-    if (counters[VSM_CTR_DIRTY_PAGES] == 0u) {
+    if (counters[ETERNA_SHADOW_CTR_DIRTY_PAGES] == 0u) {
         return;
     }
 
-    ConstantBuffer<VsmFrameConstants> vsm = ResourceDescriptorHeap[vsmCbvIndex];
+    ConstantBuffer<EternaShadowFrameConstants> eternaShadow = ResourceDescriptorHeap[eternaShadowCbvIndex];
     const uint instIdx = dtid.x;
-    if (instIdx >= vsm.instanceCount) {
+    if (instIdx >= eternaShadow.instanceCount) {
         return;
     }
 
-    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
-    const NaniteInstanceData inst = instances[instIdx];
-    if ((inst.flags & NANITE_INSTANCE_FLAG_ALPHA_BLEND) != 0u) {
+    StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+    const EternaPolyInstanceData inst = instances[instIdx];
+    if ((inst.flags & ETERNA_POLY_INSTANCE_FLAG_ALPHA_BLEND) != 0u) {
         return; // Alpha-blended surfaces don't cast opaque sun shadows
     }
 
-    StructuredBuffer<NanitePrimitiveInfo> primInfos = ResourceDescriptorHeap[primInfoSrvIndex];
+    StructuredBuffer<EternaPolyPrimitiveInfo> primInfos = ResourceDescriptorHeap[primInfoSrvIndex];
     StructuredBuffer<uint> dirtyRowMasks = ResourceDescriptorHeap[dirtyRowMasksSrvIndex];
     StructuredBuffer<uint> levelDirtyFlags = ResourceDescriptorHeap[levelDirtyFlagsSrvIndex];
-    RWStructuredBuffer<VsmCandidateItem> bvhQueueA = ResourceDescriptorHeap[dstQueueUavIndex];
-    RWStructuredBuffer<VsmCandidateItem> candidateGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
+    RWStructuredBuffer<EternaShadowCandidateItem> bvhQueueA = ResourceDescriptorHeap[dstQueueUavIndex];
+    RWStructuredBuffer<EternaShadowCandidateItem> candidateGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
 
-    const NanitePrimitiveInfo prim = primInfos[inst.primitiveIndex];
+    const EternaPolyPrimitiveInfo prim = primInfos[inst.primitiveIndex];
     if (prim.bvhLevelCount == 0u) {
         return;
     }
     const uint maxLevels = min(prim.bvhLevelCount, 32u);
 
     [unroll]
-    for (uint level = 0u; level < VSM_CLIPMAP_LEVELS; ++level) {
-        if (!VsmSphereOverlapsDirtyPages(vsm, dirtyRowMasks, levelDirtyFlags, level, inst.worldCenter, inst.worldRadius)) {
+    for (uint level = 0u; level < ETERNA_SHADOW_CLIPMAP_LEVELS; ++level) {
+        if (!EternaShadowSphereOverlapsDirtyPages(eternaShadow, dirtyRowMasks, levelDirtyFlags, level, inst.worldCenter, inst.worldRadius)) {
             continue;
         }
         for (uint lvl = 0u; lvl < maxLevels; ++lvl) {
             uint slot;
-            InterlockedAdd(counters[VSM_CTR_BVH_A], 1u, slot);
-            if (slot < vsm.maxBvhQueue) {
-                bvhQueueA[slot] = MakeVsmCandidate(prim.bvhNodeOffset + lvl, instIdx, level);
+            InterlockedAdd(counters[ETERNA_SHADOW_CTR_BVH_A], 1u, slot);
+            if (slot < eternaShadow.maxBvhQueue) {
+                bvhQueueA[slot] = MakeEternaShadowCandidate(prim.bvhNodeOffset + lvl, instIdx, level);
             }
         }
     }
@@ -125,43 +125,43 @@ void VsmInstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
 // 2. BVH Traverse ping-pong (auxIndex: bit0 = srcIsB)
 // -----------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
-void VsmBvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<VsmFrameConstants> vsm = ResourceDescriptorHeap[vsmCbvIndex];
+void EternaShadowBvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
+    ConstantBuffer<EternaShadowFrameConstants> eternaShadow = ResourceDescriptorHeap[eternaShadowCbvIndex];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
     const bool srcIsB = (auxIndex & 1u) != 0u;
-    const uint srcCtr = srcIsB ? VSM_CTR_BVH_B : VSM_CTR_BVH_A;
-    const uint dstCtr = srcIsB ? VSM_CTR_BVH_A : VSM_CTR_BVH_B;
+    const uint srcCtr = srcIsB ? ETERNA_SHADOW_CTR_BVH_B : ETERNA_SHADOW_CTR_BVH_A;
+    const uint dstCtr = srcIsB ? ETERNA_SHADOW_CTR_BVH_A : ETERNA_SHADOW_CTR_BVH_B;
 
-    const uint count = min(counters[srcCtr], vsm.maxBvhQueue);
+    const uint count = min(counters[srcCtr], eternaShadow.maxBvhQueue);
     bool active = (dtid.x < count);
     bool emitGroup = false;
     uint childPushMask = 0u;
     uint instIdx = 0u;
     uint level = 0u;
-    NaniteBvhNode node = (NaniteBvhNode)0;
+    EternaPolyBvhNode node = (EternaPolyBvhNode)0;
 
     if (active) {
-        RWStructuredBuffer<VsmCandidateItem> srcQueue = ResourceDescriptorHeap[srcQueueUavIndex];
-        StructuredBuffer<NaniteBvhNode> bvhNodes = ResourceDescriptorHeap[bvhNodesSrvIndex];
-        StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+        RWStructuredBuffer<EternaShadowCandidateItem> srcQueue = ResourceDescriptorHeap[srcQueueUavIndex];
+        StructuredBuffer<EternaPolyBvhNode> bvhNodes = ResourceDescriptorHeap[bvhNodesSrvIndex];
+        StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
         StructuredBuffer<uint> dirtyRowMasks = ResourceDescriptorHeap[dirtyRowMasksSrvIndex];
         StructuredBuffer<uint> levelDirtyFlags = ResourceDescriptorHeap[levelDirtyFlagsSrvIndex];
 
-        const VsmCandidateItem item = srcQueue[dtid.x];
+        const EternaShadowCandidateItem item = srcQueue[dtid.x];
         instIdx = item.instAndLevel & 0x00FFFFFFu;
         level = item.instAndLevel >> 24u;
-        const NaniteInstanceData inst = instances[instIdx];
+        const EternaPolyInstanceData inst = instances[instIdx];
         node = bvhNodes[item.itemIndex];
 
         const float3 worldCenter = mul(float4(node.center, 1.0f), inst.worldMatrix).xyz;
         const float worldRadius = node.radius * inst.boundScale;
-        if (!VsmSphereOverlapsDirtyPages(vsm, dirtyRowMasks, levelDirtyFlags, level, worldCenter, worldRadius)) {
+        if (!EternaShadowSphereOverlapsDirtyPages(eternaShadow, dirtyRowMasks, levelDirtyFlags, level, worldCenter, worldRadius)) {
             active = false;
         } else if (node.group >= 0) {
             emitGroup = true;
         } else {
-            const float errPx = VsmOrthoErrorPx(node.error, inst.boundScale, vsm.clipmaps[level].texelWorldSize);
-            if (errPx > vsm.shadowErrorThresholdPx) {
+            const float errPx = EternaShadowOrthoErrorPx(node.error, inst.boundScale, eternaShadow.clipmaps[level].texelWorldSize);
+            if (errPx > eternaShadow.shadowErrorThresholdPx) {
                 const uint cc = min(node.childCount, 32u);
                 childPushMask = (cc == 32u) ? 0xFFFFFFFFu : ((1u << cc) - 1u);
             }
@@ -171,12 +171,12 @@ void VsmBvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
     const uint grpCount = WaveActiveCountBits(emitGroup);
     uint grpBase = 0u;
     if (WaveIsFirstLane() && grpCount > 0u) {
-        InterlockedAdd(counters[VSM_CTR_CANDIDATE_GROUPS], grpCount, grpBase);
+        InterlockedAdd(counters[ETERNA_SHADOW_CTR_CANDIDATE_GROUPS], grpCount, grpBase);
     }
     const uint grpSlot = WaveReadLaneFirst(grpBase) + WavePrefixCountBits(emitGroup);
-    if (emitGroup && grpSlot < vsm.maxCandidateGroups) {
-        RWStructuredBuffer<VsmCandidateItem> candidateGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
-        candidateGroups[grpSlot] = MakeVsmCandidate(uint(node.group), instIdx, level);
+    if (emitGroup && grpSlot < eternaShadow.maxCandidateGroups) {
+        RWStructuredBuffer<EternaShadowCandidateItem> candidateGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
+        candidateGroups[grpSlot] = MakeEternaShadowCandidate(uint(node.group), instIdx, level);
     }
 
     const uint myChildren = countbits(childPushMask);
@@ -186,12 +186,12 @@ void VsmBvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
         InterlockedAdd(counters[dstCtr], childTotal, childBase);
     }
     uint writeSlot = WaveReadLaneFirst(childBase) + WavePrefixSum(myChildren);
-    RWStructuredBuffer<VsmCandidateItem> dstQueue = ResourceDescriptorHeap[dstQueueUavIndex];
+    RWStructuredBuffer<EternaShadowCandidateItem> dstQueue = ResourceDescriptorHeap[dstQueueUavIndex];
     while (childPushMask != 0u) {
         const uint c = firstbitlow(childPushMask);
         childPushMask &= (childPushMask - 1u);
-        if (writeSlot < vsm.maxBvhQueue) {
-            dstQueue[writeSlot] = MakeVsmCandidate(node.childOffset + c, instIdx, level);
+        if (writeSlot < eternaShadow.maxBvhQueue) {
+            dstQueue[writeSlot] = MakeEternaShadowCandidate(node.childOffset + c, instIdx, level);
         }
         ++writeSlot;
     }
@@ -201,51 +201,51 @@ void VsmBvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
 // 3. DAG Group Cut -> Emit opaque / alpha-mask shadow clusters
 // -----------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
-void VsmGroupCutCS(uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<VsmFrameConstants> vsm = ResourceDescriptorHeap[vsmCbvIndex];
+void EternaShadowGroupCutCS(uint3 dtid : SV_DispatchThreadID) {
+    ConstantBuffer<EternaShadowFrameConstants> eternaShadow = ResourceDescriptorHeap[eternaShadowCbvIndex];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
-    const uint count = min(counters[VSM_CTR_CANDIDATE_GROUPS], vsm.maxCandidateGroups);
+    const uint count = min(counters[ETERNA_SHADOW_CTR_CANDIDATE_GROUPS], eternaShadow.maxCandidateGroups);
     if (dtid.x >= count) {
         return;
     }
 
-    RWStructuredBuffer<VsmCandidateItem> candidateGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
-    StructuredBuffer<NaniteGroup> groups = ResourceDescriptorHeap[groupsSrvIndex];
-    StructuredBuffer<NaniteCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
-    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+    RWStructuredBuffer<EternaShadowCandidateItem> candidateGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
+    StructuredBuffer<EternaPolyGroup> groups = ResourceDescriptorHeap[groupsSrvIndex];
+    StructuredBuffer<EternaPolyCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
+    StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
     StructuredBuffer<uint> groupResidency = ResourceDescriptorHeap[groupResidencySrvIndex];
     StructuredBuffer<uint> dirtyRowMasks = ResourceDescriptorHeap[dirtyRowMasksSrvIndex];
     StructuredBuffer<uint> levelDirtyFlags = ResourceDescriptorHeap[levelDirtyFlagsSrvIndex];
-    RWStructuredBuffer<VsmVisibleCluster> opaqueQueue = ResourceDescriptorHeap[opaqueDrawQueueUavIndex];
-    RWStructuredBuffer<VsmVisibleCluster> maskQueue = ResourceDescriptorHeap[maskDrawQueueUavIndex];
+    RWStructuredBuffer<EternaShadowVisibleCluster> opaqueQueue = ResourceDescriptorHeap[opaqueDrawQueueUavIndex];
+    RWStructuredBuffer<EternaShadowVisibleCluster> maskQueue = ResourceDescriptorHeap[maskDrawQueueUavIndex];
 
-    const VsmCandidateItem item = candidateGroups[dtid.x];
+    const EternaShadowCandidateItem item = candidateGroups[dtid.x];
     const uint instIdx = item.instAndLevel & 0x00FFFFFFu;
     const uint level = item.instAndLevel >> 24u;
-    const NaniteInstanceData inst = instances[instIdx];
-    const NaniteGroup grp = groups[item.itemIndex];
+    const EternaPolyInstanceData inst = instances[instIdx];
+    const EternaPolyGroup grp = groups[item.itemIndex];
 
     if (groupResidency[item.itemIndex] == 0u) {
         return;
     }
 
-    const float texelWorld = vsm.clipmaps[level].texelWorldSize;
-    const float parentErrPx = VsmOrthoErrorPx(grp.error, inst.boundScale, texelWorld);
-    if (parentErrPx <= vsm.shadowErrorThresholdPx) {
+    const float texelWorld = eternaShadow.clipmaps[level].texelWorldSize;
+    const float parentErrPx = EternaShadowOrthoErrorPx(grp.error, inst.boundScale, texelWorld);
+    if (parentErrPx <= eternaShadow.shadowErrorThresholdPx) {
         return; // Parent group is already accurate enough
     }
 
-    const bool isMask = (inst.flags & NANITE_INSTANCE_FLAG_ALPHA_MASK) != 0u;
+    const bool isMask = (inst.flags & ETERNA_POLY_INSTANCE_FLAG_ALPHA_MASK) != 0u;
     const uint clusterCount = grp.clusterCountAndDepth & 0xFFFFu;
     for (uint ci = 0u; ci < clusterCount; ++ci) {
         const uint clusterIdx = grp.clusterOffset + ci;
-        const NaniteCluster cl = clusters[clusterIdx];
+        const EternaPolyCluster cl = clusters[clusterIdx];
 
         bool emit = true;
         if (cl.refinedGroup >= 0 && groupResidency[uint(cl.refinedGroup)] != 0u) {
-            const NaniteGroup childGrp = groups[uint(cl.refinedGroup)];
-            const float childErrPx = VsmOrthoErrorPx(childGrp.error, inst.boundScale, texelWorld);
-            if (childErrPx > vsm.shadowErrorThresholdPx) {
+            const EternaPolyGroup childGrp = groups[uint(cl.refinedGroup)];
+            const float childErrPx = EternaShadowOrthoErrorPx(childGrp.error, inst.boundScale, texelWorld);
+            if (childErrPx > eternaShadow.shadowErrorThresholdPx) {
                 emit = false; // Child group will render instead
             }
         }
@@ -253,7 +253,7 @@ void VsmGroupCutCS(uint3 dtid : SV_DispatchThreadID) {
         if (emit) {
             const float3 worldCenter = mul(float4(cl.center, 1.0f), inst.worldMatrix).xyz;
             const float worldRadius = cl.radius * inst.boundScale;
-            if (!VsmSphereOverlapsDirtyPages(vsm, dirtyRowMasks, levelDirtyFlags, level, worldCenter, worldRadius)) {
+            if (!EternaShadowSphereOverlapsDirtyPages(eternaShadow, dirtyRowMasks, levelDirtyFlags, level, worldCenter, worldRadius)) {
                 emit = false;
             }
         }
@@ -264,21 +264,21 @@ void VsmGroupCutCS(uint3 dtid : SV_DispatchThreadID) {
         const uint maskWaveCnt = WaveActiveCountBits(emitMask);
         uint maskBase = 0u;
         if (WaveIsFirstLane() && maskWaveCnt > 0u) {
-            InterlockedAdd(counters[VSM_CTR_MASK_CLUSTERS], maskWaveCnt, maskBase);
+            InterlockedAdd(counters[ETERNA_SHADOW_CTR_MASK_CLUSTERS], maskWaveCnt, maskBase);
         }
         const uint maskSlot = WaveReadLaneFirst(maskBase) + WavePrefixCountBits(emitMask);
-        if (emitMask && maskSlot < vsm.maxDrawClusters) {
-            maskQueue[maskSlot] = MakeVsmVisibleCluster(clusterIdx, instIdx, level);
+        if (emitMask && maskSlot < eternaShadow.maxDrawClusters) {
+            maskQueue[maskSlot] = MakeEternaShadowVisibleCluster(clusterIdx, instIdx, level);
         }
 
         const uint opqWaveCnt = WaveActiveCountBits(emitOpaque);
         uint opqBase = 0u;
         if (WaveIsFirstLane() && opqWaveCnt > 0u) {
-            InterlockedAdd(counters[VSM_CTR_OPAQUE_CLUSTERS], opqWaveCnt, opqBase);
+            InterlockedAdd(counters[ETERNA_SHADOW_CTR_OPAQUE_CLUSTERS], opqWaveCnt, opqBase);
         }
         const uint opqSlot = WaveReadLaneFirst(opqBase) + WavePrefixCountBits(emitOpaque);
-        if (emitOpaque && opqSlot < vsm.maxDrawClusters) {
-            opaqueQueue[opqSlot] = MakeVsmVisibleCluster(clusterIdx, instIdx, level);
+        if (emitOpaque && opqSlot < eternaShadow.maxDrawClusters) {
+            opaqueQueue[opqSlot] = MakeEternaShadowVisibleCluster(clusterIdx, instIdx, level);
         }
     }
 }
@@ -290,37 +290,37 @@ void VsmGroupCutCS(uint3 dtid : SV_DispatchThreadID) {
 //    2 = DrawMesh opaque + alpha-mask (slots 4, 5)
 // -----------------------------------------------------------------------------
 [numthreads(1, 1, 1)]
-void VsmBuildIndirectCS() {
-    ConstantBuffer<VsmFrameConstants> vsm = ResourceDescriptorHeap[vsmCbvIndex];
+void EternaShadowBuildIndirectCS() {
+    ConstantBuffer<EternaShadowFrameConstants> eternaShadow = ResourceDescriptorHeap[eternaShadowCbvIndex];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
     RWStructuredBuffer<uint> args = ResourceDescriptorHeap[auxIndex];
 
     // Slot 1: BVH A -> Dispatch(groups, 1, 1)
-    const uint bvhACnt = min(counters[VSM_CTR_BVH_A], vsm.maxBvhQueue);
+    const uint bvhACnt = min(counters[ETERNA_SHADOW_CTR_BVH_A], eternaShadow.maxBvhQueue);
     args[3] = (bvhACnt + 63u) / 64u;
     args[4] = 1u;
     args[5] = 1u;
 
     // Slot 2: BVH B -> Dispatch(groups, 1, 1)
-    const uint bvhBCnt = min(counters[VSM_CTR_BVH_B], vsm.maxBvhQueue);
+    const uint bvhBCnt = min(counters[ETERNA_SHADOW_CTR_BVH_B], eternaShadow.maxBvhQueue);
     args[6] = (bvhBCnt + 63u) / 64u;
     args[7] = 1u;
     args[8] = 1u;
 
     // Slot 3: GroupCut -> Dispatch(groups, 1, 1)
-    const uint grpCnt = min(counters[VSM_CTR_CANDIDATE_GROUPS], vsm.maxCandidateGroups);
+    const uint grpCnt = min(counters[ETERNA_SHADOW_CTR_CANDIDATE_GROUPS], eternaShadow.maxCandidateGroups);
     args[9] = (grpCnt + 63u) / 64u;
     args[10] = 1u;
     args[11] = 1u;
 
     // Slot 4: Opaque shadow clusters -> 2D DispatchMesh
-    const uint opqCnt = min(counters[VSM_CTR_OPAQUE_CLUSTERS], vsm.maxDrawClusters);
+    const uint opqCnt = min(counters[ETERNA_SHADOW_CTR_OPAQUE_CLUSTERS], eternaShadow.maxDrawClusters);
     args[12] = min(opqCnt, 65535u);
     args[13] = (opqCnt > 0u) ? ((opqCnt + 65534u) / 65535u) : 0u;
     args[14] = (opqCnt > 0u) ? 1u : 0u;
 
     // Slot 5: Alpha-mask shadow clusters -> 2D DispatchMesh
-    const uint mskCnt = min(counters[VSM_CTR_MASK_CLUSTERS], vsm.maxDrawClusters);
+    const uint mskCnt = min(counters[ETERNA_SHADOW_CTR_MASK_CLUSTERS], eternaShadow.maxDrawClusters);
     args[15] = min(mskCnt, 65535u);
     args[16] = (mskCnt > 0u) ? ((mskCnt + 65534u) / 65535u) : 0u;
     args[17] = (mskCnt > 0u) ? 1u : 0u;
@@ -328,8 +328,8 @@ void VsmBuildIndirectCS() {
     // When srcQueueUavIndex == 1, reset BVH B counter before traversing A->B;
     // when srcQueueUavIndex == 2, reset BVH A counter before traversing B->A.
     if (srcQueueUavIndex == 1u) {
-        counters[VSM_CTR_BVH_B] = 0u;
+        counters[ETERNA_SHADOW_CTR_BVH_B] = 0u;
     } else if (srcQueueUavIndex == 2u) {
-        counters[VSM_CTR_BVH_A] = 0u;
+        counters[ETERNA_SHADOW_CTR_BVH_A] = 0u;
     }
 }

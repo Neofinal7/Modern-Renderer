@@ -8,8 +8,8 @@
 
 class Dx12Context;
 
-struct NaniteRadixSortRootConstants {
-    uint32_t naniteCbvIndex;
+struct EternaPolyRadixSortRootConstants {
+    uint32_t eternaPolyCbvIndex;
     uint32_t countersSrvIndex;
     uint32_t blendQueueUavIndex;
     uint32_t visibleClustersSrvIndex;
@@ -24,25 +24,25 @@ struct NaniteRadixSortRootConstants {
     uint32_t bitShift;
     uint32_t reserved[3];
 };
-static_assert(sizeof(NaniteRadixSortRootConstants) == 16 * sizeof(uint32_t),
-    "NaniteRadixSortRootConstants must match 16 DWORDs.");
+static_assert(sizeof(EternaPolyRadixSortRootConstants) == 16 * sizeof(uint32_t),
+    "EternaPolyRadixSortRootConstants must match 16 DWORDs.");
 
-// Multi-pass (8-pass, 8-bit/pass) GPU LSD Radix Sort for Nanite's AlphaBlend draw queue.
+// Multi-pass (8-pass, 8-bit/pass) GPU LSD Radix Sort for EternaPoly's AlphaBlend draw queue.
 // Sorts up to maxCapacity elements (512K+) back-to-front by camera distance with
 // deterministic tie-breaking, dispatched via ExecuteIndirect (0 groups if count <= 1).
-class NaniteRadixSort final {
+class EternaPolyRadixSort final {
 public:
     static constexpr uint32_t kBlockSize = 256u;
     static constexpr uint32_t kRadixBuckets = 256u;
     static constexpr uint32_t kFastSortMaxCount = 2048u;
 
-    NaniteRadixSort() = default;
-    ~NaniteRadixSort();
+    EternaPolyRadixSort() = default;
+    ~EternaPolyRadixSort();
 
-    NaniteRadixSort(const NaniteRadixSort&) = delete;
-    NaniteRadixSort& operator=(const NaniteRadixSort&) = delete;
-    NaniteRadixSort(NaniteRadixSort&&) = delete;
-    NaniteRadixSort& operator=(NaniteRadixSort&&) = delete;
+    EternaPolyRadixSort(const EternaPolyRadixSort&) = delete;
+    EternaPolyRadixSort& operator=(const EternaPolyRadixSort&) = delete;
+    EternaPolyRadixSort(EternaPolyRadixSort&&) = delete;
+    EternaPolyRadixSort& operator=(EternaPolyRadixSort&&) = delete;
 
     [[nodiscard]] bool Initialize(Dx12Context& dx12, uint32_t maxCapacity);
     void Shutdown(Dx12Context& dx12);
@@ -53,7 +53,7 @@ public:
     void Sort(
         ID3D12GraphicsCommandList10* commandList,
         ID3D12CommandSignature* dispatchCmdSig,
-        uint32_t naniteCbvIndex,
+        uint32_t eternaPolyCbvIndex,
         uint32_t countersSrvIndex,
         uint32_t blendQueueUavIndex,
         ID3D12Resource* blendQueueResource,

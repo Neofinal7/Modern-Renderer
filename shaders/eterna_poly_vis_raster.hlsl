@@ -1,8 +1,8 @@
-#include "nanite_pbr.hlsli"
+#include "eterna_poly_pbr.hlsli"
 
 cbuffer RootConstants : register(b0) {
     uint sceneCbvIndex;
-    uint naniteCbvIndex;
+    uint eternaPolyCbvIndex;
     uint pagePoolSrvIndex;
     uint pageTableSrvIndex;
     uint clustersSrvIndex;
@@ -24,7 +24,7 @@ cbuffer RootConstants : register(b0) {
 // -----------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
 void ClearVisCS(uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     if (dtid.x >= fc.screenWidth || dtid.y >= fc.screenHeight) {
         return;
     }
@@ -56,24 +56,24 @@ struct HwVisPrimOut {
     bool cull : SV_CullPrimitive;
 };
 
-groupshared float4 s_clipPos[NANITE_MAX_VERTS_PER_CLUSTER];
+groupshared float4 s_clipPos[ETERNA_POLY_MAX_VERTS_PER_CLUSTER];
 
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void HwVisMS(
     uint3 gid : SV_GroupID,
     uint gtid : SV_GroupThreadID,
-    out vertices HwVisVertexOut outVerts[NANITE_MAX_VERTS_PER_CLUSTER],
-    out primitives HwVisPrimOut outPrims[NANITE_MAX_TRIS_PER_CLUSTER],
-    out indices uint3 outTris[NANITE_MAX_TRIS_PER_CLUSTER])
+    out vertices HwVisVertexOut outVerts[ETERNA_POLY_MAX_VERTS_PER_CLUSTER],
+    out primitives HwVisPrimOut outPrims[ETERNA_POLY_MAX_TRIS_PER_CLUSTER],
+    out indices uint3 outTris[ETERNA_POLY_MAX_TRIS_PER_CLUSTER])
 {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     StructuredBuffer<uint> counters = ResourceDescriptorHeap[countersSrvIndex];
 
     StructuredBuffer<uint> drawQueue = ResourceDescriptorHeap[drawQueueSrvIndex];
-    StructuredBuffer<NaniteVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
-    StructuredBuffer<NaniteCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
-    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+    StructuredBuffer<EternaPolyVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
+    StructuredBuffer<EternaPolyCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
+    StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
     StructuredBuffer<uint> pageTable = ResourceDescriptorHeap[pageTableSrvIndex];
     ByteAddressBuffer pagePool = ResourceDescriptorHeap[pagePoolSrvIndex];
 
@@ -82,16 +82,16 @@ void HwVisMS(
     const uint safeQIdx = min(qIdx, max(count, 1u) - 1u);
 
     const uint visSlot = drawQueue[safeQIdx];
-    const NaniteVisibleCluster vc = visibleClusters[visSlot];
-    const NaniteCluster cl = clusters[vc.clusterIndex];
+    const EternaPolyVisibleCluster vc = visibleClusters[visSlot];
+    const EternaPolyCluster cl = clusters[vc.clusterIndex];
     const uint physPage = pageTable[cl.pageId];
-    const NaniteInstanceData inst = instances[vc.instanceIndex];
+    const EternaPolyInstanceData inst = instances[vc.instanceIndex];
 
     const uint inRange = (qIdx < count) ? 1u : 0u;
-    const uint validPage = (physPage != NANITE_INVALID_PAGE_SLOT) ? 1u : 0u;
+    const uint validPage = (physPage != ETERNA_POLY_INVALID_PAGE_SLOT) ? 1u : 0u;
     const uint validMask = inRange * validPage;
-    const uint vertCount = min(cl.countsAndDepth & 0xFFu, NANITE_MAX_VERTS_PER_CLUSTER) * validMask;
-    const uint triCount = min((cl.countsAndDepth >> 8u) & 0xFFu, NANITE_MAX_TRIS_PER_CLUSTER) * validMask;
+    const uint vertCount = min(cl.countsAndDepth & 0xFFu, ETERNA_POLY_MAX_VERTS_PER_CLUSTER) * validMask;
+    const uint triCount = min((cl.countsAndDepth >> 8u) & 0xFFu, ETERNA_POLY_MAX_TRIS_PER_CLUSTER) * validMask;
 
     SetMeshOutputCounts(vertCount, triCount);
     if (validMask == 0u) {
@@ -124,8 +124,8 @@ void HwVisMS(
 
     GroupMemoryBarrierWithGroupSync();
 
-    const bool flipWinding = (inst.flags & NANITE_INSTANCE_FLAG_FLIP_WINDING) != 0u;
-    const bool doubleSided = (inst.flags & NANITE_INSTANCE_FLAG_DOUBLE_SIDED) != 0u;
+    const bool flipWinding = (inst.flags & ETERNA_POLY_INSTANCE_FLAG_FLIP_WINDING) != 0u;
+    const bool doubleSided = (inst.flags & ETERNA_POLY_INSTANCE_FLAG_DOUBLE_SIDED) != 0u;
 
     if (gtid < triCount) {
         const uint packedTri = LoadClusterPackedTriangle(
@@ -211,11 +211,11 @@ uint HwVisPS(
 // Entry 3: Compute Software Rasterizer (Opaque small clusters <= swMaxExtentPx)
 // Uses 24.8 fixed-point top-left rule & 64-bit InterlockedMax after HW Depth check
 // -----------------------------------------------------------------------------
-groupshared float3 s_screenPos[NANITE_MAX_VERTS_PER_CLUSTER];
+groupshared float3 s_screenPos[ETERNA_POLY_MAX_VERTS_PER_CLUSTER];
 
 [numthreads(128, 1, 1)]
 void SwRasterOpaqueCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     StructuredBuffer<uint> counters = ResourceDescriptorHeap[countersSrvIndex];
 
     const uint qIdx = gid.y * 65535u + gid.x;
@@ -225,23 +225,23 @@ void SwRasterOpaqueCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID) {
     }
 
     StructuredBuffer<uint> drawQueue = ResourceDescriptorHeap[drawQueueSrvIndex];
-    StructuredBuffer<NaniteVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
-    StructuredBuffer<NaniteCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
-    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+    StructuredBuffer<EternaPolyVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
+    StructuredBuffer<EternaPolyCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
+    StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
     StructuredBuffer<uint> pageTable = ResourceDescriptorHeap[pageTableSrvIndex];
     ByteAddressBuffer pagePool = ResourceDescriptorHeap[pagePoolSrvIndex];
 
     const uint visSlot = drawQueue[qIdx];
-    const NaniteVisibleCluster vc = visibleClusters[visSlot];
-    const NaniteCluster cl = clusters[vc.clusterIndex];
+    const EternaPolyVisibleCluster vc = visibleClusters[visSlot];
+    const EternaPolyCluster cl = clusters[vc.clusterIndex];
     const uint physPage = pageTable[cl.pageId];
-    if (physPage == NANITE_INVALID_PAGE_SLOT) {
+    if (physPage == ETERNA_POLY_INVALID_PAGE_SLOT) {
         return;
     }
 
-    const NaniteInstanceData inst = instances[vc.instanceIndex];
-    const uint vertCount = min(cl.countsAndDepth & 0xFFu, NANITE_MAX_VERTS_PER_CLUSTER);
-    const uint triCount = min((cl.countsAndDepth >> 8u) & 0xFFu, NANITE_MAX_TRIS_PER_CLUSTER);
+    const EternaPolyInstanceData inst = instances[vc.instanceIndex];
+    const uint vertCount = min(cl.countsAndDepth & 0xFFu, ETERNA_POLY_MAX_VERTS_PER_CLUSTER);
+    const uint triCount = min((cl.countsAndDepth >> 8u) & 0xFFu, ETERNA_POLY_MAX_TRIS_PER_CLUSTER);
 
     if (gtid < vertCount) {
         const uint pageVertIdx = LoadClusterLocalVertexIndex(
@@ -270,7 +270,7 @@ void SwRasterOpaqueCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID) {
     uint i0 = packedTri & 0xFFu;
     uint i1 = (packedTri >> 8u) & 0xFFu;
     uint i2 = (packedTri >> 16u) & 0xFFu;
-    if ((inst.flags & NANITE_INSTANCE_FLAG_FLIP_WINDING) != 0u) {
+    if ((inst.flags & ETERNA_POLY_INSTANCE_FLAG_FLIP_WINDING) != 0u) {
         const uint tmp = i1;
         i1 = i2;
         i2 = tmp;
@@ -285,7 +285,7 @@ void SwRasterOpaqueCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID) {
         return;
     }
     if (area2 < 0.0f) {
-        if ((inst.flags & NANITE_INSTANCE_FLAG_DOUBLE_SIDED) == 0u) {
+        if ((inst.flags & ETERNA_POLY_INSTANCE_FLAG_DOUBLE_SIDED) == 0u) {
             return;
         }
         const float3 tmpV = v1;
@@ -426,7 +426,7 @@ void SwRasterOpaqueCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID) {
 // -----------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
 void ResolveVisAndDepthCS(uint3 dtid : SV_DispatchThreadID) {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     if (dtid.x >= fc.screenWidth || dtid.y >= fc.screenHeight) {
         return;
     }
@@ -506,24 +506,24 @@ struct AlphaBlendPrimOut {
     bool cull : SV_CullPrimitive;
 };
 
-groupshared float4 s_blendClipPos[NANITE_MAX_VERTS_PER_CLUSTER];
+groupshared float4 s_blendClipPos[ETERNA_POLY_MAX_VERTS_PER_CLUSTER];
 
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void AlphaBlendMS(
     uint3 gid : SV_GroupID,
     uint gtid : SV_GroupThreadID,
-    out vertices AlphaBlendVertOut outVerts[NANITE_MAX_VERTS_PER_CLUSTER],
-    out primitives AlphaBlendPrimOut outPrims[NANITE_MAX_TRIS_PER_CLUSTER],
-    out indices uint3 outTris[NANITE_MAX_TRIS_PER_CLUSTER])
+    out vertices AlphaBlendVertOut outVerts[ETERNA_POLY_MAX_VERTS_PER_CLUSTER],
+    out primitives AlphaBlendPrimOut outPrims[ETERNA_POLY_MAX_TRIS_PER_CLUSTER],
+    out indices uint3 outTris[ETERNA_POLY_MAX_TRIS_PER_CLUSTER])
 {
-    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
     StructuredBuffer<uint> counters = ResourceDescriptorHeap[countersSrvIndex];
 
     StructuredBuffer<uint> drawQueue = ResourceDescriptorHeap[drawQueueSrvIndex];
-    StructuredBuffer<NaniteVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
-    StructuredBuffer<NaniteCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
-    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+    StructuredBuffer<EternaPolyVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
+    StructuredBuffer<EternaPolyCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
+    StructuredBuffer<EternaPolyInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
     StructuredBuffer<uint> pageTable = ResourceDescriptorHeap[pageTableSrvIndex];
     ByteAddressBuffer pagePool = ResourceDescriptorHeap[pagePoolSrvIndex];
 
@@ -532,16 +532,16 @@ void AlphaBlendMS(
     const uint safeQIdx = min(qIdx, max(count, 1u) - 1u);
 
     const uint visSlot = drawQueue[safeQIdx];
-    const NaniteVisibleCluster vc = visibleClusters[visSlot];
-    const NaniteCluster cl = clusters[vc.clusterIndex];
+    const EternaPolyVisibleCluster vc = visibleClusters[visSlot];
+    const EternaPolyCluster cl = clusters[vc.clusterIndex];
     const uint physPage = pageTable[cl.pageId];
-    const NaniteInstanceData inst = instances[vc.instanceIndex];
+    const EternaPolyInstanceData inst = instances[vc.instanceIndex];
 
     const uint inRange = (qIdx < count) ? 1u : 0u;
-    const uint validPage = (physPage != NANITE_INVALID_PAGE_SLOT) ? 1u : 0u;
+    const uint validPage = (physPage != ETERNA_POLY_INVALID_PAGE_SLOT) ? 1u : 0u;
     const uint validMask = inRange * validPage;
-    const uint vertCount = min(cl.countsAndDepth & 0xFFu, NANITE_MAX_VERTS_PER_CLUSTER) * validMask;
-    const uint triCount = min((cl.countsAndDepth >> 8u) & 0xFFu, NANITE_MAX_TRIS_PER_CLUSTER) * validMask;
+    const uint vertCount = min(cl.countsAndDepth & 0xFFu, ETERNA_POLY_MAX_VERTS_PER_CLUSTER) * validMask;
+    const uint triCount = min((cl.countsAndDepth >> 8u) & 0xFFu, ETERNA_POLY_MAX_TRIS_PER_CLUSTER) * validMask;
     const uint depth = (cl.countsAndDepth >> 16u) & 0xFFu;
 
     SetMeshOutputCounts(vertCount, triCount);
@@ -578,8 +578,8 @@ void AlphaBlendMS(
 
     GroupMemoryBarrierWithGroupSync();
 
-    const bool flipWinding = (inst.flags & NANITE_INSTANCE_FLAG_FLIP_WINDING) != 0u;
-    const bool doubleSided = (inst.flags & NANITE_INSTANCE_FLAG_DOUBLE_SIDED) != 0u;
+    const bool flipWinding = (inst.flags & ETERNA_POLY_INSTANCE_FLAG_FLIP_WINDING) != 0u;
+    const bool doubleSided = (inst.flags & ETERNA_POLY_INSTANCE_FLAG_DOUBLE_SIDED) != 0u;
 
     if (gtid < triCount) {
         const uint packedTri = LoadClusterPackedTriangle(
@@ -633,7 +633,7 @@ float4 AlphaBlendPS(AlphaBlendVertOut input, bool isFrontFace : SV_IsFrontFace) 
 
     if (WaveActiveAllEqual(input.matIdx)) {
         const MaterialData mat = materials[WaveReadLaneFirst(input.matIdx)];
-        return EvaluateNanitePbrSurfaceWaveUniform(
+        return EvaluateEternaPolyPbrSurfaceWaveUniform(
             scene,
             mat,
             input.worldPos,
@@ -648,7 +648,7 @@ float4 AlphaBlendPS(AlphaBlendVertOut input, bool isFrontFace : SV_IsFrontFace) 
     }
 
     const MaterialData mat = materials[input.matIdx];
-    return EvaluateNanitePbrSurface(
+    return EvaluateEternaPolyPbrSurface(
         scene,
         mat,
         input.matIdx,

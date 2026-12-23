@@ -4,24 +4,24 @@
 
 #include <cstdint>
 
-inline constexpr uint32_t kNaniteMaxVerticesPerCluster  = 64u;
-inline constexpr uint32_t kNaniteMinTrianglesPerCluster = 32u;
-inline constexpr uint32_t kNaniteMaxTrianglesPerCluster = 124u;
-inline constexpr uint32_t kNanitePartitionSize          = 16u;
-inline constexpr uint32_t kNaniteBvhNodeWidth           = 8u;
-inline constexpr uint32_t kNanitePageSizeBytes          = 128u * 1024u; // 128 KB fixed virtual geometry pages
-inline constexpr uint32_t kNaniteInvalidPageSlot        = UINT32_MAX;
+inline constexpr uint32_t kEternaPolyMaxVerticesPerCluster  = 64u;
+inline constexpr uint32_t kEternaPolyMinTrianglesPerCluster = 32u;
+inline constexpr uint32_t kEternaPolyMaxTrianglesPerCluster = 124u;
+inline constexpr uint32_t kEternaPolyPartitionSize          = 16u;
+inline constexpr uint32_t kEternaPolyBvhNodeWidth           = 8u;
+inline constexpr uint32_t kEternaPolyPageSizeBytes          = 128u * 1024u; // 128 KB fixed virtual geometry pages
+inline constexpr uint32_t kEternaPolyInvalidPageSlot        = UINT32_MAX;
 
-enum NaniteInstanceFlags : uint32_t {
-    kNaniteInstanceFlagNone         = 0u,
-    kNaniteInstanceFlagFlipWinding  = 1u << 0,
-    kNaniteInstanceFlagDoubleSided  = 1u << 1,
-    kNaniteInstanceFlagAlphaMask    = 1u << 2,
-    kNaniteInstanceFlagAlphaBlend   = 1u << 3,
-    kNaniteInstanceFlagUniformScale = 1u << 4,
+enum EternaPolyInstanceFlags : uint32_t {
+    kEternaPolyInstanceFlagNone         = 0u,
+    kEternaPolyInstanceFlagFlipWinding  = 1u << 0,
+    kEternaPolyInstanceFlagDoubleSided  = 1u << 1,
+    kEternaPolyInstanceFlagAlphaMask    = 1u << 2,
+    kEternaPolyInstanceFlagAlphaBlend   = 1u << 3,
+    kEternaPolyInstanceFlagUniformScale = 1u << 4,
 };
 
-struct NaniteBvhNode {
+struct EternaPolyBvhNode {
     DirectX::XMFLOAT3 center;
     float radius;
     float error;
@@ -29,19 +29,19 @@ struct NaniteBvhNode {
     uint32_t childOffset; // global node index
     uint32_t childCount;
 };
-static_assert(sizeof(NaniteBvhNode) == 32, "NaniteBvhNode must be 32 bytes.");
+static_assert(sizeof(EternaPolyBvhNode) == 32, "EternaPolyBvhNode must be 32 bytes.");
 
-struct NaniteGroup {
+struct EternaPolyGroup {
     DirectX::XMFLOAT3 center;
     float radius;
     float error;               // monotonic simplified error (FLT_MAX for terminal roots)
-    uint32_t clusterOffset;    // global index into NaniteClusters[]
+    uint32_t clusterOffset;    // global index into EternaPolyClusters[]
     uint32_t clusterCountAndDepth; // low 16: clusterCount, high 16: depth
     uint32_t pageId;           // virtual page owning this group's clusters & vertices
 };
-static_assert(sizeof(NaniteGroup) == 32, "NaniteGroup must be 32 bytes.");
+static_assert(sizeof(EternaPolyGroup) == 32, "EternaPolyGroup must be 32 bytes.");
 
-struct NaniteCluster {
+struct EternaPolyCluster {
     DirectX::XMFLOAT3 center;
     float radius;
     DirectX::XMFLOAT3 coneApex;
@@ -53,9 +53,9 @@ struct NaniteCluster {
     uint32_t pageVertIdxByteOffset; // byte offset inside page to uint16_t[vertCount]
     uint32_t pageTriByteOffset;     // byte offset inside page to uint32_t[triCount] (i0 | i1<<8 | i2<<16)
 };
-static_assert(sizeof(NaniteCluster) == 64, "NaniteCluster must be 64 bytes.");
+static_assert(sizeof(EternaPolyCluster) == 64, "EternaPolyCluster must be 64 bytes.");
 
-struct NanitePrimitiveInfo {
+struct EternaPolyPrimitiveInfo {
     uint32_t bvhNodeOffset;
     uint32_t bvhLevelCount;
     uint32_t groupOffset;
@@ -65,9 +65,9 @@ struct NanitePrimitiveInfo {
     uint32_t rootGroupIndex; // single terminal root group when unique, else UINT32_MAX
     uint32_t pad;
 };
-static_assert(sizeof(NanitePrimitiveInfo) == 32, "NanitePrimitiveInfo must be 32 bytes.");
+static_assert(sizeof(EternaPolyPrimitiveInfo) == 32, "EternaPolyPrimitiveInfo must be 32 bytes.");
 
-struct NaniteInstanceData {
+struct EternaPolyInstanceData {
     DirectX::XMFLOAT4X4 worldMatrix;
     DirectX::XMFLOAT4X4 normalMatrix;
     DirectX::XMFLOAT3 posOffset;
@@ -80,21 +80,21 @@ struct NaniteInstanceData {
     float boundScale;
     uint32_t pad[2];
 };
-static_assert(sizeof(NaniteInstanceData) == 192, "NaniteInstanceData must be 192 bytes.");
+static_assert(sizeof(EternaPolyInstanceData) == 192, "EternaPolyInstanceData must be 192 bytes.");
 
-struct NaniteCandidateItem {
+struct EternaPolyCandidateItem {
     uint32_t itemIndex;
     uint32_t instanceIndex;
 };
-static_assert(sizeof(NaniteCandidateItem) == 8, "NaniteCandidateItem must be 8 bytes.");
+static_assert(sizeof(EternaPolyCandidateItem) == 8, "EternaPolyCandidateItem must be 8 bytes.");
 
-struct NaniteVisibleCluster {
+struct EternaPolyVisibleCluster {
     uint32_t clusterIndex;
     uint32_t instanceIndex;
 };
-static_assert(sizeof(NaniteVisibleCluster) == 8, "NaniteVisibleCluster must be 8 bytes.");
+static_assert(sizeof(EternaPolyVisibleCluster) == 8, "EternaPolyVisibleCluster must be 8 bytes.");
 
-struct alignas(16) NaniteFrameConstantsData {
+struct alignas(16) EternaPolyFrameConstantsData {
     DirectX::XMFLOAT4X4 viewProj;
     DirectX::XMFLOAT4X4 view;
     DirectX::XMFLOAT4X4 prevViewProj;
@@ -126,9 +126,9 @@ struct alignas(16) NaniteFrameConstantsData {
     uint32_t hasValidPrevHzb;
     uint32_t viewMode;
 };
-static_assert((sizeof(NaniteFrameConstantsData) % 16) == 0, "NaniteFrameConstantsData must be 16-byte aligned.");
+static_assert((sizeof(EternaPolyFrameConstantsData) % 16) == 0, "EternaPolyFrameConstantsData must be 16-byte aligned.");
 
-enum NaniteCounterIndex : uint32_t {
+enum EternaPolyCounterIndex : uint32_t {
     kCounterBvhQueueA = 0,
     kCounterBvhQueueB,
     kCounterCandidateGroups,
@@ -149,7 +149,7 @@ enum NaniteCounterIndex : uint32_t {
     kCounterSlotCount = 20,
 };
 
-enum NaniteIndirectArgSlot : uint32_t {
+enum EternaPolyIndirectArgSlot : uint32_t {
     kIndirectBvhA = 0,
     kIndirectBvhB,
     kIndirectGroupCut,
@@ -165,8 +165,8 @@ enum NaniteIndirectArgSlot : uint32_t {
     kIndirectSlotCount = 12,
 };
 
-struct NaniteCullRootConstants {
-    uint32_t naniteCbvIndex;
+struct EternaPolyCullRootConstants {
+    uint32_t eternaPolyCbvIndex;
     uint32_t instancesSrvIndex;
     uint32_t primInfoSrvIndex;
     uint32_t bvhNodesSrvIndex;
@@ -183,9 +183,9 @@ struct NaniteCullRootConstants {
     uint32_t auxUavIndex;         // phase2 BVH OR visibleClusters / drawQueues bundle
     uint32_t hzbSrvIndex;
 };
-static_assert(sizeof(NaniteCullRootConstants) == 16 * sizeof(uint32_t), "Must be 16 DWORDs.");
+static_assert(sizeof(EternaPolyCullRootConstants) == 16 * sizeof(uint32_t), "Must be 16 DWORDs.");
 
-struct NaniteQueueTable {
+struct EternaPolyQueueTable {
     uint32_t visibleClustersUavIndex;
     uint32_t hwQueueUavIndex;
     uint32_t swQueueUavIndex;
@@ -199,11 +199,11 @@ struct NaniteQueueTable {
     uint32_t activeQueueIsB;      // 0 = read A write B, 1 = read B write A
     uint32_t indirectSlot;        // target slot or mode selector
 };
-static_assert(sizeof(NaniteQueueTable) == 48);
+static_assert(sizeof(EternaPolyQueueTable) == 48);
 
-struct NaniteVisRasterRootConstants {
+struct EternaPolyVisRasterRootConstants {
     uint32_t sceneCbvIndex;
-    uint32_t naniteCbvIndex;
+    uint32_t eternaPolyCbvIndex;
     uint32_t pagePoolSrvIndex;
     uint32_t pageTableSrvIndex;
     uint32_t clustersSrvIndex;
@@ -219,11 +219,11 @@ struct NaniteVisRasterRootConstants {
     uint32_t counterIndex;
     uint32_t viewMode;
 };
-static_assert(sizeof(NaniteVisRasterRootConstants) == 16 * sizeof(uint32_t), "Must be 16 DWORDs.");
+static_assert(sizeof(EternaPolyVisRasterRootConstants) == 16 * sizeof(uint32_t), "Must be 16 DWORDs.");
 
-struct NaniteVisShadeRootConstants {
+struct EternaPolyVisShadeRootConstants {
     uint32_t sceneCbvIndex;
-    uint32_t naniteCbvIndex;
+    uint32_t eternaPolyCbvIndex;
     uint32_t pagePoolSrvIndex;
     uint32_t pageTableSrvIndex;
     uint32_t clustersSrvIndex;
@@ -239,9 +239,9 @@ struct NaniteVisShadeRootConstants {
     uint32_t viewMode;
     uint32_t pageResidencySrvIndex;
 };
-static_assert(sizeof(NaniteVisShadeRootConstants) == 16 * sizeof(uint32_t), "Must be 16 DWORDs.");
+static_assert(sizeof(EternaPolyVisShadeRootConstants) == 16 * sizeof(uint32_t), "Must be 16 DWORDs.");
 
-struct NaniteHzbRootConstants {
+struct EternaPolyHzbRootConstants {
     uint32_t srcSrvIndex;
     uint32_t dstUav0;
     uint32_t dstUav1;
@@ -259,4 +259,4 @@ struct NaniteHzbRootConstants {
     uint32_t dstW3;
     uint32_t dstH3;
 };
-static_assert(sizeof(NaniteHzbRootConstants) == 16 * sizeof(uint32_t), "Must be 16 DWORDs.");
+static_assert(sizeof(EternaPolyHzbRootConstants) == 16 * sizeof(uint32_t), "Must be 16 DWORDs.");

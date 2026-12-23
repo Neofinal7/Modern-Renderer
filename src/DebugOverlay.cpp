@@ -502,12 +502,12 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     int32_t rowW = kPadX;
     rowW += std::max(88, measureTextWidth(true, vsyncText) + 18) + kGap;
     rowW += std::max(80, measureTextWidth(true, cullText) + 18) + kGap;
-    if (data.isNanite) {
+    if (data.isEternaPoly) {
         rowW += std::max(74, measureTextWidth(true, hzbText) + 18) + kGap;
         rowW += std::max(68, measureTextWidth(true, swText) + 18) + kGap;
     }
     rowW += std::max(120, measureTextWidth(true, viewBuf) + 18);
-    if (data.isNanite) {
+    if (data.isEternaPoly) {
         rowW += kGap + 26 + 6 + measureTextWidth(false, errBuf) + 6 + 26;
     }
     rowW += kPadX;
@@ -543,7 +543,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     // 1. Header
     drawTextAt(
         kPadX, y, kColHeader, true, "%s",
-        data.isNanite ? "NANITE VIRTUAL GEOMETRY" : "LOD 0 MESHLET PIPELINE");
+        data.isEternaPoly ? "ETERNAPOLY VIRTUAL GEOMETRY" : "LOD 0 MESHLET PIPELINE");
     drawTextAt(
         kPadX + 224, y, kColLabel, false, "|  %s  |  %ux%u",
         data.adapterName.c_str(), data.width, data.height);
@@ -577,7 +577,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         data.cullingEnabled ? onText : offText,
         cullText) + kGap;
 
-    if (data.isNanite) {
+    if (data.isEternaPoly) {
         bx += drawButton(
             OverlayButtonId::ToggleHzb, bx, y, 74, kBtnH,
             data.hzbEnabled ? onFill : offFill,
@@ -597,7 +597,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         OverlayButtonId::CycleViewMode, bx, y, 120, kBtnH,
         neuFill, neuBorder, kColValue, viewBuf) + kGap;
 
-    if (data.isNanite) {
+    if (data.isEternaPoly) {
         bx += drawButton(OverlayButtonId::ErrorMinus, bx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "-") + 6;
         drawTextAt(bx, y + 5, kColValue, false, "%s", errBuf);
         bx += measureTextWidth(false, errBuf) + 6;
@@ -669,7 +669,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     drawTextAt(ebx, y + 5, kColValue, false, "%s", maxEvBuf);
     ebx += measureTextWidth(false, maxEvBuf) + 6;
     ebx += drawButton(OverlayButtonId::AutoExpMaxEvPlus, ebx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "+") + 12;
-    if (data.isNanite) {
+    if (data.isEternaPoly) {
         drawButton(
             OverlayButtonId::ToggleShadows, ebx, y, 106, kBtnH,
             data.shadowsEnabled ? onFill : offFill,
@@ -691,7 +691,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         y += 22;
 
         const int32_t col2X = kPadX + 344;
-        if (data.isNanite) {
+        if (data.isEternaPoly) {
             drawTextAt(kPadX, y, kColLabel, false, "Cull (2-Phase):  ");
             drawTextAt(kPadX + 168, y, kColValue, false, "%5.2f ms", data.cullMs);
             drawTextAt(col2X, y, kColLabel, false, "VisShade (CS):   ");
@@ -706,8 +706,8 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
 
             drawTextAt(kPadX, y, kColLabel, false, "HZB Build:       ");
             drawTextAt(kPadX + 168, y, kColValue, false, "%5.2f ms", data.hzbMs);
-            drawTextAt(col2X, y, kColLabel, false, "VSM / TM + UI:   ");
-            drawTextAt(col2X + 168, y, kColValue, false, "%4.2f / %.2f ms", data.vsmMs, data.postProcessMs + data.overlayMs);
+            drawTextAt(col2X, y, kColLabel, false, "ES / TM + UI:    ");
+            drawTextAt(col2X + 168, y, kColValue, false, "%4.2f / %.2f ms", data.eternaShadowMs, data.postProcessMs + data.overlayMs);
             y += 20;
         } else {
             drawTextAt(kPadX, y, kColLabel, false, "LOD0 Opaque+Mask:");
@@ -732,7 +732,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     y += 8;
 
     // 4. Scene & Cut Stats
-    if (data.isNanite) {
+    if (data.isEternaPoly) {
         drawTextAt(
             kPadX, y, kColLabel, false,
             "Scene: %llu src tris (%u inst, %u groups)  |  Pages: %u/%u (%.1f/%.1f MB)",
@@ -759,11 +759,11 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
                 data.culledHzb);
             y += 18;
         }
-        if (data.vsmStatsValid) {
+        if (data.eternaShadowStatsValid) {
             drawTextAt(
                 kPadX, y, kColLabel, false,
-                "VSM:   req %u pages | cache hit %u | dirty rendered %u / 1024",
-                data.vsmReqPages, data.vsmCachedHits, data.vsmDirtyPages);
+                "EternaShadow: req %u pages | cache hit %u | dirty rendered %u / 1024",
+                data.eternaShadowReqPages, data.eternaShadowCachedHits, data.eternaShadowDirtyPages);
             y += 20;
         }
     } else {

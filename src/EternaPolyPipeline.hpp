@@ -1,10 +1,10 @@
 #pragma once
 
 #include "LoadingScreen.hpp"
-#include "NaniteCulling.hpp"
-#include "NaniteScene.hpp"
-#include "NaniteVisibility.hpp"
-#include "VirtualShadowMap.hpp"
+#include "EternaPolyCulling.hpp"
+#include "EternaPolyScene.hpp"
+#include "EternaPolyVisibility.hpp"
+#include "EternaShadowMap.hpp"
 
 #include <DirectXMath.h>
 #include <d3d12.h>
@@ -18,15 +18,15 @@ class Dx12Context;
 class GpuProfiler;
 class HdrPipeline;
 
-class NanitePipeline final {
+class EternaPolyPipeline final {
 public:
-    NanitePipeline() = default;
-    ~NanitePipeline() = default;
+    EternaPolyPipeline() = default;
+    ~EternaPolyPipeline() = default;
 
-    NanitePipeline(const NanitePipeline&) = delete;
-    NanitePipeline& operator=(const NanitePipeline&) = delete;
-    NanitePipeline(NanitePipeline&&) = delete;
-    NanitePipeline& operator=(NanitePipeline&&) = delete;
+    EternaPolyPipeline(const EternaPolyPipeline&) = delete;
+    EternaPolyPipeline& operator=(const EternaPolyPipeline&) = delete;
+    EternaPolyPipeline(EternaPolyPipeline&&) = delete;
+    EternaPolyPipeline& operator=(EternaPolyPipeline&&) = delete;
 
     [[nodiscard]] bool Initialize(
         Dx12Context& dx12,
@@ -34,7 +34,7 @@ public:
         uint32_t width,
         uint32_t height,
         const std::filesystem::path& scenePath = {},
-        const NaniteSceneBuildOptions& buildOptions = {},
+        const EternaPolySceneBuildOptions& buildOptions = {},
         const LoadingProgressFn& onProgress = {});
 
     [[nodiscard]] bool Resize(
@@ -49,9 +49,9 @@ public:
         ID3D12GraphicsCommandList10* commandList,
         uint32_t backBufferIndex,
         const Camera& camera,
-        const NaniteRenderOptions& options);
+        const EternaPolyRenderOptions& options);
 
-    [[nodiscard]] VsmSceneBindings BeginVsmFrame(
+    [[nodiscard]] EternaShadowSceneBindings BeginEternaShadowFrame(
         uint32_t backBufferIndex,
         const Camera& camera,
         const SunLightSettings& sunSettings,
@@ -66,7 +66,7 @@ public:
         HdrPipeline& hdrPipeline,
         GpuProfiler& profiler,
         uint32_t sceneCbvIndex,
-        const NaniteRenderOptions& options);
+        const EternaPolyRenderOptions& options);
 
     void RenderAlphaBlend(
         ID3D12GraphicsCommandList10* commandList,
@@ -74,26 +74,26 @@ public:
         DepthBuffer& depthBuffer,
         HdrPipeline& hdrPipeline,
         uint32_t sceneCbvIndex,
-        const NaniteRenderOptions& options);
+        const EternaPolyRenderOptions& options);
 
     void EndFrame(
         ID3D12GraphicsCommandList10* commandList,
         uint32_t backBufferIndex,
         const Camera& camera);
 
-    [[nodiscard]] const NaniteScene& GetScene() const noexcept { return m_scene; }
-    [[nodiscard]] const NaniteCulling& GetCulling() const noexcept { return m_culling; }
-    [[nodiscard]] const NaniteVisibility& GetVisibility() const noexcept { return m_visibility; }
-    [[nodiscard]] const VirtualShadowMap& GetVirtualShadowMap() const noexcept { return m_vsm; }
+    [[nodiscard]] const EternaPolyScene& GetScene() const noexcept { return m_scene; }
+    [[nodiscard]] const EternaPolyCulling& GetCulling() const noexcept { return m_culling; }
+    [[nodiscard]] const EternaPolyVisibility& GetVisibility() const noexcept { return m_visibility; }
+    [[nodiscard]] const EternaShadowMap& GetEternaShadowMap() const noexcept { return m_eternaShadow; }
 
     [[nodiscard]] DirectX::XMFLOAT3 GetBoundsCenter() const noexcept { return m_scene.GetBoundsCenter(); }
     [[nodiscard]] float GetBoundsRadius() const noexcept { return m_scene.GetBoundsRadius(); }
     [[nodiscard]] bool SupportsSwRaster() const noexcept { return m_visibility.SupportsSwRaster(); }
 
 private:
-    NaniteScene m_scene;
-    NaniteCulling m_culling;
-    NaniteVisibility m_visibility;
-    VirtualShadowMap m_vsm;
+    EternaPolyScene m_scene;
+    EternaPolyCulling m_culling;
+    EternaPolyVisibility m_visibility;
+    EternaShadowMap m_eternaShadow;
     bool m_initialized = false;
 };

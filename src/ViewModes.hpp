@@ -16,7 +16,7 @@ enum class ViewMode : uint32_t {
     LodLevel,
     RasterizerMode,
     GroupResidency,
-    VsmDebug,
+    EternaShadowDebug,
     Count
 };
 
@@ -33,7 +33,7 @@ enum class ViewMode : uint32_t {
     case static_cast<uint32_t>(ViewMode::LodLevel):       return "CLOD Level";
     case static_cast<uint32_t>(ViewMode::RasterizerMode): return "HW vs SW vs AlphaMask";
     case static_cast<uint32_t>(ViewMode::GroupResidency): return "Group Residency";
-    case static_cast<uint32_t>(ViewMode::VsmDebug):       return "VSM Pages & Clipmaps";
+    case static_cast<uint32_t>(ViewMode::EternaShadowDebug):       return "EternaShadow Pages & Clipmaps";
     default:                                              return "Unknown";
     }
 }

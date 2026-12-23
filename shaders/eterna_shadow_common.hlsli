@@ -2,37 +2,37 @@
 
 #include "scene_constants.hlsli"
 
-static const uint VSM_PAGE_SIZE           = 128u;
-static const uint VSM_PAGE_SIZE_SHIFT     = 7u;
-static const uint VSM_PAGES_PER_AXIS      = 32u;
-static const uint VSM_PAGES_PER_LEVEL     = 1024u;
-static const uint VSM_VIRTUAL_SIZE        = 4096u; // 32 * 128
-static const uint VSM_CLIPMAP_LEVELS      = 8u;
-static const uint VSM_TOTAL_VIRTUAL_PAGES = 8192u; // 8 * 1024
-static const uint VSM_PHYS_PAGES_PER_AXIS = 32u;
-static const uint VSM_MAX_PHYSICAL_PAGES  = 1024u; // 4096x4096 physical pool
+static const uint ETERNA_SHADOW_PAGE_SIZE           = 128u;
+static const uint ETERNA_SHADOW_PAGE_SIZE_SHIFT     = 7u;
+static const uint ETERNA_SHADOW_PAGES_PER_AXIS      = 32u;
+static const uint ETERNA_SHADOW_PAGES_PER_LEVEL     = 1024u;
+static const uint ETERNA_SHADOW_VIRTUAL_SIZE        = 4096u; // 32 * 128
+static const uint ETERNA_SHADOW_CLIPMAP_LEVELS      = 8u;
+static const uint ETERNA_SHADOW_TOTAL_VIRTUAL_PAGES = 8192u; // 8 * 1024
+static const uint ETERNA_SHADOW_PHYS_PAGES_PER_AXIS = 32u;
+static const uint ETERNA_SHADOW_MAX_PHYSICAL_PAGES  = 1024u; // 4096x4096 physical pool
 
-static const uint VSM_PAGE_PHYS_MASK = 0x0000FFFFu;
-static const uint VSM_PAGE_ALLOCATED = 1u << 16u;
-static const uint VSM_PAGE_REQUESTED = 1u << 17u;
-static const uint VSM_PAGE_DIRTY     = 1u << 18u;
+static const uint ETERNA_SHADOW_PAGE_PHYS_MASK = 0x0000FFFFu;
+static const uint ETERNA_SHADOW_PAGE_ALLOCATED = 1u << 16u;
+static const uint ETERNA_SHADOW_PAGE_REQUESTED = 1u << 17u;
+static const uint ETERNA_SHADOW_PAGE_DIRTY     = 1u << 18u;
 
-static const uint VSM_FLAG_ENABLED = 1u << 0u;
+static const uint ETERNA_SHADOW_FLAG_ENABLED = 1u << 0u;
 
-static const uint VSM_CTR_FREE_COUNT       = 0u;
-static const uint VSM_CTR_EVICT_COUNT      = 1u;
-static const uint VSM_CTR_ALLOC_CURSOR     = 2u;
-static const uint VSM_CTR_DIRTY_PAGES      = 3u;
-static const uint VSM_CTR_REQUESTED_PAGES  = 4u;
-static const uint VSM_CTR_CACHED_HITS      = 5u;
-static const uint VSM_CTR_BVH_A            = 6u;
-static const uint VSM_CTR_BVH_B            = 7u;
-static const uint VSM_CTR_CANDIDATE_GROUPS = 8u;
-static const uint VSM_CTR_OPAQUE_CLUSTERS  = 9u;
-static const uint VSM_CTR_MASK_CLUSTERS    = 10u;
-static const uint VSM_CTR_TOTAL            = 16u;
+static const uint ETERNA_SHADOW_CTR_FREE_COUNT       = 0u;
+static const uint ETERNA_SHADOW_CTR_EVICT_COUNT      = 1u;
+static const uint ETERNA_SHADOW_CTR_ALLOC_CURSOR     = 2u;
+static const uint ETERNA_SHADOW_CTR_DIRTY_PAGES      = 3u;
+static const uint ETERNA_SHADOW_CTR_REQUESTED_PAGES  = 4u;
+static const uint ETERNA_SHADOW_CTR_CACHED_HITS      = 5u;
+static const uint ETERNA_SHADOW_CTR_BVH_A            = 6u;
+static const uint ETERNA_SHADOW_CTR_BVH_B            = 7u;
+static const uint ETERNA_SHADOW_CTR_CANDIDATE_GROUPS = 8u;
+static const uint ETERNA_SHADOW_CTR_OPAQUE_CLUSTERS  = 9u;
+static const uint ETERNA_SHADOW_CTR_MASK_CLUSTERS    = 10u;
+static const uint ETERNA_SHADOW_CTR_TOTAL            = 16u;
 
-struct VsmClipmapLevel {
+struct EternaShadowClipmapLevel {
     row_major float4x4 viewProj;
     float              worldExtent;
     float              texelWorldSize;
@@ -40,8 +40,8 @@ struct VsmClipmapLevel {
     int                deltaPageY;
 };
 
-struct VsmFrameConstants {
-    VsmClipmapLevel clipmaps[VSM_CLIPMAP_LEVELS];
+struct EternaShadowFrameConstants {
+    EternaShadowClipmapLevel clipmaps[ETERNA_SHADOW_CLIPMAP_LEVELS];
     float4          lightRight;
     float4          lightUp;
     float4          lightForward;
@@ -64,9 +64,9 @@ struct VsmFrameConstants {
     uint            pad0;
 };
 
-static const float kVsmInvPhysicalPoolSize = 1.0f / 4096.0f;
+static const float kEternaShadowInvPhysicalPoolSize = 1.0f / 4096.0f;
 
-static const float2 kVsmVogelBlocker[6] = {
+static const float2 kEternaShadowVogelBlocker[6] = {
     float2(+0.28867513f, +0.00000000f),
     float2(-0.36868444f, +0.33774515f),
     float2(+0.05643306f, -0.64302564f),
@@ -75,7 +75,7 @@ static const float2 kVsmVogelBlocker[6] = {
     float2(+0.80783419f, -0.51387799f),
 };
 
-static const float2 kVsmVogelPcf[6] = {
+static const float2 kEternaShadowVogelPcf[6] = {
     float2(+0.12316608f, +0.26108131f),
     float2(-0.46276366f, -0.18934042f),
     float2(+0.60563795f, -0.22331445f),
@@ -84,115 +84,115 @@ static const float2 kVsmVogelPcf[6] = {
     float2(+0.80942790f, +0.51136401f),
 };
 
-float2 VsmRotate(float2 v, float sinPhi, float cosPhi) {
+float2 EternaShadowRotate(float2 v, float sinPhi, float cosPhi) {
     return float2(v.x * cosPhi - v.y * sinPhi, v.x * sinPhi + v.y * cosPhi);
 }
 
-struct VsmPhysicalPageMeta {
+struct EternaShadowPhysicalPageMeta {
     uint ownerVirtualIdx;
     uint stillBoundFrame;
     uint lastUsedFrame;
     uint pad;
 };
 
-struct VsmCandidateItem {
+struct EternaShadowCandidateItem {
     uint itemIndex;
     uint instAndLevel; // low 24: instanceIndex, high 8: clipmapLevel
 };
 
-struct VsmVisibleCluster {
+struct EternaShadowVisibleCluster {
     uint clusterIndex;
     uint instAndLevel; // low 24: instanceIndex, high 8: clipmapLevel
 };
 
-VsmCandidateItem MakeVsmCandidate(uint itemIndex, uint instanceIndex, uint level) {
-    VsmCandidateItem r;
+EternaShadowCandidateItem MakeEternaShadowCandidate(uint itemIndex, uint instanceIndex, uint level) {
+    EternaShadowCandidateItem r;
     r.itemIndex = itemIndex;
     r.instAndLevel = (instanceIndex & 0x00FFFFFFu) | (level << 24u);
     return r;
 }
 
-VsmVisibleCluster MakeVsmVisibleCluster(uint clusterIndex, uint instanceIndex, uint level) {
-    VsmVisibleCluster r;
+EternaShadowVisibleCluster MakeEternaShadowVisibleCluster(uint clusterIndex, uint instanceIndex, uint level) {
+    EternaShadowVisibleCluster r;
     r.clusterIndex = clusterIndex;
     r.instAndLevel = (instanceIndex & 0x00FFFFFFu) | (level << 24u);
     return r;
 }
 
-float2 VsmNdcToUv(float2 ndc) {
+float2 EternaShadowNdcToUv(float2 ndc) {
     return float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
 }
 
-uint VsmSelectClipmapLevelAndBlend(
-    VsmFrameConstants vsm,
+uint EternaShadowSelectClipmapLevelAndBlend(
+    EternaShadowFrameConstants eternaShadow,
     float3 worldPos,
     out float3 outClipNdc,
     out float outBlendToNext,
     out float outContinuousTexel)
 {
-    const float3 toWorld = worldPos - vsm.cameraPos.xyz;
+    const float3 toWorld = worldPos - eternaShadow.cameraPos.xyz;
     const float dist = max(length(toWorld), 0.01f);
-    const float pixelWorld = dist * vsm.pixelFootprintScale;
-    const float baseTexel = max(vsm.clipmaps[0].texelWorldSize, 1e-6f);
+    const float pixelWorld = dist * eternaShadow.pixelFootprintScale;
+    const float baseTexel = max(eternaShadow.clipmaps[0].texelWorldSize, 1e-6f);
     const float distLevel = log2(max(pixelWorld / baseTexel, 1.0f));
 
     // Unsnapped camera-relative light-plane spatial level:
     // At spatialLevel = L + 1.0, lightPlaneMax = 0.44 * worldExtent(L) = 0.88 * halfExtent(L),
     // guaranteeing >1.5 pages margin inside level L even after page-snapping, with zero snap jumps.
     const float lightPlaneMax = max(
-        abs(dot(toWorld, vsm.lightRight.xyz)),
-        abs(dot(toWorld, vsm.lightUp.xyz)));
-    const float baseSafeHalf = 0.22f * max(vsm.clipmaps[0].worldExtent, 1e-4f);
+        abs(dot(toWorld, eternaShadow.lightRight.xyz)),
+        abs(dot(toWorld, eternaShadow.lightUp.xyz)));
+    const float baseSafeHalf = 0.22f * max(eternaShadow.clipmaps[0].worldExtent, 1e-4f);
     const float spatialLevel = log2(max(lightPlaneMax / baseSafeHalf, 1.0f));
 
-    const float continuousLevel = clamp(max(distLevel, spatialLevel), 0.0f, float(VSM_CLIPMAP_LEVELS - 1u));
-    const uint level = min(uint(floor(continuousLevel)), VSM_CLIPMAP_LEVELS - 1u);
+    const float continuousLevel = clamp(max(distLevel, spatialLevel), 0.0f, float(ETERNA_SHADOW_CLIPMAP_LEVELS - 1u));
+    const uint level = min(uint(floor(continuousLevel)), ETERNA_SHADOW_CLIPMAP_LEVELS - 1u);
 
-    const float4 clipPos = mul(float4(worldPos, 1.0f), vsm.clipmaps[level].viewProj);
+    const float4 clipPos = mul(float4(worldPos, 1.0f), eternaShadow.clipmaps[level].viewProj);
     const float3 ndc = clipPos.xyz;
     if (max(abs(ndc.x), abs(ndc.y)) > 0.98f) {
         outClipNdc = float3(0.0f, 0.0f, 0.0f);
         outBlendToNext = 0.0f;
         outContinuousTexel = baseTexel * exp2(continuousLevel);
-        return VSM_CLIPMAP_LEVELS;
+        return ETERNA_SHADOW_CLIPMAP_LEVELS;
     }
 
     outClipNdc = ndc;
     const float levelFrac = saturate(continuousLevel - float(level));
-    outBlendToNext = (level + 1u < VSM_CLIPMAP_LEVELS) ? smoothstep(0.55f, 1.0f, levelFrac) : 0.0f;
+    outBlendToNext = (level + 1u < ETERNA_SHADOW_CLIPMAP_LEVELS) ? smoothstep(0.55f, 1.0f, levelFrac) : 0.0f;
     outContinuousTexel = baseTexel * exp2(continuousLevel);
     return level;
 }
 
-float SampleVsmPhysicalDepth(
+float SampleEternaShadowPhysicalDepth(
     StructuredBuffer<uint> pageTable,
     Texture2D<float> physPool,
     uint level,
     int2 vTexel,
     out bool outValid)
 {
-    if (level >= VSM_CLIPMAP_LEVELS ||
+    if (level >= ETERNA_SHADOW_CLIPMAP_LEVELS ||
         vTexel.x < 0 || vTexel.y < 0 ||
-        vTexel.x >= int(VSM_VIRTUAL_SIZE) || vTexel.y >= int(VSM_VIRTUAL_SIZE)) {
+        vTexel.x >= int(ETERNA_SHADOW_VIRTUAL_SIZE) || vTexel.y >= int(ETERNA_SHADOW_VIRTUAL_SIZE)) {
         outValid = false;
         return 0.0f;
     }
 
-    const uint2 vPage = uint2(vTexel) >> VSM_PAGE_SIZE_SHIFT;
-    const uint entry = pageTable[level * VSM_PAGES_PER_LEVEL + vPage.y * VSM_PAGES_PER_AXIS + vPage.x];
-    if ((entry & VSM_PAGE_ALLOCATED) == 0u) {
+    const uint2 vPage = uint2(vTexel) >> ETERNA_SHADOW_PAGE_SIZE_SHIFT;
+    const uint entry = pageTable[level * ETERNA_SHADOW_PAGES_PER_LEVEL + vPage.y * ETERNA_SHADOW_PAGES_PER_AXIS + vPage.x];
+    if ((entry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u) {
         outValid = false;
         return 0.0f;
     }
 
-    const uint physIdx = entry & VSM_PAGE_PHYS_MASK;
-    const uint2 physOrigin = uint2(physIdx & (VSM_PHYS_PAGES_PER_AXIS - 1u), physIdx >> 5u) * VSM_PAGE_SIZE;
-    const uint2 physPx = physOrigin + (uint2(vTexel) & (VSM_PAGE_SIZE - 1u));
+    const uint physIdx = entry & ETERNA_SHADOW_PAGE_PHYS_MASK;
+    const uint2 physOrigin = uint2(physIdx & (ETERNA_SHADOW_PHYS_PAGES_PER_AXIS - 1u), physIdx >> 5u) * ETERNA_SHADOW_PAGE_SIZE;
+    const uint2 physPx = physOrigin + (uint2(vTexel) & (ETERNA_SHADOW_PAGE_SIZE - 1u));
     outValid = true;
     return physPool.Load(int3(int2(physPx), 0));
 }
 
-float SampleVsmPhysicalDepthCached(
+float SampleEternaShadowPhysicalDepthCached(
     StructuredBuffer<uint> pageTable,
     Texture2D<float> physPool,
     uint level,
@@ -202,32 +202,32 @@ float SampleVsmPhysicalDepthCached(
     out bool outValid)
 {
     if (vTexel.x < 0 || vTexel.y < 0 ||
-        vTexel.x >= int(VSM_VIRTUAL_SIZE) || vTexel.y >= int(VSM_VIRTUAL_SIZE)) {
+        vTexel.x >= int(ETERNA_SHADOW_VIRTUAL_SIZE) || vTexel.y >= int(ETERNA_SHADOW_VIRTUAL_SIZE)) {
         outValid = false;
         return 0.0f;
     }
 
-    const int2 vPage = vTexel >> VSM_PAGE_SIZE_SHIFT;
+    const int2 vPage = vTexel >> ETERNA_SHADOW_PAGE_SIZE_SHIFT;
     if (vPage.x == centerVPage.x && vPage.y == centerVPage.y) {
-        const uint2 physPx = centerPhysOrigin + (uint2(vTexel) & (VSM_PAGE_SIZE - 1u));
+        const uint2 physPx = centerPhysOrigin + (uint2(vTexel) & (ETERNA_SHADOW_PAGE_SIZE - 1u));
         outValid = true;
         return physPool.Load(int3(int2(physPx), 0));
     }
 
-    const uint entry = pageTable[level * VSM_PAGES_PER_LEVEL + uint(vPage.y) * VSM_PAGES_PER_AXIS + uint(vPage.x)];
-    if ((entry & VSM_PAGE_ALLOCATED) == 0u) {
+    const uint entry = pageTable[level * ETERNA_SHADOW_PAGES_PER_LEVEL + uint(vPage.y) * ETERNA_SHADOW_PAGES_PER_AXIS + uint(vPage.x)];
+    if ((entry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u) {
         outValid = false;
         return 0.0f;
     }
 
-    const uint physIdx = entry & VSM_PAGE_PHYS_MASK;
-    const uint2 physOrigin = uint2(physIdx & (VSM_PHYS_PAGES_PER_AXIS - 1u), physIdx >> 5u) * VSM_PAGE_SIZE;
-    const uint2 physPx = physOrigin + (uint2(vTexel) & (VSM_PAGE_SIZE - 1u));
+    const uint physIdx = entry & ETERNA_SHADOW_PAGE_PHYS_MASK;
+    const uint2 physOrigin = uint2(physIdx & (ETERNA_SHADOW_PHYS_PAGES_PER_AXIS - 1u), physIdx >> 5u) * ETERNA_SHADOW_PAGE_SIZE;
+    const uint2 physPx = physOrigin + (uint2(vTexel) & (ETERNA_SHADOW_PAGE_SIZE - 1u));
     outValid = true;
     return physPool.Load(int3(int2(physPx), 0));
 }
 
-float SampleVsmBilinearShadowCached(
+float SampleEternaShadowBilinearShadowCached(
     StructuredBuffer<uint> pageTable,
     Texture2D<float> physPool,
     SamplerComparisonState cmpSamp,
@@ -243,22 +243,22 @@ float SampleVsmBilinearShadowCached(
 
     // Fast path: all 4 bilinear taps lie inside a single 128x128 physical page (~98.4% of taps)
     if (p0.x >= 0 && p0.y >= 0 &&
-        p0.x < int(VSM_VIRTUAL_SIZE - 1u) && p0.y < int(VSM_VIRTUAL_SIZE - 1u)) {
-        const uint2 local = uint2(p0) & (VSM_PAGE_SIZE - 1u);
-        if (local.x < (VSM_PAGE_SIZE - 1u) && local.y < (VSM_PAGE_SIZE - 1u)) {
-            const int2 vPage = p0 >> VSM_PAGE_SIZE_SHIFT;
+        p0.x < int(ETERNA_SHADOW_VIRTUAL_SIZE - 1u) && p0.y < int(ETERNA_SHADOW_VIRTUAL_SIZE - 1u)) {
+        const uint2 local = uint2(p0) & (ETERNA_SHADOW_PAGE_SIZE - 1u);
+        if (local.x < (ETERNA_SHADOW_PAGE_SIZE - 1u) && local.y < (ETERNA_SHADOW_PAGE_SIZE - 1u)) {
+            const int2 vPage = p0 >> ETERNA_SHADOW_PAGE_SIZE_SHIFT;
             uint2 physOrigin = centerPhysOrigin;
             if (vPage.x != centerVPage.x || vPage.y != centerVPage.y) {
-                const uint entry = pageTable[level * VSM_PAGES_PER_LEVEL + uint(vPage.y) * VSM_PAGES_PER_AXIS + uint(vPage.x)];
-                if ((entry & VSM_PAGE_ALLOCATED) == 0u) {
+                const uint entry = pageTable[level * ETERNA_SHADOW_PAGES_PER_LEVEL + uint(vPage.y) * ETERNA_SHADOW_PAGES_PER_AXIS + uint(vPage.x)];
+                if ((entry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u) {
                     outValid = false;
                     return 1.0f;
                 }
-                const uint physIdx = entry & VSM_PAGE_PHYS_MASK;
-                physOrigin = uint2(physIdx & (VSM_PHYS_PAGES_PER_AXIS - 1u), physIdx >> 5u) * VSM_PAGE_SIZE;
+                const uint physIdx = entry & ETERNA_SHADOW_PAGE_PHYS_MASK;
+                physOrigin = uint2(physIdx & (ETERNA_SHADOW_PHYS_PAGES_PER_AXIS - 1u), physIdx >> 5u) * ETERNA_SHADOW_PAGE_SIZE;
             }
-            const float2 localF = vTexelF - float2(vPage * int(VSM_PAGE_SIZE));
-            const float2 uv = (float2(physOrigin) + localF) * kVsmInvPhysicalPoolSize;
+            const float2 localF = vTexelF - float2(vPage * int(ETERNA_SHADOW_PAGE_SIZE));
+            const float2 uv = (float2(physOrigin) + localF) * kEternaShadowInvPhysicalPoolSize;
             outValid = true;
             return physPool.SampleCmpLevelZero(cmpSamp, uv, receiverDepth);
         }
@@ -271,10 +271,10 @@ float SampleVsmBilinearShadowCached(
     const float w11 = f.x * f.y;
 
     bool v00 = false, v10 = false, v01 = false, v11 = false;
-    const float d00 = SampleVsmPhysicalDepthCached(pageTable, physPool, level, p0 + int2(0, 0), centerVPage, centerPhysOrigin, v00);
-    const float d10 = SampleVsmPhysicalDepthCached(pageTable, physPool, level, p0 + int2(1, 0), centerVPage, centerPhysOrigin, v10);
-    const float d01 = SampleVsmPhysicalDepthCached(pageTable, physPool, level, p0 + int2(0, 1), centerVPage, centerPhysOrigin, v01);
-    const float d11 = SampleVsmPhysicalDepthCached(pageTable, physPool, level, p0 + int2(1, 1), centerVPage, centerPhysOrigin, v11);
+    const float d00 = SampleEternaShadowPhysicalDepthCached(pageTable, physPool, level, p0 + int2(0, 0), centerVPage, centerPhysOrigin, v00);
+    const float d10 = SampleEternaShadowPhysicalDepthCached(pageTable, physPool, level, p0 + int2(1, 0), centerVPage, centerPhysOrigin, v10);
+    const float d01 = SampleEternaShadowPhysicalDepthCached(pageTable, physPool, level, p0 + int2(0, 1), centerVPage, centerPhysOrigin, v01);
+    const float d11 = SampleEternaShadowPhysicalDepthCached(pageTable, physPool, level, p0 + int2(1, 1), centerVPage, centerPhysOrigin, v11);
 
     float sum = 0.0f;
     float wSum = 0.0f;
@@ -291,12 +291,12 @@ float SampleVsmBilinearShadowCached(
     return 1.0f;
 }
 
-float VsmIgn(float2 px) {
+float EternaShadowIgn(float2 px) {
     return frac(52.9829189f * frac(dot(px, float2(0.06711056f, 0.00583715f))));
 }
 
-float EvaluateVsmLevelPcf(
-    VsmFrameConstants vsm,
+float EvaluateEternaShadowLevelPcf(
+    EternaShadowFrameConstants eternaShadow,
     StructuredBuffer<uint> pageTable,
     Texture2D<float> physPool,
     SamplerComparisonState cmpSamp,
@@ -310,45 +310,45 @@ float EvaluateVsmLevelPcf(
     float filterWorld,
     out bool outValid)
 {
-    const float texelWorld = vsm.clipmaps[level].texelWorldSize;
+    const float texelWorld = eternaShadow.clipmaps[level].texelWorldSize;
     const float biasTexel = max(texelWorld, continuousTexel);
     const float3 biasedPos = worldPos + worldNormal * (biasTexel * (1.25f + 1.25f * sinTheta));
-    const float4 clipPos = mul(float4(biasedPos, 1.0f), vsm.clipmaps[level].viewProj);
+    const float4 clipPos = mul(float4(biasedPos, 1.0f), eternaShadow.clipmaps[level].viewProj);
     const float3 ndc = clipPos.xyz;
-    const float2 uv = VsmNdcToUv(ndc.xy);
-    const float2 centerTexelF = uv * float(VSM_VIRTUAL_SIZE);
+    const float2 uv = EternaShadowNdcToUv(ndc.xy);
+    const float2 centerTexelF = uv * float(ETERNA_SHADOW_VIRTUAL_SIZE);
 
     const int2 centerTexelI = int2(floor(centerTexelF));
     if (centerTexelI.x < 0 || centerTexelI.y < 0 ||
-        centerTexelI.x >= int(VSM_VIRTUAL_SIZE) || centerTexelI.y >= int(VSM_VIRTUAL_SIZE)) {
+        centerTexelI.x >= int(ETERNA_SHADOW_VIRTUAL_SIZE) || centerTexelI.y >= int(ETERNA_SHADOW_VIRTUAL_SIZE)) {
         outValid = false;
         return 1.0f;
     }
-    const int2 centerVPage = centerTexelI >> VSM_PAGE_SIZE_SHIFT;
-    const uint centerEntry = pageTable[level * VSM_PAGES_PER_LEVEL + uint(centerVPage.y) * VSM_PAGES_PER_AXIS + uint(centerVPage.x)];
-    if ((centerEntry & VSM_PAGE_ALLOCATED) == 0u) {
+    const int2 centerVPage = centerTexelI >> ETERNA_SHADOW_PAGE_SIZE_SHIFT;
+    const uint centerEntry = pageTable[level * ETERNA_SHADOW_PAGES_PER_LEVEL + uint(centerVPage.y) * ETERNA_SHADOW_PAGES_PER_AXIS + uint(centerVPage.x)];
+    if ((centerEntry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u) {
         outValid = false;
         return 1.0f;
     }
-    const uint centerPhysIdx = centerEntry & VSM_PAGE_PHYS_MASK;
-    const uint2 centerPhysOrigin = uint2(centerPhysIdx & (VSM_PHYS_PAGES_PER_AXIS - 1u), centerPhysIdx >> 5u) * VSM_PAGE_SIZE;
-    const float2 centerLocalF = centerTexelF - float2(centerVPage * int(VSM_PAGE_SIZE));
+    const uint centerPhysIdx = centerEntry & ETERNA_SHADOW_PAGE_PHYS_MASK;
+    const uint2 centerPhysOrigin = uint2(centerPhysIdx & (ETERNA_SHADOW_PHYS_PAGES_PER_AXIS - 1u), centerPhysIdx >> 5u) * ETERNA_SHADOW_PAGE_SIZE;
+    const float2 centerLocalF = centerTexelF - float2(centerVPage * int(ETERNA_SHADOW_PAGE_SIZE));
 
     outValid = true;
-    const float depthRange = max(2.0f * vsm.depthHalfRange, 1e-4f);
+    const float depthRange = max(2.0f * eternaShadow.depthHalfRange, 1e-4f);
     const float receiverBias = (biasTexel * 0.75f) / depthRange;
     const float receiverDepth = saturate(ndc.z) + receiverBias;
     const float filterRadiusTexels = min(filterWorld / max(texelWorld, 1e-6f), 14.0f);
 
     // Interior-page fast path: all 6 hardware PCF taps lie strictly inside [0.5, 127.5] of centerVPage.
     if (min(centerLocalF.x, centerLocalF.y) >= filterRadiusTexels + 0.5f &&
-        max(centerLocalF.x, centerLocalF.y) <= float(VSM_PAGE_SIZE) - 0.5f - filterRadiusTexels) {
+        max(centerLocalF.x, centerLocalF.y) <= float(ETERNA_SHADOW_PAGE_SIZE) - 0.5f - filterRadiusTexels) {
         const float2 basePx = float2(centerPhysOrigin) + centerLocalF;
         float shadowSum = 0.0f;
         [unroll]
         for (uint i = 0u; i < 6u; ++i) {
-            const float2 offset = VsmRotate(kVsmVogelPcf[i], sinPhi, cosPhi) * filterRadiusTexels;
-            shadowSum += physPool.SampleCmpLevelZero(cmpSamp, (basePx + offset) * kVsmInvPhysicalPoolSize, receiverDepth);
+            const float2 offset = EternaShadowRotate(kEternaShadowVogelPcf[i], sinPhi, cosPhi) * filterRadiusTexels;
+            shadowSum += physPool.SampleCmpLevelZero(cmpSamp, (basePx + offset) * kEternaShadowInvPhysicalPoolSize, receiverDepth);
         }
         return shadowSum * (1.0f / 6.0f);
     }
@@ -358,9 +358,9 @@ float EvaluateVsmLevelPcf(
     float weightSum = 0.0f;
     [unroll]
     for (uint i = 0u; i < 6u; ++i) {
-        const float2 offset = VsmRotate(kVsmVogelPcf[i], sinPhi, cosPhi) * filterRadiusTexels;
+        const float2 offset = EternaShadowRotate(kEternaShadowVogelPcf[i], sinPhi, cosPhi) * filterRadiusTexels;
         bool valid = false;
-        const float s = SampleVsmBilinearShadowCached(
+        const float s = SampleEternaShadowBilinearShadowCached(
             pageTable, physPool, cmpSamp, level, centerTexelF + offset, receiverDepth,
             centerVPage, centerPhysOrigin, valid);
         if (valid) {
@@ -371,8 +371,8 @@ float EvaluateVsmLevelPcf(
     return (weightSum > 0.0f) ? (shadowSum / weightSum) : 1.0f;
 }
 
-float EvaluateVsmLevelShadow(
-    VsmFrameConstants vsm,
+float EvaluateEternaShadowLevelShadow(
+    EternaShadowFrameConstants eternaShadow,
     StructuredBuffer<uint> pageTable,
     Texture2D<float> physPool,
     SamplerComparisonState cmpSamp,
@@ -387,37 +387,37 @@ float EvaluateVsmLevelShadow(
     out float outFilterWorld,
     out bool outEarlyLit)
 {
-    const float texelWorld = vsm.clipmaps[level].texelWorldSize;
+    const float texelWorld = eternaShadow.clipmaps[level].texelWorldSize;
     const float biasTexel = max(texelWorld, continuousTexel);
     const float3 biasedPos = worldPos + worldNormal * (biasTexel * (1.25f + 1.25f * sinTheta));
-    const float4 clipPos = mul(float4(biasedPos, 1.0f), vsm.clipmaps[level].viewProj);
+    const float4 clipPos = mul(float4(biasedPos, 1.0f), eternaShadow.clipmaps[level].viewProj);
     const float3 ndc = clipPos.xyz;
-    const float2 uv = VsmNdcToUv(ndc.xy);
-    const float2 centerTexelF = uv * float(VSM_VIRTUAL_SIZE);
+    const float2 uv = EternaShadowNdcToUv(ndc.xy);
+    const float2 centerTexelF = uv * float(ETERNA_SHADOW_VIRTUAL_SIZE);
 
     const int2 centerTexelI = int2(floor(centerTexelF));
     if (centerTexelI.x < 0 || centerTexelI.y < 0 ||
-        centerTexelI.x >= int(VSM_VIRTUAL_SIZE) || centerTexelI.y >= int(VSM_VIRTUAL_SIZE)) {
+        centerTexelI.x >= int(ETERNA_SHADOW_VIRTUAL_SIZE) || centerTexelI.y >= int(ETERNA_SHADOW_VIRTUAL_SIZE)) {
         outValid = false;
         outFilterWorld = continuousTexel * 1.15f;
         outEarlyLit = false;
         return 1.0f;
     }
-    const int2 centerVPage = centerTexelI >> VSM_PAGE_SIZE_SHIFT;
-    const uint centerEntry = pageTable[level * VSM_PAGES_PER_LEVEL + uint(centerVPage.y) * VSM_PAGES_PER_AXIS + uint(centerVPage.x)];
-    if ((centerEntry & VSM_PAGE_ALLOCATED) == 0u) {
+    const int2 centerVPage = centerTexelI >> ETERNA_SHADOW_PAGE_SIZE_SHIFT;
+    const uint centerEntry = pageTable[level * ETERNA_SHADOW_PAGES_PER_LEVEL + uint(centerVPage.y) * ETERNA_SHADOW_PAGES_PER_AXIS + uint(centerVPage.x)];
+    if ((centerEntry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u) {
         outValid = false;
         outFilterWorld = continuousTexel * 1.15f;
         outEarlyLit = false;
         return 1.0f;
     }
-    const uint centerPhysIdx = centerEntry & VSM_PAGE_PHYS_MASK;
-    const uint2 centerPhysOrigin = uint2(centerPhysIdx & (VSM_PHYS_PAGES_PER_AXIS - 1u), centerPhysIdx >> 5u) * VSM_PAGE_SIZE;
-    const float2 centerLocalF = centerTexelF - float2(centerVPage * int(VSM_PAGE_SIZE));
-    const float centerDepth = physPool.Load(int3(int2(centerPhysOrigin) + (centerTexelI & int(VSM_PAGE_SIZE - 1u)), 0));
+    const uint centerPhysIdx = centerEntry & ETERNA_SHADOW_PAGE_PHYS_MASK;
+    const uint2 centerPhysOrigin = uint2(centerPhysIdx & (ETERNA_SHADOW_PHYS_PAGES_PER_AXIS - 1u), centerPhysIdx >> 5u) * ETERNA_SHADOW_PAGE_SIZE;
+    const float2 centerLocalF = centerTexelF - float2(centerVPage * int(ETERNA_SHADOW_PAGE_SIZE));
+    const float centerDepth = physPool.Load(int3(int2(centerPhysOrigin) + (centerTexelI & int(ETERNA_SHADOW_PAGE_SIZE - 1u)), 0));
 
     outValid = true;
-    const float depthRange = max(2.0f * vsm.depthHalfRange, 1e-4f);
+    const float depthRange = max(2.0f * eternaShadow.depthHalfRange, 1e-4f);
     const float receiverBias = (biasTexel * 0.75f) / depthRange;
     const float receiverDepth = saturate(ndc.z) + receiverBias;
 
@@ -428,11 +428,11 @@ float EvaluateVsmLevelShadow(
     float blockerCount = (centerDepth > receiverDepth) ? 1.0f : 0.0f;
 
     if (min(centerLocalF.x, centerLocalF.y) >= searchRadiusTexels + 0.5f &&
-        max(centerLocalF.x, centerLocalF.y) <= float(VSM_PAGE_SIZE) - 0.5f - searchRadiusTexels) {
+        max(centerLocalF.x, centerLocalF.y) <= float(ETERNA_SHADOW_PAGE_SIZE) - 0.5f - searchRadiusTexels) {
         const float2 basePx = float2(centerPhysOrigin) + centerLocalF;
         [unroll]
         for (uint i = 0u; i < 6u; ++i) {
-            const float2 offset = VsmRotate(kVsmVogelBlocker[i], sinPhi, cosPhi) * searchRadiusTexels;
+            const float2 offset = EternaShadowRotate(kEternaShadowVogelBlocker[i], sinPhi, cosPhi) * searchRadiusTexels;
             const float d = physPool.Load(int3(int2(round(basePx + offset)), 0));
             if (d > receiverDepth) {
                 blockerDepthSum += d;
@@ -442,9 +442,9 @@ float EvaluateVsmLevelShadow(
     } else {
         [unroll]
         for (uint i = 0u; i < 6u; ++i) {
-            const float2 offset = VsmRotate(kVsmVogelBlocker[i], sinPhi, cosPhi) * searchRadiusTexels;
+            const float2 offset = EternaShadowRotate(kEternaShadowVogelBlocker[i], sinPhi, cosPhi) * searchRadiusTexels;
             bool valid = false;
-            const float d = SampleVsmPhysicalDepthCached(
+            const float d = SampleEternaShadowPhysicalDepthCached(
                 pageTable, physPool, level, int2(round(centerTexelF + offset)),
                 centerVPage, centerPhysOrigin, valid);
             if (valid && d > receiverDepth) {
@@ -464,7 +464,7 @@ float EvaluateVsmLevelShadow(
     // Contact-hardening penumbra scaled by precomputed physical sun angular radius
     const float avgBlockerDepth = blockerDepthSum / blockerCount;
     const float blockerDistWorld = max(0.0f, (avgBlockerDepth - saturate(ndc.z)) * depthRange);
-    const float penumbraWorld = blockerDistWorld * vsm.twoTanSunRadius;
+    const float penumbraWorld = blockerDistWorld * eternaShadow.twoTanSunRadius;
     const float minFilterWorld = max(texelWorld * 0.75f, continuousTexel * 1.15f);
     const float maxFilterWorld = 7.0f * continuousTexel;
     outFilterWorld = clamp(penumbraWorld, minFilterWorld, maxFilterWorld);
@@ -472,13 +472,13 @@ float EvaluateVsmLevelShadow(
 
     // Interior-page fast path: all 6 hardware PCF taps lie strictly inside [0.5, 127.5] of centerVPage.
     if (min(centerLocalF.x, centerLocalF.y) >= filterRadiusTexels + 0.5f &&
-        max(centerLocalF.x, centerLocalF.y) <= float(VSM_PAGE_SIZE) - 0.5f - filterRadiusTexels) {
+        max(centerLocalF.x, centerLocalF.y) <= float(ETERNA_SHADOW_PAGE_SIZE) - 0.5f - filterRadiusTexels) {
         const float2 basePx = float2(centerPhysOrigin) + centerLocalF;
         float shadowSum = 0.0f;
         [unroll]
         for (uint i = 0u; i < 6u; ++i) {
-            const float2 offset = VsmRotate(kVsmVogelPcf[i], sinPhi, cosPhi) * filterRadiusTexels;
-            shadowSum += physPool.SampleCmpLevelZero(cmpSamp, (basePx + offset) * kVsmInvPhysicalPoolSize, receiverDepth);
+            const float2 offset = EternaShadowRotate(kEternaShadowVogelPcf[i], sinPhi, cosPhi) * filterRadiusTexels;
+            shadowSum += physPool.SampleCmpLevelZero(cmpSamp, (basePx + offset) * kEternaShadowInvPhysicalPoolSize, receiverDepth);
         }
         return shadowSum * (1.0f / 6.0f);
     }
@@ -488,9 +488,9 @@ float EvaluateVsmLevelShadow(
     float weightSum = 0.0f;
     [unroll]
     for (uint i = 0u; i < 6u; ++i) {
-        const float2 offset = VsmRotate(kVsmVogelPcf[i], sinPhi, cosPhi) * filterRadiusTexels;
+        const float2 offset = EternaShadowRotate(kEternaShadowVogelPcf[i], sinPhi, cosPhi) * filterRadiusTexels;
         bool valid = false;
-        const float s = SampleVsmBilinearShadowCached(
+        const float s = SampleEternaShadowBilinearShadowCached(
             pageTable, physPool, cmpSamp, level, centerTexelF + offset, receiverDepth,
             centerVPage, centerPhysOrigin, valid);
         if (valid) {
@@ -501,94 +501,94 @@ float EvaluateVsmLevelShadow(
     return (weightSum > 0.0f) ? (shadowSum / weightSum) : 1.0f;
 }
 
-float EvaluateVsmSunShadow(SceneConstants scene, float3 worldPos, float3 worldNormal, float2 screenPx) {
-    if ((scene.vsmFlags & VSM_FLAG_ENABLED) == 0u ||
-        scene.vsmCbvIndex == 0xFFFFFFFFu ||
-        scene.vsmPageTableSrvIndex == 0xFFFFFFFFu ||
-        scene.vsmPhysicalPoolSrvIndex == 0xFFFFFFFFu) {
+float EvaluateEternaShadowSunShadow(SceneConstants scene, float3 worldPos, float3 worldNormal, float2 screenPx) {
+    if ((scene.eternaShadowFlags & ETERNA_SHADOW_FLAG_ENABLED) == 0u ||
+        scene.eternaShadowCbvIndex == 0xFFFFFFFFu ||
+        scene.eternaShadowPageTableSrvIndex == 0xFFFFFFFFu ||
+        scene.eternaShadowPhysicalPoolSrvIndex == 0xFFFFFFFFu) {
         return 1.0f;
     }
 
-    ConstantBuffer<VsmFrameConstants> vsm = ResourceDescriptorHeap[scene.vsmCbvIndex];
-    StructuredBuffer<uint> pageTable = ResourceDescriptorHeap[scene.vsmPageTableSrvIndex];
-    Texture2D<float> physPool = ResourceDescriptorHeap[scene.vsmPhysicalPoolSrvIndex];
-    SamplerComparisonState cmpSamp = SamplerDescriptorHeap[vsm.shadowCmpSamplerIndex];
+    ConstantBuffer<EternaShadowFrameConstants> eternaShadow = ResourceDescriptorHeap[scene.eternaShadowCbvIndex];
+    StructuredBuffer<uint> pageTable = ResourceDescriptorHeap[scene.eternaShadowPageTableSrvIndex];
+    Texture2D<float> physPool = ResourceDescriptorHeap[scene.eternaShadowPhysicalPoolSrvIndex];
+    SamplerComparisonState cmpSamp = SamplerDescriptorHeap[eternaShadow.shadowCmpSamplerIndex];
 
     float3 clipNdc;
     float blendToNext;
     float continuousTexel;
-    const uint level = VsmSelectClipmapLevelAndBlend(vsm, worldPos, clipNdc, blendToNext, continuousTexel);
-    if (level >= VSM_CLIPMAP_LEVELS) {
+    const uint level = EternaShadowSelectClipmapLevelAndBlend(eternaShadow, worldPos, clipNdc, blendToNext, continuousTexel);
+    if (level >= ETERNA_SHADOW_CLIPMAP_LEVELS) {
         return 1.0f;
     }
 
     const float3 lightDir = scene.sun.sunDirection;
     const float cosTheta = saturate(dot(worldNormal, lightDir));
     const float sinTheta = sqrt(saturate(1.0f - cosTheta * cosTheta));
-    const float phi = VsmIgn(screenPx) * 6.2831853f;
+    const float phi = EternaShadowIgn(screenPx) * 6.2831853f;
     float sinPhi, cosPhi;
     sincos(phi, sinPhi, cosPhi);
 
     bool valid0 = false;
     float filterWorld0 = continuousTexel * 1.15f;
     bool earlyLit0 = false;
-    const float s0 = EvaluateVsmLevelShadow(
-        vsm, pageTable, physPool, cmpSamp, level, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
+    const float s0 = EvaluateEternaShadowLevelShadow(
+        eternaShadow, pageTable, physPool, cmpSamp, level, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
         valid0, filterWorld0, earlyLit0);
 
     float shadow = 1.0f;
     if (valid0 && earlyLit0) {
         shadow = 1.0f;
-    } else if (blendToNext > 0.001f && level + 1u < VSM_CLIPMAP_LEVELS) {
+    } else if (blendToNext > 0.001f && level + 1u < ETERNA_SHADOW_CLIPMAP_LEVELS) {
         if (valid0) {
             bool valid1 = false;
-            const float s1 = EvaluateVsmLevelPcf(
-                vsm, pageTable, physPool, cmpSamp, level + 1u, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
+            const float s1 = EvaluateEternaShadowLevelPcf(
+                eternaShadow, pageTable, physPool, cmpSamp, level + 1u, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
                 filterWorld0, valid1);
             shadow = valid1 ? lerp(s0, s1, blendToNext) : s0;
         } else {
             bool valid1 = false;
             float filterWorld1 = 0.0f;
             bool earlyLit1 = false;
-            const float s1 = EvaluateVsmLevelShadow(
-                vsm, pageTable, physPool, cmpSamp, level + 1u, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
+            const float s1 = EvaluateEternaShadowLevelShadow(
+                eternaShadow, pageTable, physPool, cmpSamp, level + 1u, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
                 valid1, filterWorld1, earlyLit1);
             shadow = valid1 ? s1 : 1.0f;
         }
-    } else if (!valid0 && level + 1u < VSM_CLIPMAP_LEVELS) {
+    } else if (!valid0 && level + 1u < ETERNA_SHADOW_CLIPMAP_LEVELS) {
         bool valid1 = false;
         float filterWorld1 = 0.0f;
         bool earlyLit1 = false;
-        const float s1 = EvaluateVsmLevelShadow(
-            vsm, pageTable, physPool, cmpSamp, level + 1u, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
+        const float s1 = EvaluateEternaShadowLevelShadow(
+            eternaShadow, pageTable, physPool, cmpSamp, level + 1u, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
             valid1, filterWorld1, earlyLit1);
         shadow = valid1 ? s1 : 1.0f;
     } else {
         shadow = valid0 ? s0 : 1.0f;
     }
 
-    if (level == VSM_CLIPMAP_LEVELS - 1u) {
+    if (level == ETERNA_SHADOW_CLIPMAP_LEVELS - 1u) {
         const float farFade = smoothstep(0.88f, 0.98f, max(abs(clipNdc.x), abs(clipNdc.y)));
         shadow = lerp(shadow, 1.0f, farFade);
     }
     return shadow;
 }
 
-float3 EvaluateVsmDebugColor(SceneConstants scene, float3 worldPos) {
-    if ((scene.vsmFlags & VSM_FLAG_ENABLED) == 0u ||
-        scene.vsmCbvIndex == 0xFFFFFFFFu ||
-        scene.vsmPageTableSrvIndex == 0xFFFFFFFFu) {
+float3 EvaluateEternaShadowDebugColor(SceneConstants scene, float3 worldPos) {
+    if ((scene.eternaShadowFlags & ETERNA_SHADOW_FLAG_ENABLED) == 0u ||
+        scene.eternaShadowCbvIndex == 0xFFFFFFFFu ||
+        scene.eternaShadowPageTableSrvIndex == 0xFFFFFFFFu) {
         return float3(0.15f, 0.15f, 0.15f);
     }
 
-    ConstantBuffer<VsmFrameConstants> vsm = ResourceDescriptorHeap[scene.vsmCbvIndex];
-    StructuredBuffer<uint> pageTable = ResourceDescriptorHeap[scene.vsmPageTableSrvIndex];
+    ConstantBuffer<EternaShadowFrameConstants> eternaShadow = ResourceDescriptorHeap[scene.eternaShadowCbvIndex];
+    StructuredBuffer<uint> pageTable = ResourceDescriptorHeap[scene.eternaShadowPageTableSrvIndex];
 
     float3 clipNdc;
     float blendToNext;
     float continuousTexel;
-    const uint level = VsmSelectClipmapLevelAndBlend(vsm, worldPos, clipNdc, blendToNext, continuousTexel);
-    if (level >= VSM_CLIPMAP_LEVELS) {
+    const uint level = EternaShadowSelectClipmapLevelAndBlend(eternaShadow, worldPos, clipNdc, blendToNext, continuousTexel);
+    if (level >= ETERNA_SHADOW_CLIPMAP_LEVELS) {
         return float3(0.25f, 0.02f, 0.02f);
     }
 
@@ -603,19 +603,19 @@ float3 EvaluateVsmDebugColor(SceneConstants scene, float3 worldPos) {
         float3(1.00f, 0.30f, 0.80f), // L7 magenta
     };
 
-    const float2 uv = VsmNdcToUv(clipNdc.xy);
-    const uint2 vTexel = uint2(clamp(uv, 0.0f, 0.9999f) * float(VSM_VIRTUAL_SIZE));
-    const uint2 vPage = vTexel >> VSM_PAGE_SIZE_SHIFT;
-    const uint2 localPx = vTexel & (VSM_PAGE_SIZE - 1u);
-    const uint entry = pageTable[level * VSM_PAGES_PER_LEVEL + vPage.y * VSM_PAGES_PER_AXIS + vPage.x];
+    const float2 uv = EternaShadowNdcToUv(clipNdc.xy);
+    const uint2 vTexel = uint2(clamp(uv, 0.0f, 0.9999f) * float(ETERNA_SHADOW_VIRTUAL_SIZE));
+    const uint2 vPage = vTexel >> ETERNA_SHADOW_PAGE_SIZE_SHIFT;
+    const uint2 localPx = vTexel & (ETERNA_SHADOW_PAGE_SIZE - 1u);
+    const uint entry = pageTable[level * ETERNA_SHADOW_PAGES_PER_LEVEL + vPage.y * ETERNA_SHADOW_PAGES_PER_AXIS + vPage.x];
 
     float3 col = kLevelColors[level];
-    if (blendToNext > 0.001f && level + 1u < VSM_CLIPMAP_LEVELS) {
+    if (blendToNext > 0.001f && level + 1u < ETERNA_SHADOW_CLIPMAP_LEVELS) {
         col = lerp(col, kLevelColors[level + 1u], blendToNext);
     }
-    if ((entry & VSM_PAGE_ALLOCATED) == 0u) {
+    if ((entry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u) {
         col = float3(0.95f, 0.05f, 0.05f); // miss
-    } else if ((entry & VSM_PAGE_DIRTY) != 0u) {
+    } else if ((entry & ETERNA_SHADOW_PAGE_DIRTY) != 0u) {
         col = lerp(col, float3(1.0f, 1.0f, 1.0f), 0.45f); // rendered this frame
     } else {
         col *= 0.52f; // cached hit

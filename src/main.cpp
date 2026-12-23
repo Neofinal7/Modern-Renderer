@@ -70,7 +70,7 @@ struct CliOptions {
     DirectX::XMFLOAT3 camPos{};
     DirectX::XMFLOAT3 camTarget{};
     uint32_t warmupFrames = 10;
-    RenderPath renderPath = RenderPath::Nanite;
+    RenderPath renderPath = RenderPath::EternaPoly;
     uint32_t viewMode = 0;
     float errorThresholdPx = 1.0f;
     uint32_t vramBudgetMb = 256u;
@@ -422,23 +422,23 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == 'H' && (lParam & (1LL << 30)) == 0) {
                 app->enableHzbCull = !app->enableHzbCull;
-                std::fprintf(stderr, "[NANITE] HZB Occlusion: %s\n", app->enableHzbCull ? "On" : "Off");
+                std::fprintf(stderr, "[ETERNAPOLY] HZB Occlusion: %s\n", app->enableHzbCull ? "On" : "Off");
             }
             if (wParam == 'R' && (lParam & (1LL << 30)) == 0) {
                 app->enableSwRaster = !app->enableSwRaster;
-                std::fprintf(stderr, "[NANITE] SW Rasterizer: %s\n", app->enableSwRaster ? "On" : "Off");
+                std::fprintf(stderr, "[ETERNAPOLY] SW Rasterizer: %s\n", app->enableSwRaster ? "On" : "Off");
             }
             if (wParam == 'G' && (lParam & (1LL << 30)) == 0) {
                 app->enableShadows = !app->enableShadows;
-                std::fprintf(stderr, "[VSM] Shadows: %s\n", app->enableShadows ? "On" : "Off");
+                std::fprintf(stderr, "[ETERNASHADOW] Shadows: %s\n", app->enableShadows ? "On" : "Off");
             }
             if (wParam == VK_OEM_PLUS && (lParam & (1LL << 30)) == 0) {
                 app->errorThresholdPx = std::min(32.0f, app->errorThresholdPx * 1.25f);
-                std::fprintf(stderr, "[NANITE] Error threshold: %.2f px\n", app->errorThresholdPx);
+                std::fprintf(stderr, "[ETERNAPOLY] Error threshold: %.2f px\n", app->errorThresholdPx);
             }
             if (wParam == VK_OEM_MINUS && (lParam & (1LL << 30)) == 0) {
                 app->errorThresholdPx = std::max(0.1f, app->errorThresholdPx / 1.25f);
-                std::fprintf(stderr, "[NANITE] Error threshold: %.2f px\n", app->errorThresholdPx);
+                std::fprintf(stderr, "[ETERNAPOLY] Error threshold: %.2f px\n", app->errorThresholdPx);
             }
             if (wParam == 'T' && (lParam & (1LL << 30)) == 0) {
                 const uint32_t next = (static_cast<uint32_t>(app->hdrSettings.tonemapOperator) + 1u) %
@@ -995,7 +995,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         loadingScreen.Begin(hwnd);
     }
 
-    const NaniteSceneBuildOptions buildOptions{
+    const EternaPolySceneBuildOptions buildOptions{
         .vramBudgetMb = cli.vramBudgetMb,
         .proceduralSubdivisions = cli.proceduralSubdivisions,
         .stressGridSize = cli.stressGridSize,
@@ -1022,11 +1022,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     perfBenchmark.Configure(cli.perfReport, cli.warmupFrames);
 
     // Frame camera on the loaded scene's bounding sphere using Infinite Reverse-Z projection.
-    const DirectX::XMFLOAT3 sceneCenter = (cli.renderPath == RenderPath::Nanite)
-        ? app.dx12.GetNanitePipeline().GetBoundsCenter()
+    const DirectX::XMFLOAT3 sceneCenter = (cli.renderPath == RenderPath::EternaPoly)
+        ? app.dx12.GetEternaPolyPipeline().GetBoundsCenter()
         : app.dx12.GetMeshletScene().GetBoundsCenter();
-    const float sceneRadius = (cli.renderPath == RenderPath::Nanite)
-        ? app.dx12.GetNanitePipeline().GetBoundsRadius()
+    const float sceneRadius = (cli.renderPath == RenderPath::EternaPoly)
+        ? app.dx12.GetEternaPolyPipeline().GetBoundsRadius()
         : app.dx12.GetMeshletScene().GetBoundsRadius();
     const float aspectRatio = static_cast<float>(clientWidth) / static_cast<float>(std::max(1u, clientHeight));
     // Use a tight near plane in Infinite Reverse-Z so close-range inspection never clips
@@ -1091,7 +1091,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             wchar_t title[256];
             swprintf_s(
                 title,
-                L"Modern Renderer (DX12 Agility 1.620.1 | SM 6.9 | Nanite Virtual Geometry) | %.0f FPS | %hs",
+                L"Modern Renderer (DX12 Agility 1.620.1 | SM 6.9 | EternaPoly Virtual Geometry) | %.0f FPS | %hs",
                 app.smoothedFps,
                 GetViewModeName(app.viewMode));
             SetWindowTextW(hwnd, title);
@@ -1153,24 +1153,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             ? ("procedural_icosphere_subdiv_" + std::to_string(cli.proceduralSubdivisions))
             : cli.scenePath.filename().string();
         PerfSceneSummary summary{
-            .pathName = (cli.renderPath == RenderPath::Nanite) ? "Nanite" : "LOD0_Meshlet",
+            .pathName = (cli.renderPath == RenderPath::EternaPoly) ? "EternaPoly" : "LOD0_Meshlet",
             .adapterName = app.dx12.GetAdapterName(),
             .sceneName = sceneLabel,
             .width = app.dx12.GetWidth(),
             .height = app.dx12.GetHeight(),
             .vsyncEnabled = app.dx12.IsVSyncEnabled(),
             .cullingEnabled = app.cullingEnabled,
-            .hzbEnabled = (cli.renderPath == RenderPath::Nanite) && app.enableHzbCull,
-            .swRasterEnabled = (cli.renderPath == RenderPath::Nanite) && app.enableSwRaster && app.dx12.GetNanitePipeline().SupportsSwRaster(),
-            .shadowsEnabled = (cli.renderPath == RenderPath::Nanite) && app.enableShadows,
+            .hzbEnabled = (cli.renderPath == RenderPath::EternaPoly) && app.enableHzbCull,
+            .swRasterEnabled = (cli.renderPath == RenderPath::EternaPoly) && app.enableSwRaster && app.dx12.GetEternaPolyPipeline().SupportsSwRaster(),
+            .shadowsEnabled = (cli.renderPath == RenderPath::EternaPoly) && app.enableShadows,
             .bloomEnabled = app.hdrSettings.bloomEnabled,
             .autoExposureEnabled = app.hdrSettings.autoExposureEnabled,
             .errorThresholdPx = app.errorThresholdPx,
         };
-        if (cli.renderPath == RenderPath::Nanite) {
-            const NaniteScene& ns = app.dx12.GetNanitePipeline().GetScene();
-            const NaniteCullingStats& cs = app.dx12.GetNanitePipeline().GetCulling().GetLastStats();
-            const VsmStats& vs = app.dx12.GetNanitePipeline().GetVirtualShadowMap().GetLastStats();
+        if (cli.renderPath == RenderPath::EternaPoly) {
+            const EternaPolyScene& ns = app.dx12.GetEternaPolyPipeline().GetScene();
+            const EternaPolyCullingStats& cs = app.dx12.GetEternaPolyPipeline().GetCulling().GetLastStats();
+            const EternaShadowStats& vs = app.dx12.GetEternaPolyPipeline().GetEternaShadowMap().GetLastStats();
             summary.sourceTriangles = ns.GetTotalInstancedTriangles();
             summary.instanceCount = ns.GetInstanceCount();
             if (cs.valid) {
@@ -1184,12 +1184,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
                 summary.culledHzb = cs.culledHzb;
             }
             if (vs.valid) {
-                summary.vsmStatsValid = true;
-                summary.vsmRequestedPages = vs.requestedPages;
-                summary.vsmCachedHits = vs.cachedHits;
-                summary.vsmDirtyPages = vs.dirtyPages;
-                summary.vsmOpaqueClusters = vs.opaqueClusters;
-                summary.vsmMaskClusters = vs.maskClusters;
+                summary.eternaShadowStatsValid = true;
+                summary.eternaShadowRequestedPages = vs.requestedPages;
+                summary.eternaShadowCachedHits = vs.cachedHits;
+                summary.eternaShadowDirtyPages = vs.dirtyPages;
+                summary.eternaShadowOpaqueClusters = vs.opaqueClusters;
+                summary.eternaShadowMaskClusters = vs.maskClusters;
             }
         } else {
             const MeshletScene& ms = app.dx12.GetMeshletScene();

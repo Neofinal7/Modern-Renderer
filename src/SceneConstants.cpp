@@ -135,7 +135,7 @@ void SceneConstants::Update(
     uint32_t transmittanceLutSrvIndex,
     uint32_t linearClampSamplerIndex,
     const DirectX::XMFLOAT3& atmosphereScales,
-    const VsmSceneBindings& vsmBindings) noexcept {
+    const EternaShadowSceneBindings& eternaShadowBindings) noexcept {
     const uint32_t idx = bufferIndex % kBufferCount;
     if (!m_buffers[idx].mapped) {
         return;
@@ -175,10 +175,10 @@ void SceneConstants::Update(
         std::max(0.0f, atmosphereScales.z),
         0.0f,
     };
-    data.vsmCbvIndex = vsmBindings.cbvIndex;
-    data.vsmPageTableSrvIndex = vsmBindings.pageTableSrvIndex;
-    data.vsmPhysicalPoolSrvIndex = vsmBindings.physicalPoolSrvIndex;
-    data.vsmFlags = vsmBindings.flags;
+    data.eternaShadowCbvIndex = eternaShadowBindings.cbvIndex;
+    data.eternaShadowPageTableSrvIndex = eternaShadowBindings.pageTableSrvIndex;
+    data.eternaShadowPhysicalPoolSrvIndex = eternaShadowBindings.physicalPoolSrvIndex;
+    data.eternaShadowFlags = eternaShadowBindings.flags;
 
     std::memcpy(m_buffers[idx].mapped, &data, sizeof(data));
 }

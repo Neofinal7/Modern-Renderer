@@ -58,7 +58,7 @@ enum class OverlayButtonId : uint8_t {
 };
 
 struct OverlayUiData {
-    bool isNanite = true;
+    bool isEternaPoly = true;
     std::string adapterName;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -93,7 +93,7 @@ struct OverlayUiData {
     double cullMs = 0.0;
     double visRasterMs = 0.0;
     double hzbMs = 0.0;
-    double vsmMs = 0.0;
+    double eternaShadowMs = 0.0;
     double visShadeMs = 0.0;
     double skyMs = 0.0;
     double alphaBlendMs = 0.0;
@@ -118,10 +118,10 @@ struct OverlayUiData {
     uint32_t culledFrustumCone = 0;
     uint32_t culledHzb = 0;
 
-    bool vsmStatsValid = false;
-    uint32_t vsmReqPages = 0;
-    uint32_t vsmCachedHits = 0;
-    uint32_t vsmDirtyPages = 0;
+    bool eternaShadowStatsValid = false;
+    uint32_t eternaShadowReqPages = 0;
+    uint32_t eternaShadowCachedHits = 0;
+    uint32_t eternaShadowDirtyPages = 0;
 };
 
 // Renders a structured, interactive stats & controls HUD into an R8G8B8A8

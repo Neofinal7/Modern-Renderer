@@ -1,6 +1,6 @@
 #pragma once
 
-#include "NaniteTypes.hpp"
+#include "EternaPolyTypes.hpp"
 
 #include <DirectXMath.h>
 #include <clusterlod.h>
@@ -12,7 +12,7 @@
 #include <span>
 #include <vector>
 
-namespace nanite_clod {
+namespace eterna_poly_clod {
 
 struct ErrorClusterView {
     int32_t refinedGroup = -1;
@@ -26,16 +26,16 @@ struct ErrorGroupView {
     float reportedError = 0.0f;
 };
 
-/// Returns the Nanite CLOD builder configuration tailored to avoid destructive
+/// Returns the EternaPoly CLOD builder configuration tailored to avoid destructive
 /// sloppy voxel fallbacks while preserving thin-feature fold edges, normal creases, and UV seams.
-[[nodiscard]] inline clodConfig MakeNaniteClodConfig() noexcept {
-    clodConfig cfg = clodDefaultConfig(kNaniteMaxTrianglesPerCluster);
-    cfg.max_vertices = kNaniteMaxVerticesPerCluster;
-    cfg.min_triangles = kNaniteMinTrianglesPerCluster;
-    cfg.max_triangles = kNaniteMaxTrianglesPerCluster;
+[[nodiscard]] inline clodConfig MakeEternaPolyClodConfig() noexcept {
+    clodConfig cfg = clodDefaultConfig(kEternaPolyMaxTrianglesPerCluster);
+    cfg.max_vertices = kEternaPolyMaxVerticesPerCluster;
+    cfg.min_triangles = kEternaPolyMinTrianglesPerCluster;
+    cfg.max_triangles = kEternaPolyMaxTrianglesPerCluster;
     cfg.partition_spatial = true;
     cfg.partition_sort = true;
-    cfg.partition_size = kNanitePartitionSize;
+    cfg.partition_size = kEternaPolyPartitionSize;
     cfg.optimize_bounds = true;
     cfg.optimize_clusters = true;
     cfg.optimize_clusters_level = 1;
@@ -508,4 +508,4 @@ inline void AppendClusterTriangles(
     return outErrors;
 }
 
-} // namespace nanite_clod
+} // namespace eterna_poly_clod

@@ -1,8 +1,8 @@
 #pragma once
 
 #include "atmosphere_common.hlsli"
-#include "nanite_common.hlsli"
-#include "vsm_common.hlsli"
+#include "eterna_poly_common.hlsli"
+#include "eterna_shadow_common.hlsli"
 
 float3 SafeNormalize3(float3 v, float3 fallback) {
     const float lenSq = dot(v, v);
@@ -133,7 +133,7 @@ void ComputeWaveUniformSunData(
     outSunCos = WaveReadLaneFirst(sCos);
 }
 
-float3 EvaluateNanitePbrLitConverged(
+float3 EvaluateEternaPolyPbrLitConverged(
     SceneConstants scene,
     float3 diffuseBase,
     float3 f0,
@@ -159,7 +159,7 @@ float3 EvaluateNanitePbrLitConverged(
     // Exact zero-work early-out when back-lit (ndotl <= 0) or fully shadowed (sunShadow <= 0).
     float3 directLight = float3(0.0f, 0.0f, 0.0f);
     if (ndotl > 0.0f) {
-        const float sunShadow = EvaluateVsmSunShadow(scene, worldPos, geoNormal, screenPx);
+        const float sunShadow = EvaluateEternaShadowSunShadow(scene, worldPos, geoNormal, screenPx);
         if (sunShadow > 0.0f) {
             const float3 reflDir = reflect(-viewDir, shadedNormal);
             const float3 specLightDir = ClosestPointOnSunDiscPrecomp(reflDir, lightDir, sunCos, sunSin);
@@ -206,7 +206,7 @@ float3 EvaluateNanitePbrLitConverged(
     return min(max(litColor, 0.0f), kFp16SafeMax);
 }
 
-float4 EvaluateNanitePbrShading(
+float4 EvaluateEternaPolyPbrShading(
     SceneConstants scene,
     MaterialData mat,
     float4 baseSample,
@@ -311,7 +311,7 @@ float4 EvaluateNanitePbrShading(
     // Exact zero-work early-out when back-lit (ndotl <= 0) or fully shadowed (sunShadow <= 0).
     float3 directLight = float3(0.0f, 0.0f, 0.0f);
     if (ndotl > 0.0f) {
-        const float sunShadow = EvaluateVsmSunShadow(scene, worldPos, geoNormal, screenPx);
+        const float sunShadow = EvaluateEternaShadowSunShadow(scene, worldPos, geoNormal, screenPx);
         if (sunShadow > 0.0f) {
             const float3 reflDir = reflect(-viewDir, n);
             const float3 specLightDir = ClosestPointOnSunDisc(reflDir, lightDir, scene.sun.sunAngularRadius);
@@ -359,7 +359,7 @@ float4 EvaluateNanitePbrShading(
 
 // Scalarized path for VisShadeCS: call inside wave-scalarized `if (matIdx == firstMat)` so
 // MaterialData and texture handles are wave-uniform and only float4 shaded stays live across loop iterations.
-float4 EvaluateNanitePbrSurfaceScalar(
+float4 EvaluateEternaPolyPbrSurfaceScalar(
     SceneConstants scene,
     MaterialData mat,
     float3 worldPos,
@@ -431,13 +431,13 @@ float4 EvaluateNanitePbrSurfaceScalar(
         }
     }
 
-    return EvaluateNanitePbrShading(
+    return EvaluateEternaPolyPbrShading(
         scene, mat,
         baseSample, normalSample, roughMetalSample, emissiveSample, specWeightSample, specColorSample,
         worldPos, worldNormal, worldTangent, isFrontFace, clusterId, viewMode, screenPx, sunTransmittance);
 }
 
-float4 EvaluateNanitePbrSurface(
+float4 EvaluateEternaPolyPbrSurface(
     SceneConstants scene,
     MaterialData mat,
     uint materialIndex,
@@ -462,8 +462,8 @@ float4 EvaluateNanitePbrSurface(
     if (viewMode == VIEW_MODE_MATERIAL_ID) {
         return float4(HashColor(materialIndex), 1.0f);
     }
-    if (viewMode == VIEW_MODE_VSM_DEBUG) {
-        return float4(EvaluateVsmDebugColor(scene, worldPos), 1.0f);
+    if (viewMode == VIEW_MODE_ETERNA_SHADOW_DEBUG) {
+        return float4(EvaluateEternaShadowDebugColor(scene, worldPos), 1.0f);
     }
     if (viewMode == VIEW_MODE_DEPTH) {
         const float visDepth = pow(saturate(reverseZDepth), 0.35f);
@@ -536,14 +536,14 @@ float4 EvaluateNanitePbrSurface(
     const float3 lightDir = scene.sun.sunDirection;
     const float3 sunTransmittance = ComputeWaveUniformSunTransmittance(scene, lightDir);
 
-    return EvaluateNanitePbrShading(
+    return EvaluateEternaPolyPbrShading(
         scene, mat,
         baseSample, normalSample, roughMetalSample, emissiveSample, specWeightSample, specColorSample,
         worldPos, worldNormal, worldTangent, isFrontFace, clusterId, viewMode, screenPx, sunTransmittance);
 }
 
 // Fast wave-uniform path for AlphaBlendPS when every active lane shares the same material index.
-float4 EvaluateNanitePbrSurfaceWaveUniform(
+float4 EvaluateEternaPolyPbrSurfaceWaveUniform(
     SceneConstants scene,
     MaterialData mat,
     float3 worldPos,
@@ -562,7 +562,7 @@ float4 EvaluateNanitePbrSurfaceWaveUniform(
 {
     const float3 lightDir = scene.sun.sunDirection;
     const float3 sunTransmittance = ComputeWaveUniformSunTransmittance(scene, lightDir);
-    return EvaluateNanitePbrSurfaceScalar(
+    return EvaluateEternaPolyPbrSurfaceScalar(
         scene, mat, worldPos, worldNormal, worldTangent,
         uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
         isFrontFace, clusterId, viewMode, screenPx, sunTransmittance);

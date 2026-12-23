@@ -1,12 +1,12 @@
 #include "GpuUploader.hpp"
 #include "HdrPipeline.hpp"
 #include "MeshletScene.hpp"
-#include "NaniteClodHelpers.hpp"
-#include "NaniteTypes.hpp"
+#include "EternaPolyClodHelpers.hpp"
+#include "EternaPolyTypes.hpp"
 #include "SamplerManager.hpp"
 #include "SceneConstants.hpp"
 #include "SunAtmosphere.hpp"
-#include "VirtualShadowMap.hpp"
+#include "EternaShadowMap.hpp"
 
 #include <clusterlod.h>
 #include <meshoptimizer.h>
@@ -456,14 +456,14 @@ void TestSceneConstantsAndEv100() {
     static_assert(alignof(DirectionalLightData) == 16);
     static_assert(sizeof(SceneConstantsData) == 320);
     static_assert(offsetof(SceneConstantsData, atmosphereScales) == 288);
-    static_assert(offsetof(SceneConstantsData, vsmCbvIndex) == 304);
-    static_assert(offsetof(SceneConstantsData, vsmFlags) == 316);
+    static_assert(offsetof(SceneConstantsData, eternaShadowCbvIndex) == 304);
+    static_assert(offsetof(SceneConstantsData, eternaShadowFlags) == 316);
     static_assert((sizeof(SceneConstantsData) % 16) == 0);
-    static_assert(sizeof(VsmClipmapLevel) == 80);
-    static_assert(sizeof(VsmPhysicalPageMeta) == 16);
-    static_assert((sizeof(VsmFrameConstantsData) % 16) == 0);
-    static_assert(VirtualShadowMap::kVirtualSize == VirtualShadowMap::kPagesPerAxis * VirtualShadowMap::kPageSize);
-    static_assert(VirtualShadowMap::kTotalVirtualPages == VirtualShadowMap::kClipmapLevels * VirtualShadowMap::kPagesPerLevel);
+    static_assert(sizeof(EternaShadowClipmapLevel) == 80);
+    static_assert(sizeof(EternaShadowPhysicalPageMeta) == 16);
+    static_assert((sizeof(EternaShadowFrameConstantsData) % 16) == 0);
+    static_assert(EternaShadowMap::kVirtualSize == EternaShadowMap::kPagesPerAxis * EternaShadowMap::kPageSize);
+    static_assert(EternaShadowMap::kTotalVirtualPages == EternaShadowMap::kClipmapLevels * EternaShadowMap::kPagesPerLevel);
     static_assert(sizeof(TransmittanceLutRootConstants) == 16 * sizeof(uint32_t));
     static_assert(sizeof(SkySunRootConstants) == 16 * sizeof(uint32_t));
     static_assert(SunAtmosphere::kTransmittanceLutWidth == 256);
@@ -558,7 +558,7 @@ void TestSceneConstantsAndEv100() {
         CHECK(cam.iso == PhysicalCameraExposure::kDefaultIso);
     }
 
-    // Verify VSM clipmap page-shift & Reverse-Z depth invariance across camera translation
+    // Verify EternaShadow clipmap page-shift & Reverse-Z depth invariance across camera translation
     {
         const auto dot3 = [](const DirectX::XMFLOAT3& a, const DirectX::XMFLOAT3& b) {
             return a.x * b.x + a.y * b.y + a.z * b.z;
@@ -581,8 +581,8 @@ void TestSceneConstantsAndEv100() {
         const float sz = -1.0f / (2.0f * depthHalfRange);
         const float tz = (depthOriginZ + depthHalfRange) / (2.0f * depthHalfRange);
 
-        const float extent = VirtualShadowMap::kBaseClipmapExtent * 4.0f; // 32m
-        const float pageWorld = extent / static_cast<float>(VirtualShadowMap::kPagesPerAxis);
+        const float extent = EternaShadowMap::kBaseClipmapExtent * 4.0f; // 32m
+        const float pageWorld = extent / static_cast<float>(EternaShadowMap::kPagesPerAxis);
         const float sx = 2.0f / extent;
         const float sy = 2.0f / extent;
 
@@ -611,10 +611,10 @@ void TestSceneConstantsAndEv100() {
         // Page shift formula: oldVx = newVx + deltaX, oldVy = newVy - deltaY (DX12 UV.y flip)
         const int32_t dX = oxB - oxA;
         const int32_t dY = oyB - oyA;
-        const int32_t vxA = static_cast<int32_t>(std::floor((ndcA.x * 0.5f + 0.5f) * VirtualShadowMap::kPagesPerAxis));
-        const int32_t vyA = static_cast<int32_t>(std::floor((0.5f - ndcA.y * 0.5f) * VirtualShadowMap::kPagesPerAxis));
-        const int32_t vxB = static_cast<int32_t>(std::floor((ndcB.x * 0.5f + 0.5f) * VirtualShadowMap::kPagesPerAxis));
-        const int32_t vyB = static_cast<int32_t>(std::floor((0.5f - ndcB.y * 0.5f) * VirtualShadowMap::kPagesPerAxis));
+        const int32_t vxA = static_cast<int32_t>(std::floor((ndcA.x * 0.5f + 0.5f) * EternaShadowMap::kPagesPerAxis));
+        const int32_t vyA = static_cast<int32_t>(std::floor((0.5f - ndcA.y * 0.5f) * EternaShadowMap::kPagesPerAxis));
+        const int32_t vxB = static_cast<int32_t>(std::floor((ndcB.x * 0.5f + 0.5f) * EternaShadowMap::kPagesPerAxis));
+        const int32_t vyB = static_cast<int32_t>(std::floor((0.5f - ndcB.y * 0.5f) * EternaShadowMap::kPagesPerAxis));
         CHECK(vxB + dX == vxA);
         CHECK(vyB - dY == vyA);
     }
@@ -757,17 +757,17 @@ void TestEonDiffuseEnergyConservation() {
 }
 
 // -----------------------------------------------------------------------------
-// 8. Nanite CLOD DAG Error Monotonicity, Cluster Bounds & Struct Layout Tests
+// 8. EternaPoly CLOD DAG Error Monotonicity, Cluster Bounds & Struct Layout Tests
 // -----------------------------------------------------------------------------
-static_assert(sizeof(NaniteBvhNode) == 32);
-static_assert(sizeof(NaniteGroup) == 32);
-static_assert(sizeof(NaniteCluster) == 64);
-static_assert(sizeof(NanitePrimitiveInfo) == 32);
-static_assert(sizeof(NaniteInstanceData) == 192);
-static_assert((sizeof(NaniteFrameConstantsData) % 16) == 0);
-static_assert(sizeof(NaniteQueueTable) == 48);
+static_assert(sizeof(EternaPolyBvhNode) == 32);
+static_assert(sizeof(EternaPolyGroup) == 32);
+static_assert(sizeof(EternaPolyCluster) == 64);
+static_assert(sizeof(EternaPolyPrimitiveInfo) == 32);
+static_assert(sizeof(EternaPolyInstanceData) == 192);
+static_assert((sizeof(EternaPolyFrameConstantsData) % 16) == 0);
+static_assert(sizeof(EternaPolyQueueTable) == 48);
 
-void TestNaniteClusterLodHierarchyAndInvariants() {
+void TestEternaPolyClusterLodHierarchyAndInvariants() {
     // Build subdivided octahedron (20480 triangles) and run clodBuild + conservative error propagation + clodBuildHierarchy.
     std::vector<DirectX::XMFLOAT3> positions = {
         {  0.0f,  1.0f,  0.0f },
@@ -811,7 +811,7 @@ void TestNaniteClusterLodHierarchyAndInvariants() {
         indices.swap(nextIndices);
     }
 
-    const clodConfig cfg = nanite_clod::MakeNaniteClodConfig();
+    const clodConfig cfg = eterna_poly_clod::MakeEternaPolyClodConfig();
     CHECK(!cfg.simplify_fallback_sloppy);
     CHECK(!cfg.simplify_permissive);
     CHECK(cfg.simplify_fallback_permissive);
@@ -841,8 +841,8 @@ void TestNaniteClusterLodHierarchyAndInvariants() {
         groups.push_back(g);
         groupClusterOffsets.push_back(static_cast<uint32_t>(allClusters.size()));
         for (size_t i = 0; i < count; ++i) {
-            CHECK(cls[i].vertex_count <= kNaniteMaxVerticesPerCluster);
-            CHECK(cls[i].index_count / 3 <= kNaniteMaxTrianglesPerCluster);
+            CHECK(cls[i].vertex_count <= kEternaPolyMaxVerticesPerCluster);
+            CHECK(cls[i].index_count / 3 <= kEternaPolyMaxTrianglesPerCluster);
             std::vector<uint32_t> lv(cls[i].vertex_count);
             std::vector<uint8_t> lt(cls[i].index_count);
             const size_t vc = clodLocalIndices(lv.data(), lt.data(), cls[i].indices, cls[i].index_count);
@@ -861,28 +861,28 @@ void TestNaniteClusterLodHierarchyAndInvariants() {
 
     CHECK(!groups.empty());
     std::vector<float> rawQemErrors(groups.size());
-    std::vector<nanite_clod::ErrorGroupView> errGroups(groups.size());
+    std::vector<eterna_poly_clod::ErrorGroupView> errGroups(groups.size());
     for (size_t gi = 0; gi < groups.size(); ++gi) {
         rawQemErrors[gi] = groups[gi].simplified.error;
         const uint32_t offset = groupClusterOffsets[gi];
         const uint32_t nextOffset = (gi + 1 < groups.size())
             ? groupClusterOffsets[gi + 1]
             : static_cast<uint32_t>(allClusters.size());
-        errGroups[gi] = nanite_clod::ErrorGroupView{
+        errGroups[gi] = eterna_poly_clod::ErrorGroupView{
             .clusterOffset = offset,
             .clusterCount = nextOffset - offset,
             .reportedError = rawQemErrors[gi],
         };
     }
-    std::vector<nanite_clod::ErrorClusterView> errClusters(allClusters.size());
+    std::vector<eterna_poly_clod::ErrorClusterView> errClusters(allClusters.size());
     for (size_t ci = 0; ci < allClusters.size(); ++ci) {
-        errClusters[ci] = nanite_clod::ErrorClusterView{
+        errClusters[ci] = eterna_poly_clod::ErrorClusterView{
             .refinedGroup = allClusters[ci].refined,
             .primVertexIndices = allClusters[ci].localVerts,
             .localTriangles = allClusters[ci].localTris,
         };
     }
-    const std::vector<float> conservativeErrors = nanite_clod::ComputeConservativeGroupErrors(
+    const std::vector<float> conservativeErrors = eterna_poly_clod::ComputeConservativeGroupErrors(
         errGroups,
         errClusters,
         positions,
@@ -923,8 +923,8 @@ void TestNaniteClusterLodHierarchyAndInvariants() {
     CHECK(rootCount >= 1);
 
     const size_t levelCount = static_cast<size_t>(maxDepth + 1);
-    std::vector<clodNode> nodes(clodBuildHierarchyBound(groups.size(), kNaniteBvhNodeWidth, levelCount));
-    const size_t nodeCount = clodBuildHierarchy(nodes.data(), groups.data(), groups.size(), kNaniteBvhNodeWidth, levelCount);
+    std::vector<clodNode> nodes(clodBuildHierarchyBound(groups.size(), kEternaPolyBvhNodeWidth, levelCount));
+    const size_t nodeCount = clodBuildHierarchy(nodes.data(), groups.data(), groups.size(), kEternaPolyBvhNodeWidth, levelCount);
     CHECK(nodeCount > 0 && nodeCount <= nodes.size());
     for (size_t ni = 0; ni < nodeCount; ++ni) {
         const clodNode& n = nodes[ni];
@@ -940,7 +940,7 @@ void TestNaniteClusterLodHierarchyAndInvariants() {
     }
 }
 
-void TestNaniteNormalFlipErrorBound() {
+void TestEternaPolyNormalFlipErrorBound() {
     // 10m roof triangle where a 5cm chamfer corner collapse keeps position error tiny (0.05m)
     // but pulls a sideways wall normal (0, 0, 1) onto one corner of the flat roof.
     const std::vector<DirectX::XMFLOAT3> positions = {
@@ -961,16 +961,16 @@ void TestNaniteNormalFlipErrorBound() {
     const std::vector<uint32_t> cl1Verts = { 3u, 1u, 2u };
     const std::vector<uint8_t>  cl1Tris  = { 0u, 1u, 2u };
 
-    const std::vector<nanite_clod::ErrorGroupView> groups = {
+    const std::vector<eterna_poly_clod::ErrorGroupView> groups = {
         { .clusterOffset = 0u, .clusterCount = 1u, .reportedError = 0.01f },
         { .clusterOffset = 1u, .clusterCount = 1u, .reportedError = FLT_MAX },
     };
-    const std::vector<nanite_clod::ErrorClusterView> clusters = {
+    const std::vector<eterna_poly_clod::ErrorClusterView> clusters = {
         { .refinedGroup = -1, .primVertexIndices = cl0Verts, .localTriangles = cl0Tris },
         { .refinedGroup =  0, .primVertexIndices = cl1Verts, .localTriangles = cl1Tris },
     };
 
-    const std::vector<float> errs = nanite_clod::ComputeConservativeGroupErrors(
+    const std::vector<float> errs = eterna_poly_clod::ComputeConservativeGroupErrors(
         groups, clusters, positions, normals);
     CHECK(errs.size() == 2);
     // Shading-normal check must price the corrupted 10m roof triangle far above raw 0.05m position drift.
@@ -1163,8 +1163,8 @@ int main() {
     TestSceneConstantsAndEv100();
     TestSunDiscRepresentativePoint();
     TestEonDiffuseEnergyConservation();
-    TestNaniteClusterLodHierarchyAndInvariants();
-    TestNaniteNormalFlipErrorBound();
+    TestEternaPolyClusterLodHierarchyAndInvariants();
+    TestEternaPolyNormalFlipErrorBound();
     TestSwRasterTopLeftSharedEdgeExclusivity();
     TestHomogeneousBarycentricsAndUvGradients();
     std::printf("All ModernRenderer unit tests PASSED.\n");

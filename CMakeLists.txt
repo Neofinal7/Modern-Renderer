@@ -163,18 +163,18 @@ add_executable(ModernRenderer WIN32
     src/ClusterLodImpl.cpp
     src/MeshletScene.hpp
     src/MeshletScene.cpp
-    src/NaniteClodHelpers.hpp
-    src/NaniteCulling.hpp
-    src/NaniteCulling.cpp
-    src/NanitePipeline.hpp
-    src/NanitePipeline.cpp
-    src/NaniteRadixSort.hpp
-    src/NaniteRadixSort.cpp
-    src/NaniteScene.hpp
-    src/NaniteScene.cpp
-    src/NaniteTypes.hpp
-    src/NaniteVisibility.hpp
-    src/NaniteVisibility.cpp
+    src/EternaPolyClodHelpers.hpp
+    src/EternaPolyCulling.hpp
+    src/EternaPolyCulling.cpp
+    src/EternaPolyPipeline.hpp
+    src/EternaPolyPipeline.cpp
+    src/EternaPolyRadixSort.hpp
+    src/EternaPolyRadixSort.cpp
+    src/EternaPolyScene.hpp
+    src/EternaPolyScene.cpp
+    src/EternaPolyTypes.hpp
+    src/EternaPolyVisibility.hpp
+    src/EternaPolyVisibility.cpp
     src/PerfBenchmark.hpp
     src/PerfBenchmark.cpp
     src/SamplerManager.hpp
@@ -186,29 +186,29 @@ add_executable(ModernRenderer WIN32
     src/TextureManager.hpp
     src/TextureManager.cpp
     src/ViewModes.hpp
-    src/VirtualShadowMap.hpp
-    src/VirtualShadowMap.cpp
+    src/EternaShadowMap.hpp
+    src/EternaShadowMap.cpp
     shaders/scene_constants.hlsli
     shaders/atmosphere_common.hlsli
     shaders/hdr_common.hlsli
-    shaders/nanite_common.hlsli
-    shaders/nanite_pbr.hlsli
-    shaders/vsm_common.hlsli
+    shaders/eterna_poly_common.hlsli
+    shaders/eterna_poly_pbr.hlsli
+    shaders/eterna_shadow_common.hlsli
     shaders/debug_overlay.hlsl
     shaders/hdr_auto_exposure.hlsl
     shaders/hdr_bloom.hlsl
     shaders/meshlet.hlsl
-    shaders/nanite_cull.hlsl
-    shaders/nanite_hzb.hlsl
-    shaders/nanite_radix_sort.hlsl
-    shaders/nanite_vis_raster.hlsl
-    shaders/nanite_vis_shade.hlsl
+    shaders/eterna_poly_cull.hlsl
+    shaders/eterna_poly_hzb.hlsl
+    shaders/eterna_poly_radix_sort.hlsl
+    shaders/eterna_poly_vis_raster.hlsl
+    shaders/eterna_poly_vis_shade.hlsl
     shaders/sky_sun.hlsl
     shaders/tonemap.hlsl
     shaders/transmittance_lut.hlsl
-    shaders/vsm_pages.hlsl
-    shaders/vsm_cull.hlsl
-    shaders/vsm_raster.hlsl
+    shaders/eterna_shadow_pages.hlsl
+    shaders/eterna_shadow_cull.hlsl
+    shaders/eterna_shadow_raster.hlsl
 )
 
 target_compile_features(ModernRenderer PRIVATE cxx_std_20)
@@ -260,78 +260,78 @@ target_link_libraries(ModernRenderer PRIVATE
 set_source_files_properties(shaders/hdr_auto_exposure.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/hdr_bloom.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/meshlet.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
-set_source_files_properties(shaders/nanite_cull.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
-set_source_files_properties(shaders/nanite_hzb.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
-set_source_files_properties(shaders/nanite_radix_sort.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
-set_source_files_properties(shaders/nanite_vis_raster.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
-set_source_files_properties(shaders/nanite_vis_shade.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/eterna_poly_cull.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/eterna_poly_hzb.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/eterna_poly_radix_sort.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/eterna_poly_vis_raster.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/eterna_poly_vis_shade.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/sky_sun.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/tonemap.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/transmittance_lut.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/debug_overlay.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
-set_source_files_properties(shaders/vsm_pages.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
-set_source_files_properties(shaders/vsm_cull.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
-set_source_files_properties(shaders/vsm_raster.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/eterna_shadow_pages.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/eterna_shadow_cull.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/eterna_shadow_raster.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 
 set(SCENE_CONSTANTS_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene_constants.hlsli")
 set(ATMOSPHERE_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/atmosphere_common.hlsli")
 set(HDR_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hdr_common.hlsli")
-set(NANITE_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_common.hlsli")
-set(NANITE_PBR_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_pbr.hlsli")
-set(VSM_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_common.hlsli")
+set(ETERNA_POLY_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_common.hlsli")
+set(ETERNA_POLY_PBR_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_pbr.hlsli")
+set(ETERNA_SHADOW_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_shadow_common.hlsli")
 set(HDR_AUTO_EXPOSURE_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hdr_auto_exposure.hlsl")
 set(HDR_BLOOM_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hdr_bloom.hlsl")
 set(MESHLET_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/meshlet.hlsl")
-set(NANITE_HZB_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_hzb.hlsl")
-set(NANITE_CULL_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_cull.hlsl")
-set(NANITE_RADIX_SORT_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_radix_sort.hlsl")
-set(NANITE_VIS_RASTER_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_vis_raster.hlsl")
-set(NANITE_VIS_SHADE_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nanite_vis_shade.hlsl")
+set(ETERNA_POLY_HZB_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_hzb.hlsl")
+set(ETERNA_POLY_CULL_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_cull.hlsl")
+set(ETERNA_POLY_RADIX_SORT_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_radix_sort.hlsl")
+set(ETERNA_POLY_VIS_RASTER_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_vis_raster.hlsl")
+set(ETERNA_POLY_VIS_SHADE_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_vis_shade.hlsl")
 set(SKY_SUN_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sky_sun.hlsl")
 set(TONEMAP_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/tonemap.hlsl")
 set(TRANSMITTANCE_LUT_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/transmittance_lut.hlsl")
 set(DEBUG_OVERLAY_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/debug_overlay.hlsl")
-set(VSM_PAGES_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_pages.hlsl")
-set(VSM_CULL_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_cull.hlsl")
-set(VSM_RASTER_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_raster.hlsl")
+set(ETERNA_SHADOW_PAGES_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_shadow_pages.hlsl")
+set(ETERNA_SHADOW_CULL_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_shadow_cull.hlsl")
+set(ETERNA_SHADOW_RASTER_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_shadow_raster.hlsl")
 set(SHADER_STAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>")
 set(MESHLET_AS_DXIL "${SHADER_STAGE_DIR}/meshlet.as.dxil")
 set(MESHLET_MS_DXIL "${SHADER_STAGE_DIR}/meshlet.ms.dxil")
 set(MESHLET_PS_DXIL "${SHADER_STAGE_DIR}/meshlet.ps.dxil")
 set(MESHLET_PS_ALPHAMASK_DXIL "${SHADER_STAGE_DIR}/meshlet.alphamask.ps.dxil")
 set(MESHLET_PS_ALPHABLEND_DXIL "${SHADER_STAGE_DIR}/meshlet.alphablend.ps.dxil")
-set(NANITE_HZB_DXIL "${SHADER_STAGE_DIR}/nanite_hzb_downsample.cs.dxil")
-set(NANITE_RESOLVE_AND_HZB_DXIL "${SHADER_STAGE_DIR}/nanite_resolve_and_hzb.cs.dxil")
-set(NANITE_CLEAR_FRAME_DXIL "${SHADER_STAGE_DIR}/nanite_clear_frame.cs.dxil")
-set(NANITE_RESET_PHASE2_DXIL "${SHADER_STAGE_DIR}/nanite_reset_phase2.cs.dxil")
-set(NANITE_INSTANCE_CULL_DXIL "${SHADER_STAGE_DIR}/nanite_instance_cull.cs.dxil")
-set(NANITE_P2_INSTANCE_CULL_DXIL "${SHADER_STAGE_DIR}/nanite_phase2_instance_cull.cs.dxil")
-set(NANITE_BVH_TRAVERSE_DXIL "${SHADER_STAGE_DIR}/nanite_bvh_traverse.cs.dxil")
-set(NANITE_GROUP_CUT_DXIL "${SHADER_STAGE_DIR}/nanite_group_cut.cs.dxil")
-set(NANITE_P2_CLUSTER_CULL_DXIL "${SHADER_STAGE_DIR}/nanite_phase2_cluster_cull.cs.dxil")
-set(NANITE_BUILD_INDIRECT_DXIL "${SHADER_STAGE_DIR}/nanite_build_indirect.cs.dxil")
-set(NANITE_BUILD_P2_BVH_ARG_DXIL "${SHADER_STAGE_DIR}/nanite_build_phase2_bvh_arg.cs.dxil")
-set(NANITE_RADIX_BUILD_ARGS_DXIL "${SHADER_STAGE_DIR}/nanite_radix_build_args.cs.dxil")
-set(NANITE_RADIX_SINGLE_BLOCK_DXIL "${SHADER_STAGE_DIR}/nanite_radix_single_block.cs.dxil")
-set(NANITE_RADIX_BUILD_KEYS_DXIL "${SHADER_STAGE_DIR}/nanite_radix_build_keys.cs.dxil")
-set(NANITE_RADIX_HISTOGRAM_DXIL "${SHADER_STAGE_DIR}/nanite_radix_histogram.cs.dxil")
-set(NANITE_RADIX_SCAN_BUCKETS_DXIL "${SHADER_STAGE_DIR}/nanite_radix_scan_buckets.cs.dxil")
-set(NANITE_RADIX_SCATTER_DXIL "${SHADER_STAGE_DIR}/nanite_radix_scatter.cs.dxil")
-set(NANITE_RADIX_WRITE_BACK_DXIL "${SHADER_STAGE_DIR}/nanite_radix_write_back.cs.dxil")
-set(NANITE_CLEAR_VIS_DXIL "${SHADER_STAGE_DIR}/nanite_clear_vis.cs.dxil")
-set(NANITE_HW_VIS_MS_DXIL "${SHADER_STAGE_DIR}/nanite_hw_vis.ms.dxil")
-set(NANITE_HW_VIS_PS_DXIL "${SHADER_STAGE_DIR}/nanite_hw_vis.ps.dxil")
-set(NANITE_HW_VIS_MASK_MS_DXIL "${SHADER_STAGE_DIR}/nanite_hw_vis_mask.ms.dxil")
-set(NANITE_HW_VIS_MASK_PS_DXIL "${SHADER_STAGE_DIR}/nanite_hw_vis_mask.ps.dxil")
-set(NANITE_SW_RASTER_DXIL "${SHADER_STAGE_DIR}/nanite_sw_raster.cs.dxil")
-set(NANITE_RESOLVE_VIS_DXIL "${SHADER_STAGE_DIR}/nanite_resolve_vis.cs.dxil")
-set(NANITE_SW_DSV_MS_DXIL "${SHADER_STAGE_DIR}/nanite_sw_dsv.ms.dxil")
-set(NANITE_SW_DSV_PS_DXIL "${SHADER_STAGE_DIR}/nanite_sw_dsv.ps.dxil")
-set(NANITE_ALPHA_BLEND_MS_DXIL "${SHADER_STAGE_DIR}/nanite_alpha_blend.ms.dxil")
-set(NANITE_ALPHA_BLEND_PS_DXIL "${SHADER_STAGE_DIR}/nanite_alpha_blend.ps.dxil")
-set(NANITE_ALPHA_BLEND_LIT_PS_DXIL "${SHADER_STAGE_DIR}/nanite_alpha_blend_lit.ps.dxil")
-set(NANITE_VIS_SHADE_DXIL "${SHADER_STAGE_DIR}/nanite_vis_shade.cs.dxil")
-set(NANITE_VIS_SHADE_LIT_DXIL "${SHADER_STAGE_DIR}/nanite_vis_shade_lit.cs.dxil")
+set(ETERNA_POLY_HZB_DXIL "${SHADER_STAGE_DIR}/eterna_poly_hzb_downsample.cs.dxil")
+set(ETERNA_POLY_RESOLVE_AND_HZB_DXIL "${SHADER_STAGE_DIR}/eterna_poly_resolve_and_hzb.cs.dxil")
+set(ETERNA_POLY_CLEAR_FRAME_DXIL "${SHADER_STAGE_DIR}/eterna_poly_clear_frame.cs.dxil")
+set(ETERNA_POLY_RESET_PHASE2_DXIL "${SHADER_STAGE_DIR}/eterna_poly_reset_phase2.cs.dxil")
+set(ETERNA_POLY_INSTANCE_CULL_DXIL "${SHADER_STAGE_DIR}/eterna_poly_instance_cull.cs.dxil")
+set(ETERNA_POLY_P2_INSTANCE_CULL_DXIL "${SHADER_STAGE_DIR}/eterna_poly_phase2_instance_cull.cs.dxil")
+set(ETERNA_POLY_BVH_TRAVERSE_DXIL "${SHADER_STAGE_DIR}/eterna_poly_bvh_traverse.cs.dxil")
+set(ETERNA_POLY_GROUP_CUT_DXIL "${SHADER_STAGE_DIR}/eterna_poly_group_cut.cs.dxil")
+set(ETERNA_POLY_P2_CLUSTER_CULL_DXIL "${SHADER_STAGE_DIR}/eterna_poly_phase2_cluster_cull.cs.dxil")
+set(ETERNA_POLY_BUILD_INDIRECT_DXIL "${SHADER_STAGE_DIR}/eterna_poly_build_indirect.cs.dxil")
+set(ETERNA_POLY_BUILD_P2_BVH_ARG_DXIL "${SHADER_STAGE_DIR}/eterna_poly_build_phase2_bvh_arg.cs.dxil")
+set(ETERNA_POLY_RADIX_BUILD_ARGS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_radix_build_args.cs.dxil")
+set(ETERNA_POLY_RADIX_SINGLE_BLOCK_DXIL "${SHADER_STAGE_DIR}/eterna_poly_radix_single_block.cs.dxil")
+set(ETERNA_POLY_RADIX_BUILD_KEYS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_radix_build_keys.cs.dxil")
+set(ETERNA_POLY_RADIX_HISTOGRAM_DXIL "${SHADER_STAGE_DIR}/eterna_poly_radix_histogram.cs.dxil")
+set(ETERNA_POLY_RADIX_SCAN_BUCKETS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_radix_scan_buckets.cs.dxil")
+set(ETERNA_POLY_RADIX_SCATTER_DXIL "${SHADER_STAGE_DIR}/eterna_poly_radix_scatter.cs.dxil")
+set(ETERNA_POLY_RADIX_WRITE_BACK_DXIL "${SHADER_STAGE_DIR}/eterna_poly_radix_write_back.cs.dxil")
+set(ETERNA_POLY_CLEAR_VIS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_clear_vis.cs.dxil")
+set(ETERNA_POLY_HW_VIS_MS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_hw_vis.ms.dxil")
+set(ETERNA_POLY_HW_VIS_PS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_hw_vis.ps.dxil")
+set(ETERNA_POLY_HW_VIS_MASK_MS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_hw_vis_mask.ms.dxil")
+set(ETERNA_POLY_HW_VIS_MASK_PS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_hw_vis_mask.ps.dxil")
+set(ETERNA_POLY_SW_RASTER_DXIL "${SHADER_STAGE_DIR}/eterna_poly_sw_raster.cs.dxil")
+set(ETERNA_POLY_RESOLVE_VIS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_resolve_vis.cs.dxil")
+set(ETERNA_POLY_SW_DSV_MS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_sw_dsv.ms.dxil")
+set(ETERNA_POLY_SW_DSV_PS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_sw_dsv.ps.dxil")
+set(ETERNA_POLY_ALPHA_BLEND_MS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_alpha_blend.ms.dxil")
+set(ETERNA_POLY_ALPHA_BLEND_PS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_alpha_blend.ps.dxil")
+set(ETERNA_POLY_ALPHA_BLEND_LIT_PS_DXIL "${SHADER_STAGE_DIR}/eterna_poly_alpha_blend_lit.ps.dxil")
+set(ETERNA_POLY_VIS_SHADE_DXIL "${SHADER_STAGE_DIR}/eterna_poly_vis_shade.cs.dxil")
+set(ETERNA_POLY_VIS_SHADE_LIT_DXIL "${SHADER_STAGE_DIR}/eterna_poly_vis_shade_lit.cs.dxil")
 set(SKY_VIEW_LUT_CS_DXIL "${SHADER_STAGE_DIR}/sky_view_lut.cs.dxil")
 set(SKY_SUN_MS_DXIL "${SHADER_STAGE_DIR}/sky_sun.ms.dxil")
 set(SKY_SUN_PS_DXIL "${SHADER_STAGE_DIR}/sky_sun.ps.dxil")
@@ -341,22 +341,22 @@ set(HDR_EXPOSURE_HISTOGRAM_CS_DXIL "${SHADER_STAGE_DIR}/hdr_exposure_histogram.c
 set(HDR_EXPOSURE_ADAPT_CS_DXIL "${SHADER_STAGE_DIR}/hdr_exposure_adapt.cs.dxil")
 set(HDR_BLOOM_DOWNSAMPLE_CS_DXIL "${SHADER_STAGE_DIR}/hdr_bloom_downsample.cs.dxil")
 set(HDR_BLOOM_UPSAMPLE_CS_DXIL "${SHADER_STAGE_DIR}/hdr_bloom_upsample.cs.dxil")
-set(VSM_CLEAR_COUNTERS_DXIL "${SHADER_STAGE_DIR}/vsm_clear_counters.cs.dxil")
-set(VSM_CACHE_SHIFT_DXIL "${SHADER_STAGE_DIR}/vsm_cache_shift.cs.dxil")
-set(VSM_MARK_PAGES_DXIL "${SHADER_STAGE_DIR}/vsm_mark_pages.cs.dxil")
-set(VSM_BUILD_FREE_LIST_DXIL "${SHADER_STAGE_DIR}/vsm_build_free_list.cs.dxil")
-set(VSM_ASSIGN_PAGES_DXIL "${SHADER_STAGE_DIR}/vsm_assign_pages.cs.dxil")
-set(VSM_BUILD_CLEAR_IND_DXIL "${SHADER_STAGE_DIR}/vsm_build_clear_indirect.cs.dxil")
-set(VSM_CLEAR_DIRTY_DXIL "${SHADER_STAGE_DIR}/vsm_clear_dirty_pages.cs.dxil")
-set(VSM_BUILD_DIRTY_MASK_DXIL "${SHADER_STAGE_DIR}/vsm_build_dirty_mask.cs.dxil")
-set(VSM_INSTANCE_CULL_DXIL "${SHADER_STAGE_DIR}/vsm_instance_cull.cs.dxil")
-set(VSM_BVH_TRAVERSE_DXIL "${SHADER_STAGE_DIR}/vsm_bvh_traverse.cs.dxil")
-set(VSM_GROUP_CUT_DXIL "${SHADER_STAGE_DIR}/vsm_group_cut.cs.dxil")
-set(VSM_BUILD_INDIRECT_DXIL "${SHADER_STAGE_DIR}/vsm_build_indirect.cs.dxil")
-set(VSM_RASTER_MS_DXIL "${SHADER_STAGE_DIR}/vsm_raster.ms.dxil")
-set(VSM_RASTER_PS_DXIL "${SHADER_STAGE_DIR}/vsm_raster.ps.dxil")
-set(VSM_RASTER_MASK_MS_DXIL "${SHADER_STAGE_DIR}/vsm_raster_mask.ms.dxil")
-set(VSM_RASTER_MASK_PS_DXIL "${SHADER_STAGE_DIR}/vsm_raster_mask.ps.dxil")
+set(ETERNA_SHADOW_CLEAR_COUNTERS_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_clear_counters.cs.dxil")
+set(ETERNA_SHADOW_CACHE_SHIFT_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_cache_shift.cs.dxil")
+set(ETERNA_SHADOW_MARK_PAGES_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_mark_pages.cs.dxil")
+set(ETERNA_SHADOW_BUILD_FREE_LIST_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_build_free_list.cs.dxil")
+set(ETERNA_SHADOW_ASSIGN_PAGES_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_assign_pages.cs.dxil")
+set(ETERNA_SHADOW_BUILD_CLEAR_IND_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_build_clear_indirect.cs.dxil")
+set(ETERNA_SHADOW_CLEAR_DIRTY_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_clear_dirty_pages.cs.dxil")
+set(ETERNA_SHADOW_BUILD_DIRTY_MASK_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_build_dirty_mask.cs.dxil")
+set(ETERNA_SHADOW_INSTANCE_CULL_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_instance_cull.cs.dxil")
+set(ETERNA_SHADOW_BVH_TRAVERSE_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_bvh_traverse.cs.dxil")
+set(ETERNA_SHADOW_GROUP_CUT_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_group_cut.cs.dxil")
+set(ETERNA_SHADOW_BUILD_INDIRECT_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_build_indirect.cs.dxil")
+set(ETERNA_SHADOW_RASTER_MS_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_raster.ms.dxil")
+set(ETERNA_SHADOW_RASTER_PS_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_raster.ps.dxil")
+set(ETERNA_SHADOW_RASTER_MASK_MS_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_raster_mask.ms.dxil")
+set(ETERNA_SHADOW_RASTER_MASK_PS_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_raster_mask.ps.dxil")
 set(TRANSMITTANCE_LUT_CS_DXIL "${SHADER_STAGE_DIR}/transmittance_lut.cs.dxil")
 set(DEBUG_OVERLAY_CS_DXIL "${SHADER_STAGE_DIR}/debug_overlay.cs.dxil")
 
@@ -514,66 +514,66 @@ add_custom_command(
     VERBATIM
 )
 
-function(add_nanite_shader OUT_VAR TARGET ENTRY SOURCE)
+function(add_eterna_poly_shader OUT_VAR TARGET ENTRY SOURCE)
     set(EXTRA_FLAGS ${ARGN})
     add_custom_command(
         OUTPUT "${${OUT_VAR}}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
         COMMAND "${DXC_EXECUTABLE}" -T ${TARGET} -E ${ENTRY} ${EXTRA_FLAGS} ${DXC_COMMON_FLAGS} -Fo "${${OUT_VAR}}" "${SOURCE}"
-        DEPENDS "${SOURCE}" "${SCENE_CONSTANTS_HLSLI}" "${ATMOSPHERE_COMMON_HLSLI}" "${NANITE_COMMON_HLSLI}" "${NANITE_PBR_HLSLI}" "${VSM_COMMON_HLSLI}"
+        DEPENDS "${SOURCE}" "${SCENE_CONSTANTS_HLSLI}" "${ATMOSPHERE_COMMON_HLSLI}" "${ETERNA_POLY_COMMON_HLSLI}" "${ETERNA_POLY_PBR_HLSLI}" "${ETERNA_SHADOW_COMMON_HLSLI}"
         COMMENT "Compiling ${ENTRY} (${TARGET}) with DXC"
         VERBATIM
     )
 endfunction()
 
-add_nanite_shader(NANITE_HZB_DXIL              cs_6_9 HzbDownsampleCS       "${NANITE_HZB_SHADER_SOURCE}")
-add_nanite_shader(NANITE_RESOLVE_AND_HZB_DXIL  cs_6_9 ResolveAndHzbCS       "${NANITE_HZB_SHADER_SOURCE}")
-add_nanite_shader(NANITE_CLEAR_FRAME_DXIL      cs_6_9 ClearFrameCS          "${NANITE_CULL_SHADER_SOURCE}")
-add_nanite_shader(NANITE_RESET_PHASE2_DXIL     cs_6_9 ResetPhase2QueuesCS   "${NANITE_CULL_SHADER_SOURCE}")
-add_nanite_shader(NANITE_INSTANCE_CULL_DXIL    cs_6_9 InstanceCullCS        "${NANITE_CULL_SHADER_SOURCE}")
-add_nanite_shader(NANITE_P2_INSTANCE_CULL_DXIL cs_6_9 Phase2InstanceCullCS  "${NANITE_CULL_SHADER_SOURCE}")
-add_nanite_shader(NANITE_BVH_TRAVERSE_DXIL     cs_6_9 BvhTraverseCS         "${NANITE_CULL_SHADER_SOURCE}")
-add_nanite_shader(NANITE_GROUP_CUT_DXIL        cs_6_9 GroupCutAndClassifyCS "${NANITE_CULL_SHADER_SOURCE}")
-add_nanite_shader(NANITE_P2_CLUSTER_CULL_DXIL  cs_6_9 Phase2ClusterCullCS   "${NANITE_CULL_SHADER_SOURCE}")
-add_nanite_shader(NANITE_BUILD_INDIRECT_DXIL   cs_6_9 BuildIndirectArgsCS   "${NANITE_CULL_SHADER_SOURCE}")
-add_nanite_shader(NANITE_BUILD_P2_BVH_ARG_DXIL cs_6_9 BuildPhase2BvhArgCS   "${NANITE_CULL_SHADER_SOURCE}")
-add_nanite_shader(NANITE_RADIX_BUILD_ARGS_DXIL   cs_6_9 RadixBuildArgsCS      "${NANITE_RADIX_SORT_SHADER_SOURCE}")
-add_nanite_shader(NANITE_RADIX_SINGLE_BLOCK_DXIL cs_6_9 RadixSingleBlockSortCS "${NANITE_RADIX_SORT_SHADER_SOURCE}")
-add_nanite_shader(NANITE_RADIX_BUILD_KEYS_DXIL   cs_6_9 RadixBuildKeysCS      "${NANITE_RADIX_SORT_SHADER_SOURCE}")
-add_nanite_shader(NANITE_RADIX_HISTOGRAM_DXIL    cs_6_9 RadixHistogramCS      "${NANITE_RADIX_SORT_SHADER_SOURCE}")
-add_nanite_shader(NANITE_RADIX_SCAN_BUCKETS_DXIL cs_6_9 RadixScanBucketsCS    "${NANITE_RADIX_SORT_SHADER_SOURCE}")
-add_nanite_shader(NANITE_RADIX_SCATTER_DXIL      cs_6_9 RadixScatterCS        "${NANITE_RADIX_SORT_SHADER_SOURCE}")
-add_nanite_shader(NANITE_RADIX_WRITE_BACK_DXIL   cs_6_9 RadixWriteBackCS      "${NANITE_RADIX_SORT_SHADER_SOURCE}")
-add_nanite_shader(NANITE_CLEAR_VIS_DXIL        cs_6_9 ClearVisCS            "${NANITE_VIS_RASTER_SHADER_SOURCE}")
-add_nanite_shader(NANITE_HW_VIS_MS_DXIL        ms_6_9 HwVisMS               "${NANITE_VIS_RASTER_SHADER_SOURCE}")
-add_nanite_shader(NANITE_HW_VIS_PS_DXIL        ps_6_9 HwVisPS               "${NANITE_VIS_RASTER_SHADER_SOURCE}")
-add_nanite_shader(NANITE_HW_VIS_MASK_MS_DXIL   ms_6_9 HwVisMS               "${NANITE_VIS_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
-add_nanite_shader(NANITE_HW_VIS_MASK_PS_DXIL   ps_6_9 HwVisPS               "${NANITE_VIS_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
-add_nanite_shader(NANITE_SW_RASTER_DXIL        cs_6_9 SwRasterOpaqueCS      "${NANITE_VIS_RASTER_SHADER_SOURCE}")
-add_nanite_shader(NANITE_RESOLVE_VIS_DXIL      cs_6_9 ResolveVisAndDepthCS  "${NANITE_VIS_RASTER_SHADER_SOURCE}")
-add_nanite_shader(NANITE_SW_DSV_MS_DXIL        ms_6_9 SwDepthToDsvMS        "${NANITE_VIS_RASTER_SHADER_SOURCE}")
-add_nanite_shader(NANITE_SW_DSV_PS_DXIL        ps_6_9 SwDepthToDsvPS        "${NANITE_VIS_RASTER_SHADER_SOURCE}")
-add_nanite_shader(NANITE_ALPHA_BLEND_MS_DXIL   ms_6_9 AlphaBlendMS          "${NANITE_VIS_RASTER_SHADER_SOURCE}")
-add_nanite_shader(NANITE_ALPHA_BLEND_PS_DXIL     ps_6_9 AlphaBlendPS          "${NANITE_VIS_RASTER_SHADER_SOURCE}")
-add_nanite_shader(NANITE_ALPHA_BLEND_LIT_PS_DXIL ps_6_9 AlphaBlendPS          "${NANITE_VIS_RASTER_SHADER_SOURCE}" -DALPHA_BLEND_LIT_ONLY=1)
-add_nanite_shader(NANITE_VIS_SHADE_DXIL          cs_6_9 VisShadeCS            "${NANITE_VIS_SHADE_SHADER_SOURCE}")
-add_nanite_shader(NANITE_VIS_SHADE_LIT_DXIL      cs_6_9 VisShadeCS            "${NANITE_VIS_SHADE_SHADER_SOURCE}" -DVIS_SHADE_LIT_ONLY=1)
-add_nanite_shader(VSM_CLEAR_COUNTERS_DXIL      cs_6_9 VsmClearCountersCS    "${VSM_PAGES_SHADER_SOURCE}")
-add_nanite_shader(VSM_CACHE_SHIFT_DXIL         cs_6_9 VsmCacheShiftCS       "${VSM_PAGES_SHADER_SOURCE}")
-add_nanite_shader(VSM_MARK_PAGES_DXIL          cs_6_9 VsmMarkPagesCS        "${VSM_PAGES_SHADER_SOURCE}")
-add_nanite_shader(VSM_BUILD_FREE_LIST_DXIL     cs_6_9 VsmBuildFreeListCS    "${VSM_PAGES_SHADER_SOURCE}")
-add_nanite_shader(VSM_ASSIGN_PAGES_DXIL        cs_6_9 VsmAssignPagesCS      "${VSM_PAGES_SHADER_SOURCE}")
-add_nanite_shader(VSM_BUILD_CLEAR_IND_DXIL     cs_6_9 VsmBuildClearIndirectCS "${VSM_PAGES_SHADER_SOURCE}")
-add_nanite_shader(VSM_CLEAR_DIRTY_DXIL         cs_6_9 VsmClearDirtyPagesCS  "${VSM_PAGES_SHADER_SOURCE}")
-add_nanite_shader(VSM_BUILD_DIRTY_MASK_DXIL    cs_6_9 VsmBuildDirtyMaskCS   "${VSM_PAGES_SHADER_SOURCE}")
-add_nanite_shader(VSM_INSTANCE_CULL_DXIL       cs_6_9 VsmInstanceCullCS     "${VSM_CULL_SHADER_SOURCE}")
-add_nanite_shader(VSM_BVH_TRAVERSE_DXIL        cs_6_9 VsmBvhTraverseCS      "${VSM_CULL_SHADER_SOURCE}")
-add_nanite_shader(VSM_GROUP_CUT_DXIL           cs_6_9 VsmGroupCutCS         "${VSM_CULL_SHADER_SOURCE}")
-add_nanite_shader(VSM_BUILD_INDIRECT_DXIL      cs_6_9 VsmBuildIndirectCS    "${VSM_CULL_SHADER_SOURCE}")
-add_nanite_shader(VSM_RASTER_MS_DXIL           ms_6_9 VsmRasterMS           "${VSM_RASTER_SHADER_SOURCE}")
-add_nanite_shader(VSM_RASTER_PS_DXIL           ps_6_9 VsmRasterPS           "${VSM_RASTER_SHADER_SOURCE}")
-add_nanite_shader(VSM_RASTER_MASK_MS_DXIL      ms_6_9 VsmRasterMS           "${VSM_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
-add_nanite_shader(VSM_RASTER_MASK_PS_DXIL      ps_6_9 VsmRasterPS           "${VSM_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
+add_eterna_poly_shader(ETERNA_POLY_HZB_DXIL              cs_6_9 HzbDownsampleCS       "${ETERNA_POLY_HZB_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_RESOLVE_AND_HZB_DXIL  cs_6_9 ResolveAndHzbCS       "${ETERNA_POLY_HZB_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_CLEAR_FRAME_DXIL      cs_6_9 ClearFrameCS          "${ETERNA_POLY_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_RESET_PHASE2_DXIL     cs_6_9 ResetPhase2QueuesCS   "${ETERNA_POLY_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_INSTANCE_CULL_DXIL    cs_6_9 InstanceCullCS        "${ETERNA_POLY_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_P2_INSTANCE_CULL_DXIL cs_6_9 Phase2InstanceCullCS  "${ETERNA_POLY_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_BVH_TRAVERSE_DXIL     cs_6_9 BvhTraverseCS         "${ETERNA_POLY_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_GROUP_CUT_DXIL        cs_6_9 GroupCutAndClassifyCS "${ETERNA_POLY_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_P2_CLUSTER_CULL_DXIL  cs_6_9 Phase2ClusterCullCS   "${ETERNA_POLY_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_BUILD_INDIRECT_DXIL   cs_6_9 BuildIndirectArgsCS   "${ETERNA_POLY_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_BUILD_P2_BVH_ARG_DXIL cs_6_9 BuildPhase2BvhArgCS   "${ETERNA_POLY_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_RADIX_BUILD_ARGS_DXIL   cs_6_9 RadixBuildArgsCS      "${ETERNA_POLY_RADIX_SORT_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_RADIX_SINGLE_BLOCK_DXIL cs_6_9 RadixSingleBlockSortCS "${ETERNA_POLY_RADIX_SORT_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_RADIX_BUILD_KEYS_DXIL   cs_6_9 RadixBuildKeysCS      "${ETERNA_POLY_RADIX_SORT_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_RADIX_HISTOGRAM_DXIL    cs_6_9 RadixHistogramCS      "${ETERNA_POLY_RADIX_SORT_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_RADIX_SCAN_BUCKETS_DXIL cs_6_9 RadixScanBucketsCS    "${ETERNA_POLY_RADIX_SORT_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_RADIX_SCATTER_DXIL      cs_6_9 RadixScatterCS        "${ETERNA_POLY_RADIX_SORT_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_RADIX_WRITE_BACK_DXIL   cs_6_9 RadixWriteBackCS      "${ETERNA_POLY_RADIX_SORT_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_CLEAR_VIS_DXIL        cs_6_9 ClearVisCS            "${ETERNA_POLY_VIS_RASTER_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_HW_VIS_MS_DXIL        ms_6_9 HwVisMS               "${ETERNA_POLY_VIS_RASTER_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_HW_VIS_PS_DXIL        ps_6_9 HwVisPS               "${ETERNA_POLY_VIS_RASTER_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_HW_VIS_MASK_MS_DXIL   ms_6_9 HwVisMS               "${ETERNA_POLY_VIS_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
+add_eterna_poly_shader(ETERNA_POLY_HW_VIS_MASK_PS_DXIL   ps_6_9 HwVisPS               "${ETERNA_POLY_VIS_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
+add_eterna_poly_shader(ETERNA_POLY_SW_RASTER_DXIL        cs_6_9 SwRasterOpaqueCS      "${ETERNA_POLY_VIS_RASTER_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_RESOLVE_VIS_DXIL      cs_6_9 ResolveVisAndDepthCS  "${ETERNA_POLY_VIS_RASTER_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_SW_DSV_MS_DXIL        ms_6_9 SwDepthToDsvMS        "${ETERNA_POLY_VIS_RASTER_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_SW_DSV_PS_DXIL        ps_6_9 SwDepthToDsvPS        "${ETERNA_POLY_VIS_RASTER_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_ALPHA_BLEND_MS_DXIL   ms_6_9 AlphaBlendMS          "${ETERNA_POLY_VIS_RASTER_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_ALPHA_BLEND_PS_DXIL     ps_6_9 AlphaBlendPS          "${ETERNA_POLY_VIS_RASTER_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_ALPHA_BLEND_LIT_PS_DXIL ps_6_9 AlphaBlendPS          "${ETERNA_POLY_VIS_RASTER_SHADER_SOURCE}" -DALPHA_BLEND_LIT_ONLY=1)
+add_eterna_poly_shader(ETERNA_POLY_VIS_SHADE_DXIL          cs_6_9 VisShadeCS            "${ETERNA_POLY_VIS_SHADE_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_VIS_SHADE_LIT_DXIL      cs_6_9 VisShadeCS            "${ETERNA_POLY_VIS_SHADE_SHADER_SOURCE}" -DVIS_SHADE_LIT_ONLY=1)
+add_eterna_poly_shader(ETERNA_SHADOW_CLEAR_COUNTERS_DXIL      cs_6_9 EternaShadowClearCountersCS    "${ETERNA_SHADOW_PAGES_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_CACHE_SHIFT_DXIL         cs_6_9 EternaShadowCacheShiftCS       "${ETERNA_SHADOW_PAGES_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_MARK_PAGES_DXIL          cs_6_9 EternaShadowMarkPagesCS        "${ETERNA_SHADOW_PAGES_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_BUILD_FREE_LIST_DXIL     cs_6_9 EternaShadowBuildFreeListCS    "${ETERNA_SHADOW_PAGES_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_ASSIGN_PAGES_DXIL        cs_6_9 EternaShadowAssignPagesCS      "${ETERNA_SHADOW_PAGES_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_BUILD_CLEAR_IND_DXIL     cs_6_9 EternaShadowBuildClearIndirectCS "${ETERNA_SHADOW_PAGES_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_CLEAR_DIRTY_DXIL         cs_6_9 EternaShadowClearDirtyPagesCS  "${ETERNA_SHADOW_PAGES_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_BUILD_DIRTY_MASK_DXIL    cs_6_9 EternaShadowBuildDirtyMaskCS   "${ETERNA_SHADOW_PAGES_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_INSTANCE_CULL_DXIL       cs_6_9 EternaShadowInstanceCullCS     "${ETERNA_SHADOW_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_BVH_TRAVERSE_DXIL        cs_6_9 EternaShadowBvhTraverseCS      "${ETERNA_SHADOW_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_GROUP_CUT_DXIL           cs_6_9 EternaShadowGroupCutCS         "${ETERNA_SHADOW_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_BUILD_INDIRECT_DXIL      cs_6_9 EternaShadowBuildIndirectCS    "${ETERNA_SHADOW_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_RASTER_MS_DXIL           ms_6_9 EternaShadowRasterMS           "${ETERNA_SHADOW_RASTER_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_RASTER_PS_DXIL           ps_6_9 EternaShadowRasterPS           "${ETERNA_SHADOW_RASTER_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_SHADOW_RASTER_MASK_MS_DXIL      ms_6_9 EternaShadowRasterMS           "${ETERNA_SHADOW_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
+add_eterna_poly_shader(ETERNA_SHADOW_RASTER_MASK_PS_DXIL      ps_6_9 EternaShadowRasterPS           "${ETERNA_SHADOW_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
 
 add_custom_target(CompileShaders ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ModernRenderer>/shaders"
@@ -583,38 +583,38 @@ add_custom_target(CompileShaders ALL
         "${MESHLET_PS_DXIL}"
         "${MESHLET_PS_ALPHAMASK_DXIL}"
         "${MESHLET_PS_ALPHABLEND_DXIL}"
-        "${NANITE_HZB_DXIL}"
-        "${NANITE_RESOLVE_AND_HZB_DXIL}"
-        "${NANITE_CLEAR_FRAME_DXIL}"
-        "${NANITE_RESET_PHASE2_DXIL}"
-        "${NANITE_INSTANCE_CULL_DXIL}"
-        "${NANITE_P2_INSTANCE_CULL_DXIL}"
-        "${NANITE_BVH_TRAVERSE_DXIL}"
-        "${NANITE_GROUP_CUT_DXIL}"
-        "${NANITE_P2_CLUSTER_CULL_DXIL}"
-        "${NANITE_BUILD_INDIRECT_DXIL}"
-        "${NANITE_BUILD_P2_BVH_ARG_DXIL}"
-        "${NANITE_RADIX_BUILD_ARGS_DXIL}"
-        "${NANITE_RADIX_SINGLE_BLOCK_DXIL}"
-        "${NANITE_RADIX_BUILD_KEYS_DXIL}"
-        "${NANITE_RADIX_HISTOGRAM_DXIL}"
-        "${NANITE_RADIX_SCAN_BUCKETS_DXIL}"
-        "${NANITE_RADIX_SCATTER_DXIL}"
-        "${NANITE_RADIX_WRITE_BACK_DXIL}"
-        "${NANITE_CLEAR_VIS_DXIL}"
-        "${NANITE_HW_VIS_MS_DXIL}"
-        "${NANITE_HW_VIS_PS_DXIL}"
-        "${NANITE_HW_VIS_MASK_MS_DXIL}"
-        "${NANITE_HW_VIS_MASK_PS_DXIL}"
-        "${NANITE_SW_RASTER_DXIL}"
-        "${NANITE_RESOLVE_VIS_DXIL}"
-        "${NANITE_SW_DSV_MS_DXIL}"
-        "${NANITE_SW_DSV_PS_DXIL}"
-        "${NANITE_ALPHA_BLEND_MS_DXIL}"
-        "${NANITE_ALPHA_BLEND_PS_DXIL}"
-        "${NANITE_ALPHA_BLEND_LIT_PS_DXIL}"
-        "${NANITE_VIS_SHADE_DXIL}"
-        "${NANITE_VIS_SHADE_LIT_DXIL}"
+        "${ETERNA_POLY_HZB_DXIL}"
+        "${ETERNA_POLY_RESOLVE_AND_HZB_DXIL}"
+        "${ETERNA_POLY_CLEAR_FRAME_DXIL}"
+        "${ETERNA_POLY_RESET_PHASE2_DXIL}"
+        "${ETERNA_POLY_INSTANCE_CULL_DXIL}"
+        "${ETERNA_POLY_P2_INSTANCE_CULL_DXIL}"
+        "${ETERNA_POLY_BVH_TRAVERSE_DXIL}"
+        "${ETERNA_POLY_GROUP_CUT_DXIL}"
+        "${ETERNA_POLY_P2_CLUSTER_CULL_DXIL}"
+        "${ETERNA_POLY_BUILD_INDIRECT_DXIL}"
+        "${ETERNA_POLY_BUILD_P2_BVH_ARG_DXIL}"
+        "${ETERNA_POLY_RADIX_BUILD_ARGS_DXIL}"
+        "${ETERNA_POLY_RADIX_SINGLE_BLOCK_DXIL}"
+        "${ETERNA_POLY_RADIX_BUILD_KEYS_DXIL}"
+        "${ETERNA_POLY_RADIX_HISTOGRAM_DXIL}"
+        "${ETERNA_POLY_RADIX_SCAN_BUCKETS_DXIL}"
+        "${ETERNA_POLY_RADIX_SCATTER_DXIL}"
+        "${ETERNA_POLY_RADIX_WRITE_BACK_DXIL}"
+        "${ETERNA_POLY_CLEAR_VIS_DXIL}"
+        "${ETERNA_POLY_HW_VIS_MS_DXIL}"
+        "${ETERNA_POLY_HW_VIS_PS_DXIL}"
+        "${ETERNA_POLY_HW_VIS_MASK_MS_DXIL}"
+        "${ETERNA_POLY_HW_VIS_MASK_PS_DXIL}"
+        "${ETERNA_POLY_SW_RASTER_DXIL}"
+        "${ETERNA_POLY_RESOLVE_VIS_DXIL}"
+        "${ETERNA_POLY_SW_DSV_MS_DXIL}"
+        "${ETERNA_POLY_SW_DSV_PS_DXIL}"
+        "${ETERNA_POLY_ALPHA_BLEND_MS_DXIL}"
+        "${ETERNA_POLY_ALPHA_BLEND_PS_DXIL}"
+        "${ETERNA_POLY_ALPHA_BLEND_LIT_PS_DXIL}"
+        "${ETERNA_POLY_VIS_SHADE_DXIL}"
+        "${ETERNA_POLY_VIS_SHADE_LIT_DXIL}"
         "${SKY_VIEW_LUT_CS_DXIL}"
         "${SKY_SUN_MS_DXIL}"
         "${SKY_SUN_PS_DXIL}"
@@ -624,43 +624,43 @@ add_custom_target(CompileShaders ALL
         "${HDR_EXPOSURE_ADAPT_CS_DXIL}"
         "${HDR_BLOOM_DOWNSAMPLE_CS_DXIL}"
         "${HDR_BLOOM_UPSAMPLE_CS_DXIL}"
-        "${VSM_CLEAR_COUNTERS_DXIL}"
-        "${VSM_CACHE_SHIFT_DXIL}"
-        "${VSM_MARK_PAGES_DXIL}"
-        "${VSM_BUILD_FREE_LIST_DXIL}"
-        "${VSM_ASSIGN_PAGES_DXIL}"
-        "${VSM_BUILD_CLEAR_IND_DXIL}"
-        "${VSM_CLEAR_DIRTY_DXIL}"
-        "${VSM_BUILD_DIRTY_MASK_DXIL}"
-        "${VSM_INSTANCE_CULL_DXIL}"
-        "${VSM_BVH_TRAVERSE_DXIL}"
-        "${VSM_GROUP_CUT_DXIL}"
-        "${VSM_BUILD_INDIRECT_DXIL}"
-        "${VSM_RASTER_MS_DXIL}"
-        "${VSM_RASTER_PS_DXIL}"
-        "${VSM_RASTER_MASK_MS_DXIL}"
-        "${VSM_RASTER_MASK_PS_DXIL}"
+        "${ETERNA_SHADOW_CLEAR_COUNTERS_DXIL}"
+        "${ETERNA_SHADOW_CACHE_SHIFT_DXIL}"
+        "${ETERNA_SHADOW_MARK_PAGES_DXIL}"
+        "${ETERNA_SHADOW_BUILD_FREE_LIST_DXIL}"
+        "${ETERNA_SHADOW_ASSIGN_PAGES_DXIL}"
+        "${ETERNA_SHADOW_BUILD_CLEAR_IND_DXIL}"
+        "${ETERNA_SHADOW_CLEAR_DIRTY_DXIL}"
+        "${ETERNA_SHADOW_BUILD_DIRTY_MASK_DXIL}"
+        "${ETERNA_SHADOW_INSTANCE_CULL_DXIL}"
+        "${ETERNA_SHADOW_BVH_TRAVERSE_DXIL}"
+        "${ETERNA_SHADOW_GROUP_CUT_DXIL}"
+        "${ETERNA_SHADOW_BUILD_INDIRECT_DXIL}"
+        "${ETERNA_SHADOW_RASTER_MS_DXIL}"
+        "${ETERNA_SHADOW_RASTER_PS_DXIL}"
+        "${ETERNA_SHADOW_RASTER_MASK_MS_DXIL}"
+        "${ETERNA_SHADOW_RASTER_MASK_PS_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}"
         "${DEBUG_OVERLAY_CS_DXIL}"
         "$<TARGET_FILE_DIR:ModernRenderer>/shaders/"
     DEPENDS
         "${MESHLET_AS_DXIL}" "${MESHLET_MS_DXIL}" "${MESHLET_PS_DXIL}" "${MESHLET_PS_ALPHAMASK_DXIL}" "${MESHLET_PS_ALPHABLEND_DXIL}"
-        "${NANITE_HZB_DXIL}" "${NANITE_RESOLVE_AND_HZB_DXIL}" "${NANITE_CLEAR_FRAME_DXIL}" "${NANITE_RESET_PHASE2_DXIL}" "${NANITE_INSTANCE_CULL_DXIL}"
-        "${NANITE_P2_INSTANCE_CULL_DXIL}" "${NANITE_BVH_TRAVERSE_DXIL}" "${NANITE_GROUP_CUT_DXIL}" "${NANITE_P2_CLUSTER_CULL_DXIL}"
-        "${NANITE_BUILD_INDIRECT_DXIL}" "${NANITE_BUILD_P2_BVH_ARG_DXIL}"
-        "${NANITE_RADIX_BUILD_ARGS_DXIL}" "${NANITE_RADIX_SINGLE_BLOCK_DXIL}" "${NANITE_RADIX_BUILD_KEYS_DXIL}" "${NANITE_RADIX_HISTOGRAM_DXIL}"
-        "${NANITE_RADIX_SCAN_BUCKETS_DXIL}" "${NANITE_RADIX_SCATTER_DXIL}" "${NANITE_RADIX_WRITE_BACK_DXIL}"
-        "${NANITE_CLEAR_VIS_DXIL}" "${NANITE_HW_VIS_MS_DXIL}" "${NANITE_HW_VIS_PS_DXIL}" "${NANITE_HW_VIS_MASK_MS_DXIL}" "${NANITE_HW_VIS_MASK_PS_DXIL}"
-        "${NANITE_SW_RASTER_DXIL}" "${NANITE_RESOLVE_VIS_DXIL}" "${NANITE_SW_DSV_MS_DXIL}" "${NANITE_SW_DSV_PS_DXIL}"
-        "${NANITE_ALPHA_BLEND_MS_DXIL}" "${NANITE_ALPHA_BLEND_PS_DXIL}" "${NANITE_ALPHA_BLEND_LIT_PS_DXIL}" "${NANITE_VIS_SHADE_DXIL}" "${NANITE_VIS_SHADE_LIT_DXIL}"
+        "${ETERNA_POLY_HZB_DXIL}" "${ETERNA_POLY_RESOLVE_AND_HZB_DXIL}" "${ETERNA_POLY_CLEAR_FRAME_DXIL}" "${ETERNA_POLY_RESET_PHASE2_DXIL}" "${ETERNA_POLY_INSTANCE_CULL_DXIL}"
+        "${ETERNA_POLY_P2_INSTANCE_CULL_DXIL}" "${ETERNA_POLY_BVH_TRAVERSE_DXIL}" "${ETERNA_POLY_GROUP_CUT_DXIL}" "${ETERNA_POLY_P2_CLUSTER_CULL_DXIL}"
+        "${ETERNA_POLY_BUILD_INDIRECT_DXIL}" "${ETERNA_POLY_BUILD_P2_BVH_ARG_DXIL}"
+        "${ETERNA_POLY_RADIX_BUILD_ARGS_DXIL}" "${ETERNA_POLY_RADIX_SINGLE_BLOCK_DXIL}" "${ETERNA_POLY_RADIX_BUILD_KEYS_DXIL}" "${ETERNA_POLY_RADIX_HISTOGRAM_DXIL}"
+        "${ETERNA_POLY_RADIX_SCAN_BUCKETS_DXIL}" "${ETERNA_POLY_RADIX_SCATTER_DXIL}" "${ETERNA_POLY_RADIX_WRITE_BACK_DXIL}"
+        "${ETERNA_POLY_CLEAR_VIS_DXIL}" "${ETERNA_POLY_HW_VIS_MS_DXIL}" "${ETERNA_POLY_HW_VIS_PS_DXIL}" "${ETERNA_POLY_HW_VIS_MASK_MS_DXIL}" "${ETERNA_POLY_HW_VIS_MASK_PS_DXIL}"
+        "${ETERNA_POLY_SW_RASTER_DXIL}" "${ETERNA_POLY_RESOLVE_VIS_DXIL}" "${ETERNA_POLY_SW_DSV_MS_DXIL}" "${ETERNA_POLY_SW_DSV_PS_DXIL}"
+        "${ETERNA_POLY_ALPHA_BLEND_MS_DXIL}" "${ETERNA_POLY_ALPHA_BLEND_PS_DXIL}" "${ETERNA_POLY_ALPHA_BLEND_LIT_PS_DXIL}" "${ETERNA_POLY_VIS_SHADE_DXIL}" "${ETERNA_POLY_VIS_SHADE_LIT_DXIL}"
         "${SKY_VIEW_LUT_CS_DXIL}" "${SKY_SUN_MS_DXIL}" "${SKY_SUN_PS_DXIL}" "${TONEMAP_CS_DXIL}"
         "${HDR_HISTOGRAM_CLEAR_CS_DXIL}" "${HDR_EXPOSURE_HISTOGRAM_CS_DXIL}" "${HDR_EXPOSURE_ADAPT_CS_DXIL}"
         "${HDR_BLOOM_DOWNSAMPLE_CS_DXIL}" "${HDR_BLOOM_UPSAMPLE_CS_DXIL}"
-        "${VSM_CLEAR_COUNTERS_DXIL}" "${VSM_CACHE_SHIFT_DXIL}" "${VSM_MARK_PAGES_DXIL}"
-        "${VSM_BUILD_FREE_LIST_DXIL}" "${VSM_ASSIGN_PAGES_DXIL}" "${VSM_BUILD_CLEAR_IND_DXIL}"
-        "${VSM_CLEAR_DIRTY_DXIL}" "${VSM_BUILD_DIRTY_MASK_DXIL}" "${VSM_INSTANCE_CULL_DXIL}"
-        "${VSM_BVH_TRAVERSE_DXIL}" "${VSM_GROUP_CUT_DXIL}" "${VSM_BUILD_INDIRECT_DXIL}"
-        "${VSM_RASTER_MS_DXIL}" "${VSM_RASTER_PS_DXIL}" "${VSM_RASTER_MASK_MS_DXIL}" "${VSM_RASTER_MASK_PS_DXIL}"
+        "${ETERNA_SHADOW_CLEAR_COUNTERS_DXIL}" "${ETERNA_SHADOW_CACHE_SHIFT_DXIL}" "${ETERNA_SHADOW_MARK_PAGES_DXIL}"
+        "${ETERNA_SHADOW_BUILD_FREE_LIST_DXIL}" "${ETERNA_SHADOW_ASSIGN_PAGES_DXIL}" "${ETERNA_SHADOW_BUILD_CLEAR_IND_DXIL}"
+        "${ETERNA_SHADOW_CLEAR_DIRTY_DXIL}" "${ETERNA_SHADOW_BUILD_DIRTY_MASK_DXIL}" "${ETERNA_SHADOW_INSTANCE_CULL_DXIL}"
+        "${ETERNA_SHADOW_BVH_TRAVERSE_DXIL}" "${ETERNA_SHADOW_GROUP_CUT_DXIL}" "${ETERNA_SHADOW_BUILD_INDIRECT_DXIL}"
+        "${ETERNA_SHADOW_RASTER_MS_DXIL}" "${ETERNA_SHADOW_RASTER_PS_DXIL}" "${ETERNA_SHADOW_RASTER_MASK_MS_DXIL}" "${ETERNA_SHADOW_RASTER_MASK_PS_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}" "${DEBUG_OVERLAY_CS_DXIL}"
     COMMENT "Staging compiled SM 6.9 shaders to $<TARGET_FILE_DIR:ModernRenderer>/shaders/"
 )
@@ -691,8 +691,8 @@ add_executable(RendererUnitTests
     src/ClusterLodImpl.cpp
     src/GpuUploader.hpp
     src/GpuUploader.cpp
-    src/NaniteClodHelpers.hpp
-    src/NaniteTypes.hpp
+    src/EternaPolyClodHelpers.hpp
+    src/EternaPolyTypes.hpp
     src/SamplerManager.hpp
     src/SamplerManager.cpp
 )
