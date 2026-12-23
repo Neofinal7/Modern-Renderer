@@ -8,6 +8,7 @@
 #include <cstdint>
 
 class Dx12Context;
+class GpuProfiler;
 
 enum class TonemapOperator : uint32_t {
     AgX = 0,
@@ -176,7 +177,8 @@ public:
         const HdrPostProcessSettings& settings,
         uint32_t linearClampSamplerIndex,
         float baseEv100,
-        uint32_t frameSlot);
+        uint32_t frameSlot,
+        GpuProfiler* profiler = nullptr);
 
     // Copy LDR -> swapchain back buffer. Expects LDR in UNORDERED_ACCESS layout.
     void CopyLdrToBackBuffer(
@@ -248,6 +250,7 @@ private:
     D3D12_BARRIER_ACCESS m_exposureAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
     bool m_exposureReadbackHasCopied = false;
     bool m_exposureResetPending = true;
+    uint32_t m_pendingExposureCopySlot = UINT32_MAX;
     std::array<bool, kExposureReadbackSlots> m_exposureReadbackValid{};
     HdrExposureTelemetry m_lastExposureTelemetry{};
 

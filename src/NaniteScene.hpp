@@ -83,6 +83,7 @@ public:
         uint32_t maxDagLevels = 1;
         uint32_t maxBvhTreeDepth = 1;
         uint32_t lod0ClusterCount = 0;
+        uint32_t maxAlphaBlendClusters = 0;
         uint64_t sourceUniqueTriangles = 0;
         uint64_t totalInstancedTriangles = 0;
     };
@@ -102,6 +103,7 @@ public:
     [[nodiscard]] uint32_t GetBvhNodeCount() const noexcept { return m_bvhNodeCount; }
     [[nodiscard]] uint32_t GetMaxDagLevels() const noexcept { return m_maxDagLevels; }
     [[nodiscard]] uint32_t GetMaxBvhTreeDepth() const noexcept { return m_maxBvhTreeDepth; }
+    [[nodiscard]] uint32_t GetMaxAlphaBlendClusters() const noexcept { return m_maxAlphaBlendClusters; }
     [[nodiscard]] uint32_t GetTotalPages() const noexcept { return m_totalPages; }
     [[nodiscard]] uint64_t GetSourceUniqueTriangles() const noexcept { return m_sourceUniqueTriangles; }
     [[nodiscard]] uint64_t GetTotalInstancedTriangles() const noexcept { return m_totalInstancedTriangles; }
@@ -209,6 +211,7 @@ private:
     uint32_t m_bvhNodeCount = 0;
     uint32_t m_maxDagLevels = 1;
     uint32_t m_maxBvhTreeDepth = 1;
+    uint32_t m_maxAlphaBlendClusters = 0;
     uint64_t m_sourceUniqueTriangles = 0;
     uint64_t m_totalInstancedTriangles = 0;
     NaniteStreamingStats m_streamingStats{};

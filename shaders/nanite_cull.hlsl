@@ -138,26 +138,10 @@ bool IsClusterBackfaceCulled(
     NaniteInstanceData inst,
     ConstantBuffer<NaniteFrameConstants> fc)
 {
-    if (fc.enableConeCull == 0u || (inst.flags & NANITE_INSTANCE_FLAG_DOUBLE_SIDED) != 0u || cl.coneCutoff >= 1.0f) {
-        return false;
-    }
-
-    const float3 r0 = inst.worldMatrix[0].xyz;
-    const float3 r1 = inst.worldMatrix[1].xyz;
-    const float3 r2 = inst.worldMatrix[2].xyz;
-    const float sxSq = dot(r0, r0);
-    const float sySq = dot(r1, r1);
-    const float szSq = dot(r2, r2);
-    const float minScale = sqrt(max(min(sxSq, min(sySq, szSq)), 0.0f));
-    const float maxScaleSq = max(sxSq, max(sySq, szSq));
-    const float maxScale = sqrt(maxScaleSq);
-    const float shearEps = maxScaleSq * 1e-3f + 1e-6f;
-    const bool isOrthogonal =
-        abs(dot(r0, r1)) <= shearEps &&
-        abs(dot(r0, r2)) <= shearEps &&
-        abs(dot(r1, r2)) <= shearEps;
-    const bool isUniformScale = isOrthogonal && (maxScale <= minScale * 1.01f);
-    if (!isUniformScale) {
+    if (fc.enableConeCull == 0u ||
+        (inst.flags & NANITE_INSTANCE_FLAG_DOUBLE_SIDED) != 0u ||
+        (inst.flags & NANITE_INSTANCE_FLAG_UNIFORM_SCALE) == 0u ||
+        cl.coneCutoff >= 1.0f) {
         return false;
     }
 
@@ -234,6 +218,8 @@ void ClassifyAndEmitCluster(
 {
     bool survived = false;
     bool occludedToPhase2 = false;
+    bool culledFrustCone = false;
+    bool culledHzb = false;
     bool crossesNear = true;
     float maxExtentPx = 1e6f;
     uint instFlags = 0u;
@@ -274,7 +260,7 @@ void ClassifyAndEmitCluster(
                     passCull = false;
                 }
                 if (!passCull) {
-                    InterlockedAdd(counters[COUNTER_CULLED_FRUSTUM_CONE], 1u);
+                    culledFrustCone = true;
                 }
             }
 
@@ -314,12 +300,23 @@ void ClassifyAndEmitCluster(
                         pxRect, maxRevZ, maxExtentPx, crossesNear, fullyInside);
                     if (fc.enableHzbCull != 0u && onScreen && !crossesNear &&
                         IsOccludedByHzb(hzbTex, fc.hzbMipCount, fc.screenWidth, fc.screenHeight, pxRect, maxRevZ)) {
-                        InterlockedAdd(counters[COUNTER_CULLED_HZB], 1u);
+                        culledHzb = true;
                     } else if (onScreen || crossesNear) {
                         survived = true;
                     }
                 }
             }
+        }
+    }
+
+    const uint frustConeWaveCount = WaveActiveCountBits(culledFrustCone);
+    const uint hzbWaveCount = WaveActiveCountBits(culledHzb);
+    if (WaveIsFirstLane()) {
+        if (frustConeWaveCount > 0u) {
+            InterlockedAdd(counters[COUNTER_CULLED_FRUSTUM_CONE], frustConeWaveCount);
+        }
+        if (hzbWaveCount > 0u) {
+            InterlockedAdd(counters[COUNTER_CULLED_HZB], hzbWaveCount);
         }
     }
 
@@ -390,14 +387,23 @@ void ClearFrameCS(uint3 dtid : SV_DispatchThreadID) {
 }
 
 // -----------------------------------------------------------------------------
-// Entry 2: Reset traversal frontier counters before Phase 2
+// Entry 2: Reset traversal frontier counters & build Phase 2 initial indirect args in one dispatch
 // -----------------------------------------------------------------------------
 [numthreads(1, 1, 1)]
 void ResetPhase2QueuesCS() {
+    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    ConstantBuffer<NaniteQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
+    RWByteAddressBuffer indirectArgs = ResourceDescriptorHeap[qt.indirectArgsUavIndex];
+
     counters[COUNTER_BVH_QUEUE_A] = 0u;
     counters[COUNTER_BVH_QUEUE_B] = 0u;
     counters[COUNTER_CANDIDATE_GROUPS] = 0u;
+
+    const uint p2Inst = min(counters[COUNTER_PHASE2_INSTANCES], fc.instanceCount);
+    const uint p2Clus = min(counters[COUNTER_PHASE2_CLUSTERS], fc.maxPhase2ClusterCapacity);
+    indirectArgs.Store4(INDIRECT_PHASE2_INSTANCES * 16u, uint4((p2Inst + 63u) / 64u, 1u, 1u, 0u));
+    indirectArgs.Store4(INDIRECT_PHASE2_CLUSTERS * 16u,  uint4((p2Clus + 63u) / 64u, 1u, 1u, 0u));
 }
 
 // -----------------------------------------------------------------------------
@@ -426,9 +432,14 @@ void InstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
+    bool culledFrust = false;
     if (visible && fc.enableFrustumCull != 0u && !IsSphereInFrustum(inst.worldCenter, inst.worldRadius, fc)) {
         visible = false;
-        InterlockedAdd(counters[COUNTER_CULLED_FRUSTUM_CONE], 1u);
+        culledFrust = true;
+    }
+    const uint frustWaveCnt = WaveActiveCountBits(culledFrust);
+    if (WaveIsFirstLane() && frustWaveCnt > 0u) {
+        InterlockedAdd(counters[COUNTER_CULLED_FRUSTUM_CONE], frustWaveCnt);
     }
 
     if (visible && fc.enableHzbCull != 0u && fc.hasValidPrevHzb != 0u) {
@@ -498,6 +509,7 @@ void Phase2InstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
     NaniteInstanceData inst = (NaniteInstanceData)0;
     NanitePrimitiveInfo primInfo = (NanitePrimitiveInfo)0;
 
+    bool culledHzb = false;
     if (visible) {
         StructuredBuffer<uint> phase2Instances = ResourceDescriptorHeap[phase2ItemsUavIndex];
         StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
@@ -519,9 +531,13 @@ void Phase2InstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
                 rect, maxRevZ, ext, nearClip, inside);
             if (!onScreen || (!nearClip && IsOccludedByHzb(currHzb, fc.hzbMipCount, fc.screenWidth, fc.screenHeight, rect, maxRevZ))) {
                 visible = false;
-                InterlockedAdd(counters[COUNTER_CULLED_HZB], 1u);
+                culledHzb = true;
             }
         }
+    }
+    const uint hzbWaveCnt = WaveActiveCountBits(culledHzb);
+    if (WaveIsFirstLane() && hzbWaveCnt > 0u) {
+        InterlockedAdd(counters[COUNTER_CULLED_HZB], hzbWaveCnt);
     }
 
     if (visible) {
@@ -693,9 +709,10 @@ void BvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
 }
 
 // -----------------------------------------------------------------------------
-// Entry 6: Group Cut & Cluster Classification (1 threadgroup per CandidateGroup)
+// Entry 6: Group Cut & Cluster Classification (1 threadgroup of 32 lanes per CandidateGroup)
+// Halves idle warps since almost all groups contain <= 32 clusters.
 // -----------------------------------------------------------------------------
-[numthreads(64, 1, 1)]
+[numthreads(32, 1, 1)]
 void GroupCutAndClassifyCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID) {
     ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
     ConstantBuffer<NaniteQueueTable> qt = ResourceDescriptorHeap[auxUavIndex];
@@ -719,26 +736,28 @@ void GroupCutAndClassifyCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID)
         InterlockedOr(pageRequests[grp.pageId], 0x80000000u);
     }
 
-    const uint clusterIdx = (gtid < clusterCount) ? (grp.clusterOffset + gtid) : 0xFFFFFFFFu;
-
     StructuredBuffer<NaniteCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
     StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
     StructuredBuffer<uint> groupResidency = ResourceDescriptorHeap[groupResidencySrvIndex];
     Texture2D<float> hzbTex = ResourceDescriptorHeap[hzbSrvIndex];
 
-    ClassifyAndEmitCluster(
-        clusterIdx,
-        cand.instanceIndex,
-        true,
-        fc,
-        qt,
-        clusters,
-        groups,
-        instances,
-        groupResidency,
-        pageRequests,
-        counters,
-        hzbTex);
+    for (uint base = 0u; base < clusterCount; base += 32u) {
+        const uint localIdx = base + gtid;
+        const uint clusterIdx = (localIdx < clusterCount) ? (grp.clusterOffset + localIdx) : 0xFFFFFFFFu;
+        ClassifyAndEmitCluster(
+            clusterIdx,
+            cand.instanceIndex,
+            true,
+            fc,
+            qt,
+            clusters,
+            groups,
+            instances,
+            groupResidency,
+            pageRequests,
+            counters,
+            hzbTex);
+    }
 }
 
 // -----------------------------------------------------------------------------

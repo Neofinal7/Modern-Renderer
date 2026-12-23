@@ -209,6 +209,7 @@ void NaniteRadixSort::Shutdown(Dx12Context& dx12) {
     releaseBuf(m_indirectArgs);
 
     m_buildArgsPso.Reset();
+    m_singleBlockSortPso.Reset();
     m_buildKeysPso.Reset();
     m_histogramPso.Reset();
     m_scanBucketsPso.Reset();
@@ -240,13 +241,14 @@ bool NaniteRadixSort::CreateBuffers(Dx12Context& dx12, uint32_t maxCapacity) {
                dx12, histCount * 4u, static_cast<uint32_t>(histCount), 4u, false,
                L"NaniteRadixHistograms", m_histograms.allocation, m_histograms.uavIndex) &&
            CreateRwUavBuffer(
-               dx12, 16u, 4u, 4u, true,
+               dx12, 48u, 12u, 4u, true,
                L"NaniteRadixIndirectArgs", m_indirectArgs.allocation, m_indirectArgs.uavIndex);
 }
 
 bool NaniteRadixSort::CreatePipelines(Dx12Context& dx12) {
     const std::filesystem::path shaderDir = GetExecutableDir() / L"shaders";
     return CreateComputePso(dx12, shaderDir / L"nanite_radix_build_args.cs.dxil", L"NaniteRadixBuildArgsPSO", m_buildArgsPso) &&
+           CreateComputePso(dx12, shaderDir / L"nanite_radix_single_block.cs.dxil", L"NaniteRadixSingleBlockSortPSO", m_singleBlockSortPso) &&
            CreateComputePso(dx12, shaderDir / L"nanite_radix_build_keys.cs.dxil", L"NaniteRadixBuildKeysPSO", m_buildKeysPso) &&
            CreateComputePso(dx12, shaderDir / L"nanite_radix_histogram.cs.dxil", L"NaniteRadixHistogramPSO", m_histogramPso) &&
            CreateComputePso(dx12, shaderDir / L"nanite_radix_scan_buckets.cs.dxil", L"NaniteRadixScanBucketsPSO", m_scanBucketsPso) &&
@@ -263,8 +265,9 @@ void NaniteRadixSort::Sort(
     ID3D12Resource* blendQueueResource,
     uint32_t visibleClustersSrvIndex,
     uint32_t clustersSrvIndex,
-    uint32_t instancesSrvIndex) {
-    if (!m_initialized || !commandList || !dispatchCmdSig) {
+    uint32_t instancesSrvIndex,
+    uint32_t maxAlphaBlendClusters) {
+    if (!m_initialized || !commandList || !dispatchCmdSig || maxAlphaBlendClusters <= 1u) {
         return;
     }
 
@@ -315,23 +318,34 @@ void NaniteRadixSort::Sort(
         .reserved = {},
     };
 
-    // 1. Build indirect args (0 groups if count <= 1)
+    // 1. Build indirect args:
+    //    offset 0  = fastSortArgs   ((count > 1 && count <= 1024) ? 1 : 0)
+    //    offset 16 = multiBlockArgs ((count > 1024) ? ceil(count/256) : 0)
+    //    offset 32 = multiScanArgs  ((count > 1024) ? 1 : 0)
     transitionIndirect(false);
     commandList->SetPipelineState(m_buildArgsPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &rc, 0);
     commandList->Dispatch(1, 1, 1);
     transitionIndirect(true);
 
-    // 2. Build 64-bit deterministic keys (invDistBits, tieKey)
-    commandList->SetPipelineState(m_buildKeysPso.Get());
+    // 2. Fast single-dispatch LDS bitonic sort for count <= 1024
+    commandList->SetPipelineState(m_singleBlockSortPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &rc, 0);
     commandList->ExecuteIndirect(dispatchCmdSig, 1, indirectRes, 0, nullptr, 0);
+
+    if (maxAlphaBlendClusters <= kFastSortMaxCount) {
+        return;
+    }
+
+    // 3. Multi-block 8-pass LSD Radix Sort for count > 1024 (all passes are 0-group GPU no-ops when count <= 1024)
+    commandList->SetPipelineState(m_buildKeysPso.Get());
+    commandList->SetComputeRoot32BitConstants(0, 16, &rc, 0);
+    commandList->ExecuteIndirect(dispatchCmdSig, 1, indirectRes, 16, nullptr, 0);
     EmitUavBarriers(commandList, {
         m_keysA.allocation->GetResource(),
         m_valsA.allocation->GetResource(),
     });
 
-    // 3. 8-pass LSD Radix Sort (64-bit key, 8 bits per pass; ends in A)
     for (uint32_t pass = 0; pass < 8u; ++pass) {
         const bool aToB = (pass % 2u) == 0u;
         rc.srcKeysUavIndex = aToB ? m_keysA.uavIndex : m_keysB.uavIndex;
@@ -342,17 +356,17 @@ void NaniteRadixSort::Sort(
 
         commandList->SetPipelineState(m_histogramPso.Get());
         commandList->SetComputeRoot32BitConstants(0, 16, &rc, 0);
-        commandList->ExecuteIndirect(dispatchCmdSig, 1, indirectRes, 0, nullptr, 0);
+        commandList->ExecuteIndirect(dispatchCmdSig, 1, indirectRes, 16, nullptr, 0);
         EmitUavBarriers(commandList, { m_histograms.allocation->GetResource() });
 
         commandList->SetPipelineState(m_scanBucketsPso.Get());
         commandList->SetComputeRoot32BitConstants(0, 16, &rc, 0);
-        commandList->Dispatch(1, 1, 1);
+        commandList->ExecuteIndirect(dispatchCmdSig, 1, indirectRes, 32, nullptr, 0);
         EmitUavBarriers(commandList, { m_histograms.allocation->GetResource() });
 
         commandList->SetPipelineState(m_scatterPso.Get());
         commandList->SetComputeRoot32BitConstants(0, 16, &rc, 0);
-        commandList->ExecuteIndirect(dispatchCmdSig, 1, indirectRes, 0, nullptr, 0);
+        commandList->ExecuteIndirect(dispatchCmdSig, 1, indirectRes, 16, nullptr, 0);
         EmitUavBarriers(commandList, {
             aToB ? m_keysB.allocation->GetResource() : m_keysA.allocation->GetResource(),
             aToB ? m_valsB.allocation->GetResource() : m_valsA.allocation->GetResource(),
@@ -363,6 +377,6 @@ void NaniteRadixSort::Sort(
     rc.srcValsUavIndex = m_valsA.uavIndex;
     commandList->SetPipelineState(m_writeBackPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &rc, 0);
-    commandList->ExecuteIndirect(dispatchCmdSig, 1, indirectRes, 0, nullptr, 0);
+    commandList->ExecuteIndirect(dispatchCmdSig, 1, indirectRes, 16, nullptr, 0);
     EmitUavBarriers(commandList, { blendQueueResource });
 }

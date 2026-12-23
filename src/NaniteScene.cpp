@@ -820,6 +820,28 @@ bool NaniteScene::BuildNaniteSceneData(
             instFlags |= kNaniteInstanceFlagAlphaMask;
         }
 
+        // Precompute orthogonality & uniform-scale check for cone culling (mirrors shader check).
+        {
+            const auto& m = ci.worldMatrix.m;
+            const float sxSq = m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2];
+            const float sySq = m[1][0] * m[1][0] + m[1][1] * m[1][1] + m[1][2] * m[1][2];
+            const float szSq = m[2][0] * m[2][0] + m[2][1] * m[2][1] + m[2][2] * m[2][2];
+            const float r0r1 = m[0][0] * m[1][0] + m[0][1] * m[1][1] + m[0][2] * m[1][2];
+            const float r0r2 = m[0][0] * m[2][0] + m[0][1] * m[2][1] + m[0][2] * m[2][2];
+            const float r1r2 = m[1][0] * m[2][0] + m[1][1] * m[2][1] + m[1][2] * m[2][2];
+            const float minScale = std::sqrt(std::max(std::min({ sxSq, sySq, szSq }), 0.0f));
+            const float maxScaleSq = std::max({ sxSq, sySq, szSq });
+            const float maxScale = std::sqrt(maxScaleSq);
+            const float shearEps = maxScaleSq * 1e-3f + 1e-6f;
+            const bool isOrthogonal =
+                std::abs(r0r1) <= shearEps &&
+                std::abs(r0r2) <= shearEps &&
+                std::abs(r1r2) <= shearEps;
+            if (isOrthogonal && (maxScale <= minScale * 1.01f)) {
+                instFlags |= kNaniteInstanceFlagUniformScale;
+            }
+        }
+
         // Compute conservative local bounding sphere from primitive AABB
         const DirectX::XMFLOAT3 localCenter{
             prim.posOffset.x + 0.5f * prim.posScale.x,
@@ -914,6 +936,14 @@ bool NaniteScene::BuildNaniteSceneData(
     }
 
     outData.totalInstancedTriangles = baseInstancedTris * static_cast<uint64_t>(gridN) * static_cast<uint64_t>(gridN);
+    uint64_t alphaBlendClusterUpperBound = 0;
+    for (const NaniteInstanceData& inst : outData.instances) {
+        if ((inst.flags & kNaniteInstanceFlagAlphaBlend) != 0u) {
+            alphaBlendClusterUpperBound += outData.primInfos[inst.primitiveIndex].clusterCount;
+        }
+    }
+    outData.maxAlphaBlendClusters = static_cast<uint32_t>(
+        std::min<uint64_t>(alphaBlendClusterUpperBound, std::numeric_limits<uint32_t>::max()));
     outData.boundsCenter = DirectX::XMFLOAT3{
         0.5f * (totalMinWorld.x + totalMaxWorld.x),
         0.5f * (totalMinWorld.y + totalMaxWorld.y),
@@ -994,6 +1024,7 @@ bool NaniteScene::Initialize(
     m_bvhNodeCount = static_cast<uint32_t>(builtData.bvhNodes.size());
     m_maxDagLevels = builtData.maxDagLevels;
     m_maxBvhTreeDepth = builtData.maxBvhTreeDepth;
+    m_maxAlphaBlendClusters = builtData.maxAlphaBlendClusters;
     m_sourceUniqueTriangles = builtData.sourceUniqueTriangles;
     m_totalInstancedTriangles = builtData.totalInstancedTriangles;
 
@@ -1794,6 +1825,7 @@ void NaniteScene::Shutdown(Dx12Context& dx12) {
     m_bvhNodeCount = 0;
     m_maxDagLevels = 1;
     m_maxBvhTreeDepth = 1;
+    m_maxAlphaBlendClusters = 0;
     m_sourceUniqueTriangles = 0;
     m_totalInstancedTriangles = 0;
     m_streamingStats = {};

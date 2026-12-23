@@ -14,6 +14,7 @@
 
 class Camera;
 class Dx12Context;
+class GpuProfiler;
 class NaniteScene;
 
 struct NaniteRenderOptions {
@@ -89,7 +90,8 @@ public:
     void ExecutePhase2Cull(
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
-        const NaniteScene& scene);
+        const NaniteScene& scene,
+        GpuProfiler* profiler = nullptr);
 
     void EndFrame(
         ID3D12GraphicsCommandList10* commandList,
@@ -173,6 +175,7 @@ private:
         ID3D12GraphicsCommandList10* commandList,
         bool toIndirectArg);
 
+    void TransitionAllDrawQueuesToUav(ID3D12GraphicsCommandList10* commandList);
     void TransitionDrawQueuesForPhase(
         ID3D12GraphicsCommandList10* commandList,
         uint32_t phaseIndex,

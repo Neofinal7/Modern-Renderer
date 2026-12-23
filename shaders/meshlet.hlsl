@@ -27,8 +27,9 @@ static const uint MATERIAL_FLAG_SPECULAR_UV1      = 1u << 14;
 static const uint MATERIAL_FLAG_HAS_SPEC_COLOR_MAP = 1u << 15;
 static const uint MATERIAL_FLAG_SPEC_COLOR_UV1    = 1u << 16;
 
-static const uint INSTANCE_FLAG_FLIP_WINDING = 1u << 0;
-static const uint INSTANCE_FLAG_DOUBLE_SIDED = 1u << 1;
+static const uint INSTANCE_FLAG_FLIP_WINDING  = 1u << 0;
+static const uint INSTANCE_FLAG_DOUBLE_SIDED  = 1u << 1;
+static const uint INSTANCE_FLAG_UNIFORM_SCALE = 1u << 2;
 
 // Keep in sync with ViewMode in src/ViewModes.hpp.
 static const uint VIEW_MODE_LIT = 0u;
@@ -169,22 +170,20 @@ float4 UnpackTangent(uint packed) {
 
 bool IsMeshletVisible(GpuMeshletBounds b, InstanceData inst, ConstantBuffer<SceneConstants> scene) {
     const float3 worldCenter = mul(float4(b.center, 1.0f), inst.worldMatrix).xyz;
-    const float3 r0 = inst.worldMatrix[0].xyz;
-    const float3 r1 = inst.worldMatrix[1].xyz;
-    const float3 r2 = inst.worldMatrix[2].xyz;
-    const float sxSq = dot(r0, r0);
-    const float sySq = dot(r1, r1);
-    const float szSq = dot(r2, r2);
-    const float minScale = sqrt(max(min(sxSq, min(sySq, szSq)), 0.0f));
-    const float maxScaleSq = max(sxSq, max(sySq, szSq));
-    const float maxScale = sqrt(maxScaleSq);
-    const float shearEps = maxScaleSq * 1e-3f + 1e-6f;
-    const bool isOrthogonal =
-        abs(dot(r0, r1)) <= shearEps &&
-        abs(dot(r0, r2)) <= shearEps &&
-        abs(dot(r1, r2)) <= shearEps;
-    const float boundScale = isOrthogonal ? maxScale : sqrt(sxSq + sySq + szSq);
-    const float worldRadius = b.radius * boundScale;
+        const float3 r0 = inst.worldMatrix[0].xyz;
+        const float3 r1 = inst.worldMatrix[1].xyz;
+        const float3 r2 = inst.worldMatrix[2].xyz;
+        const float sxSq = dot(r0, r0);
+        const float sySq = dot(r1, r1);
+        const float szSq = dot(r2, r2);
+        const float maxScaleSq = max(sxSq, max(sySq, szSq));
+        const float shearEps = maxScaleSq * 1e-3f + 1e-6f;
+        const bool isOrthogonal =
+            abs(dot(r0, r1)) <= shearEps &&
+            abs(dot(r0, r2)) <= shearEps &&
+            abs(dot(r1, r2)) <= shearEps;
+        const float boundScale = isOrthogonal ? sqrt(maxScaleSq) : sqrt(sxSq + sySq + szSq);
+        const float worldRadius = b.radius * boundScale;
 
     [unroll]
     for (uint i = 0; i < 6; ++i) {
@@ -195,8 +194,9 @@ bool IsMeshletVisible(GpuMeshletBounds b, InstanceData inst, ConstantBuffer<Scen
     }
 
     // Backface cone culling for single-sided, uniformly scaled (non-sheared) instances.
-    const bool isUniformScale = isOrthogonal && (maxScale <= minScale * 1.01f);
-    if ((inst.flags & INSTANCE_FLAG_DOUBLE_SIDED) == 0u && isUniformScale && b.coneCutoff < 1.0f) {
+    if ((inst.flags & INSTANCE_FLAG_DOUBLE_SIDED) == 0u &&
+        (inst.flags & INSTANCE_FLAG_UNIFORM_SCALE) != 0u &&
+        b.coneCutoff < 1.0f) {
         const float3 worldApex = mul(float4(b.coneApex, 1.0f), inst.worldMatrix).xyz;
         const float3 worldAxisRaw = mul(float4(b.coneAxis, 0.0f), inst.normalMatrix).xyz;
         const float axisLenSq = dot(worldAxisRaw, worldAxisRaw);
@@ -319,9 +319,10 @@ void MSMain(
         const uint vertexIndex = meshletVertices[m.vertexOffset + gtid];
         const Vertex v = vertices[vertexIndex];
 
+        const float4x4 mvp = mul(inst.worldMatrix, scene.viewProj);
         const float3 localPos = UnpackPosition(v.posXY, v.posZAndFlags, inst.posOffset, inst.posScale);
         const float3 worldPos = mul(float4(localPos, 1.0f), inst.worldMatrix).xyz;
-        const float4 clipPos = mul(float4(worldPos, 1.0f), scene.viewProj);
+        const float4 clipPos = mul(float4(localPos, 1.0f), mvp);
 
         const float3 localNormal = UnpackNormal(v.packedNormal);
         const float3 worldNormalRaw = mul(float4(localNormal, 0.0f), inst.normalMatrix).xyz;
@@ -717,43 +718,52 @@ float4 PSMain(MeshVertex input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 
     const float toCamLenSq = dot(toCam, toCam);
     const float3 viewDir = (toCamLenSq > 1e-12f) ? (toCam * rsqrt(toCamLenSq)) : float3(0.0f, 0.0f, -1.0f);
     const float ndotv = max(dot(n, viewDir), 1e-4f);
-
-    // Closest representative point on the physical sun disc to reflection vector R
-    const float3 reflDir = reflect(-viewDir, n);
-    const float3 specLightDir = ClosestPointOnSunDisc(reflDir, lightDir, scene.sun.sunAngularRadius);
-    const float3 halfVecSum = viewDir + specLightDir;
-    const float halfVecLenSq = dot(halfVecSum, halfVecSum);
-    const float3 halfVec = (halfVecLenSq > 1e-12f) ? (halfVecSum * rsqrt(halfVecLenSq)) : float3(0.0f, 0.0f, 0.0f);
-
-    const float ndoth = saturate(dot(n, halfVec));
-    const float hdotv = saturate(dot(halfVec, viewDir));
-
-    const float alpha = roughness * roughness;
-    const float alphaSun = 0.5f * sin(scene.sun.sunAngularRadius);
-    const float alphaPrime = sqrt(alpha * alpha + alphaSun * alphaSun);
-    const float specEnergyNorm = (alpha * alpha + alphaSun * alphaSun) / max(alpha * alpha + 2.0f * alphaSun * alphaSun, 1e-10f);
-
-    const float3 F = FresnelSchlick(hdotv, f0, f90);
-    const float NDF = DistributionGGX(ndoth, alphaPrime) * specEnergyNorm;
-    const float V = V_SmithGGXCorrelated(ndotv, ndotl, alpha);
     const float2 dfg = EnvBRDFApprox(roughness, ndotv);
-    const float singleScatterEnergy = max(dfg.x + dfg.y, 1e-4f);
-    const float3 energyCompensation = 1.0f + f0 * (1.0f / singleScatterEnergy - 1.0f);
-    const float3 specular = (NDF * V * F) * energyCompensation;
 
-    // Energy-Preserving Oren-Nayar (EON) rough diffuse using center sunDirection
-    const float3 kD = saturate(1.0f - F);
-    const float3 diffuse = kD * EvaluateEonDiffuse(diffuseBase, roughness, ndotv, ndotl, dot(lightDir, viewDir));
+    // Wave-uniform sun transmittance (frame-constant inputs).
+    float3 sunTransmittance = float3(0.0f, 0.0f, 0.0f);
+    if (WaveIsFirstLane()) {
+        const float observerRadiusKm = GetAtmosphereObserverRadiusKm(scene.cameraPos.y);
+        sunTransmittance = EvaluateSunTransmittance(
+            scene.transmittanceLutSrvIndex,
+            scene.linearClampSamplerIndex,
+            observerRadiusKm,
+            lightDir.y,
+            scene.sun.sunAngularRadius);
+    }
+    sunTransmittance = WaveReadLaneFirst(sunTransmittance);
 
-    const float observerRadiusKm = GetAtmosphereObserverRadiusKm(scene.cameraPos.y);
-    const float3 sunTransmittance = EvaluateSunTransmittance(
-        scene.transmittanceLutSrvIndex,
-        scene.linearClampSamplerIndex,
-        observerRadiusKm,
-        lightDir.y,
-        scene.sun.sunAngularRadius);
-    const float3 sunIlluminance = scene.sun.sunIlluminanceLux * scene.sun.sunColor * sunTransmittance;
-    const float3 directLight = (diffuse + specular) * sunIlluminance * ndotl;
+    float3 directLight = float3(0.0f, 0.0f, 0.0f);
+    if (ndotl > 0.0f) {
+        // Closest representative point on the physical sun disc to reflection vector R
+        const float3 reflDir = reflect(-viewDir, n);
+        const float3 specLightDir = ClosestPointOnSunDisc(reflDir, lightDir, scene.sun.sunAngularRadius);
+        const float3 halfVecSum = viewDir + specLightDir;
+        const float halfVecLenSq = dot(halfVecSum, halfVecSum);
+        const float3 halfVec = (halfVecLenSq > 1e-12f) ? (halfVecSum * rsqrt(halfVecLenSq)) : float3(0.0f, 0.0f, 0.0f);
+
+        const float ndoth = saturate(dot(n, halfVec));
+        const float hdotv = saturate(dot(halfVec, viewDir));
+
+        const float alpha = roughness * roughness;
+        const float alphaSun = 0.5f * sin(scene.sun.sunAngularRadius);
+        const float alphaPrime = sqrt(alpha * alpha + alphaSun * alphaSun);
+        const float specEnergyNorm = (alpha * alpha + alphaSun * alphaSun) / max(alpha * alpha + 2.0f * alphaSun * alphaSun, 1e-10f);
+
+        const float3 F = FresnelSchlick(hdotv, f0, f90);
+        const float NDF = DistributionGGX(ndoth, alphaPrime) * specEnergyNorm;
+        const float V = V_SmithGGXCorrelated(ndotv, ndotl, alpha);
+        const float singleScatterEnergy = max(dfg.x + dfg.y, 1e-4f);
+        const float3 energyCompensation = 1.0f + f0 * (1.0f / singleScatterEnergy - 1.0f);
+        const float3 specular = (NDF * V * F) * energyCompensation;
+
+        // Energy-Preserving Oren-Nayar (EON) rough diffuse using center sunDirection
+        const float3 kD = saturate(1.0f - F);
+        const float3 diffuse = kD * EvaluateEonDiffuse(diffuseBase, roughness, ndotv, ndotl, dot(lightDir, viewDir));
+
+        const float3 sunIlluminance = scene.sun.sunIlluminanceLux * scene.sun.sunColor * sunTransmittance;
+        directLight = (diffuse + specular) * sunIlluminance * ndotl;
+    }
 
     // Physical sky/ground hemisphere ambient scaled with sun elevation (nits)
     const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f);

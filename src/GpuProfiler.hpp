@@ -11,16 +11,23 @@ class Dx12Context;
 struct GpuFrameTimings {
     double frameMs = 0.0;
     double lutMs = 0.0;
+    double clearVisMs = 0.0;
     double cullMs = 0.0;
+    double radixSortMs = 0.0;
     double visRasterMs = 0.0;
     double hzbMs = 0.0;
-    double visShadeMs = 0.0;
+    double swDsvMs = 0.0;
     double vsmMs = 0.0;
+    double visShadeMs = 0.0;
     double meshletsMs = 0.0;
     double skyMs = 0.0;
     double alphaBlendMs = 0.0;
+    double autoExposureMs = 0.0;
+    double bloomMs = 0.0;
+    double tonemapMs = 0.0;
     double postProcessMs = 0.0;
     double overlayMs = 0.0;
+    double copyEndFrameMs = 0.0;
     bool valid = false;
 };
 
@@ -32,16 +39,21 @@ public:
     enum TimestampSlot : uint32_t {
         SlotFrameStart = 0,
         SlotAfterLut,
+        SlotAfterClearVis,
         SlotAfterCull1,
         SlotAfterRaster1,
         SlotAfterHzb1,
         SlotAfterCull2,
+        SlotAfterRadixSort,
         SlotAfterRaster2,
         SlotAfterHzbFinal,
+        SlotAfterSwDsv,
         SlotAfterVsm,
         SlotAfterOpaque,
         SlotAfterSky,
         SlotAfterAlphaBlend,
+        SlotAfterAutoExposure,
+        SlotAfterBloom,
         SlotAfterTonemap,
         SlotAfterOverlay,
         SlotFrameEnd,

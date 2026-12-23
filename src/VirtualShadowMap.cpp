@@ -731,6 +731,41 @@ void VirtualShadowMap::TransitionBuffer(
     buf.access = accessAfter;
 }
 
+void VirtualShadowMap::TransitionBuffers(
+    ID3D12GraphicsCommandList10* commandList,
+    std::initializer_list<BufferTransition> transitions) {
+    D3D12_BUFFER_BARRIER barriers[16]{};
+    UINT32 count = 0;
+    for (const BufferTransition& t : transitions) {
+        if (!t.buffer || !t.buffer->allocation || count >= 16u) {
+            continue;
+        }
+        GpuBuffer& buf = *t.buffer;
+        if (!t.forceBarrier && buf.sync == t.syncAfter && buf.access == t.accessAfter) {
+            continue;
+        }
+        barriers[count++] = D3D12_BUFFER_BARRIER{
+            .SyncBefore = buf.sync,
+            .SyncAfter = t.syncAfter,
+            .AccessBefore = buf.access,
+            .AccessAfter = t.accessAfter,
+            .pResource = buf.allocation->GetResource(),
+            .Offset = 0,
+            .Size = UINT64_MAX,
+        };
+        buf.sync = t.syncAfter;
+        buf.access = t.accessAfter;
+    }
+    if (count > 0) {
+        const D3D12_BARRIER_GROUP group{
+            .Type = D3D12_BARRIER_TYPE_BUFFER,
+            .NumBarriers = count,
+            .pBufferBarriers = barriers,
+        };
+        commandList->Barrier(1, &group);
+    }
+}
+
 void VirtualShadowMap::TransitionPhysicalPool(
     ID3D12GraphicsCommandList10* commandList,
     D3D12_BARRIER_LAYOUT layoutAfter,
@@ -906,16 +941,20 @@ void VirtualShadowMap::Execute(
     };
 
     // 1. Clear counters & level dirty flags
-    TransitionBuffer(commandList, m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_levelDirtyFlagsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+    TransitionBuffers(commandList, {
+        { &m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_levelDirtyFlagsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+    });
     commandList->SetPipelineState(m_clearCountersPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
     commandList->Dispatch(1, 1, 1);
 
     // 2. Cache shift from previous page table
-    TransitionBuffer(commandList, prevPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
-    TransitionBuffer(commandList, currPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_physMetaBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+    TransitionBuffers(commandList, {
+        { &prevPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, false },
+        { &currPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_physMetaBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+    });
     commandList->SetPipelineState(m_cacheShiftPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
     commandList->Dispatch(kPagesPerAxis / 8u, kPagesPerAxis / 8u, kClipmapLevels);
@@ -927,55 +966,67 @@ void VirtualShadowMap::Execute(
     commandList->Dispatch((m_screenWidth + 7u) / 8u, (m_screenHeight + 7u) / 8u, 1);
 
     // 4. Build free & evict lists
-    TransitionBuffer(commandList, currPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_physMetaBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_freeListBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_evictListBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+    TransitionBuffers(commandList, {
+        { &currPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_physMetaBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_freeListBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_evictListBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+    });
     commandList->SetPipelineState(m_buildFreeListPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
     commandList->Dispatch(kMaxPhysicalPages / 64u, 1, 1);
 
     // 5. Assign physical pages to requested unallocated virtual pages
-    TransitionBuffer(commandList, m_freeListBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_evictListBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_dirtyPagesBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+    TransitionBuffers(commandList, {
+        { &m_freeListBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_evictListBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_dirtyPagesBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+    });
     commandList->SetPipelineState(m_assignPagesPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
     commandList->Dispatch(kTotalVirtualPages / 64u, 1, 1);
 
     // 6. Build indirect dispatch args for clearing dirty pages
-    TransitionBuffer(commandList, m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_indirectArgsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+    TransitionBuffers(commandList, {
+        { &m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_indirectArgsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+    });
     commandList->SetPipelineState(m_buildClearIndPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
     commandList->Dispatch(1, 1, 1);
 
     // 7. Clear dirty 128x128 physical pages to Reverse-Z 0.0f
-    TransitionBuffer(commandList, m_indirectArgsBuffer, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
-    TransitionBuffer(commandList, m_dirtyPagesBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+    TransitionBuffers(commandList, {
+        { &m_indirectArgsBuffer, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, false },
+        { &m_dirtyPagesBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+    });
     TransitionPhysicalPool(commandList, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
     commandList->SetPipelineState(m_clearDirtyPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
     commandList->ExecuteIndirect(m_dispatchCmdSig.Get(), 1, m_indirectArgsBuffer.allocation->GetResource(), 0, nullptr, 0);
 
     // 8. Build compact dirty-page bitmask per row/level
-    TransitionBuffer(commandList, currPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_dirtyRowMasksBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_levelDirtyFlagsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+    TransitionBuffers(commandList, {
+        { &currPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_dirtyRowMasksBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_levelDirtyFlagsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+    });
     commandList->SetPipelineState(m_buildDirtyMaskPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
     commandList->Dispatch(1, 1, 1);
 
     // 9. GPU-driven Nanite shadow culling against dirty page masks
-    TransitionBuffer(commandList, m_dirtyRowMasksBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
-    TransitionBuffer(commandList, m_levelDirtyFlagsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
-    TransitionBuffer(commandList, m_bvhQueueA, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_bvhQueueB, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_candidateGroups, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_opaqueDrawQueue, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_alphaMaskDrawQueue, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+    TransitionBuffers(commandList, {
+        { &m_dirtyRowMasksBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, false },
+        { &m_levelDirtyFlagsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, false },
+        { &m_bvhQueueA, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_bvhQueueB, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_candidateGroups, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_opaqueDrawQueue, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_alphaMaskDrawQueue, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+    });
 
     VsmCullRootConstants cullRc{
         .vsmCbvIndex = m_currentCbvIndex,
@@ -1007,18 +1058,22 @@ void VirtualShadowMap::Execute(
     const uint32_t maxDepth = std::max(1u, scene.GetMaxBvhTreeDepth());
     for (uint32_t level = 0; level < maxDepth; ++level) {
         const bool srcIsB = (level & 1u) != 0u;
-        TransitionBuffer(commandList, m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-        TransitionBuffer(commandList, m_indirectArgsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+        TransitionBuffers(commandList, {
+            { &m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+            { &m_indirectArgsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        });
         cullRc.srcQueueUavIndex = srcIsB ? 2u : 1u; // reset opposite counter
         cullRc.auxIndex = m_indirectArgsBuffer.uavIndex;
         commandList->SetPipelineState(m_buildIndirectPso.Get());
         commandList->SetComputeRoot32BitConstants(0, 16, &cullRc, 0);
         commandList->Dispatch(1, 1, 1);
 
-        TransitionBuffer(commandList, m_indirectArgsBuffer, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
-        TransitionBuffer(commandList, m_bvhQueueA, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-        TransitionBuffer(commandList, m_bvhQueueB, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-        TransitionBuffer(commandList, m_candidateGroups, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+        TransitionBuffers(commandList, {
+            { &m_indirectArgsBuffer, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, false },
+            { &m_bvhQueueA, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+            { &m_bvhQueueB, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+            { &m_candidateGroups, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        });
         cullRc.srcQueueUavIndex = srcIsB ? m_bvhQueueB.uavIndex : m_bvhQueueA.uavIndex;
         cullRc.dstQueueUavIndex = srcIsB ? m_bvhQueueA.uavIndex : m_bvhQueueB.uavIndex;
         cullRc.auxIndex = srcIsB ? 1u : 0u;
@@ -1029,33 +1084,41 @@ void VirtualShadowMap::Execute(
     }
 
     // Build GroupCut indirect args & execute DAG cut
-    TransitionBuffer(commandList, m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_indirectArgsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+    TransitionBuffers(commandList, {
+        { &m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_indirectArgsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+    });
     cullRc.srcQueueUavIndex = 0u;
     cullRc.auxIndex = m_indirectArgsBuffer.uavIndex;
     commandList->SetPipelineState(m_buildIndirectPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &cullRc, 0);
     commandList->Dispatch(1, 1, 1);
 
-    TransitionBuffer(commandList, m_indirectArgsBuffer, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
-    TransitionBuffer(commandList, m_candidateGroups, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+    TransitionBuffers(commandList, {
+        { &m_indirectArgsBuffer, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, false },
+        { &m_candidateGroups, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+    });
     commandList->SetPipelineState(m_groupCutPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &cullRc, 0);
     commandList->ExecuteIndirect(m_dispatchCmdSig.Get(), 1, m_indirectArgsBuffer.allocation->GetResource(), 3u * 12u, nullptr, 0);
 
     // Build DispatchMesh indirect args for opaque & alpha-mask raster passes
-    TransitionBuffer(commandList, m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    TransitionBuffer(commandList, m_indirectArgsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+    TransitionBuffers(commandList, {
+        { &m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_indirectArgsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+    });
     commandList->SetPipelineState(m_buildIndirectPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &cullRc, 0);
     commandList->Dispatch(1, 1, 1);
 
     // 10. UAV-only HW Mesh Shader rasterization into dirty physical pages
-    TransitionBuffer(commandList, m_indirectArgsBuffer, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
-    TransitionBuffer(commandList, m_countersBuffer, D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
-    TransitionBuffer(commandList, m_opaqueDrawQueue, D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
-    TransitionBuffer(commandList, m_alphaMaskDrawQueue, D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
-    TransitionBuffer(commandList, currPT, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+    TransitionBuffers(commandList, {
+        { &m_indirectArgsBuffer, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, false },
+        { &m_countersBuffer, D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, false },
+        { &m_opaqueDrawQueue, D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, false },
+        { &m_alphaMaskDrawQueue, D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, false },
+        { &currPT, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, false },
+    });
     TransitionPhysicalPool(commandList, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
 
     const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(kVirtualSize), static_cast<float>(kVirtualSize), 0.0f, 1.0f };

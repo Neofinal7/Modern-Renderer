@@ -1,6 +1,7 @@
 #include "HdrPipeline.hpp"
 
 #include "Dx12Context.hpp"
+#include "GpuProfiler.hpp"
 
 #include <d3dx12.h>
 
@@ -369,6 +370,7 @@ bool HdrPipeline::CreateAutoExposureResources(Dx12Context& dx12) {
     m_exposureAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
     m_exposureReadbackHasCopied = false;
     m_exposureResetPending = true;
+    m_pendingExposureCopySlot = UINT32_MAX;
     m_exposureReadbackValid.fill(false);
     m_lastExposureTelemetry = {};
     return true;
@@ -401,6 +403,7 @@ void HdrPipeline::ReleaseAutoExposureResources(Dx12Context& dx12) {
     m_exposureAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
     m_exposureReadbackHasCopied = false;
     m_exposureResetPending = true;
+    m_pendingExposureCopySlot = UINT32_MAX;
     m_exposureReadbackValid.fill(false);
     m_lastExposureTelemetry = {};
 }
@@ -906,7 +909,8 @@ void HdrPipeline::ExecuteTonemap(
     const HdrPostProcessSettings& settings,
     uint32_t linearClampSamplerIndex,
     float baseEv100,
-    uint32_t frameSlot) {
+    uint32_t frameSlot,
+    GpuProfiler* profiler) {
     const bool ldrFromUndefined = (m_ldrLayout == D3D12_BARRIER_LAYOUT_UNDEFINED);
     const D3D12_TEXTURE_BARRIER preComputeBarriers[2] = {
         {
@@ -960,6 +964,11 @@ void HdrPipeline::ExecuteTonemap(
     commandList->SetComputeRootSignature(rootSignature);
 
     if (bypassTonemap) {
+        if (profiler) {
+            profiler->Timestamp(commandList, GpuProfiler::SlotAfterAutoExposure);
+            profiler->Timestamp(commandList, GpuProfiler::SlotAfterBloom);
+        }
+        m_pendingExposureCopySlot = UINT32_MAX;
         m_exposureResetPending = true;
         const TonemapRootConstants bypassRc{
             .hdrSrvIndex = m_hdrSrvIndex,
@@ -1052,7 +1061,7 @@ void HdrPipeline::ExecuteTonemap(
 
     commandList->SetPipelineState(m_exposureHistogramPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &aeRc, 0);
-    commandList->Dispatch((m_width + 15u) / 16u, (m_height + 15u) / 16u, 1);
+    commandList->Dispatch((m_width + 31u) / 32u, (m_height + 31u) / 32u, 1);
 
     const D3D12_BUFFER_BARRIER preAdaptBarriers[2] = {
         {
@@ -1086,80 +1095,31 @@ void HdrPipeline::ExecuteTonemap(
     commandList->Dispatch(1, 1, 1);
     m_exposureResetPending = false;
 
-    // Copy exposure state to readback buffer slot for CPU telemetry, then expose as SRV.
-    const bool copyTelemetry = (m_exposureReadbackAllocation != nullptr && frameSlot < kExposureReadbackSlots);
-    if (copyTelemetry) {
-        const D3D12_BUFFER_BARRIER preCopyBufBarriers[2] = {
-            {
-                .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                .SyncAfter = D3D12_BARRIER_SYNC_COPY,
-                .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                .AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                .pResource = m_exposureAllocation->GetResource(),
-                .Offset = 0,
-                .Size = UINT64_MAX,
-            },
-            {
-                .SyncBefore = m_exposureReadbackHasCopied ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_NONE,
-                .SyncAfter = D3D12_BARRIER_SYNC_COPY,
-                .AccessBefore = m_exposureReadbackHasCopied ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_NO_ACCESS,
-                .AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST,
-                .pResource = m_exposureReadbackAllocation->GetResource(),
-                .Offset = 0,
-                .Size = UINT64_MAX,
-            },
-        };
-        const D3D12_BARRIER_GROUP preCopyBufGroup{
-            .Type = D3D12_BARRIER_TYPE_BUFFER,
-            .NumBarriers = 2,
-            .pBufferBarriers = preCopyBufBarriers,
-        };
-        commandList->Barrier(1, &preCopyBufGroup);
-
-        commandList->CopyBufferRegion(
-            m_exposureReadbackAllocation->GetResource(),
-            static_cast<UINT64>(frameSlot) * sizeof(GpuExposureState),
-            m_exposureAllocation->GetResource(),
-            0,
-            sizeof(GpuExposureState));
-
-        m_exposureReadbackHasCopied = true;
-        m_exposureReadbackValid[frameSlot] = true;
-
-        const D3D12_BUFFER_BARRIER toExposureSrv{
-            .SyncBefore = D3D12_BARRIER_SYNC_COPY,
-            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            .AccessBefore = D3D12_BARRIER_ACCESS_COPY_SOURCE,
-            .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-            .pResource = m_exposureAllocation->GetResource(),
-            .Offset = 0,
-            .Size = UINT64_MAX,
-        };
-        const D3D12_BARRIER_GROUP toExposureSrvGroup{
-            .Type = D3D12_BARRIER_TYPE_BUFFER,
-            .NumBarriers = 1,
-            .pBufferBarriers = &toExposureSrv,
-        };
-        commandList->Barrier(1, &toExposureSrvGroup);
-    } else {
-        const D3D12_BUFFER_BARRIER toExposureSrv{
-            .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-            .pResource = m_exposureAllocation->GetResource(),
-            .Offset = 0,
-            .Size = UINT64_MAX,
-        };
-        const D3D12_BARRIER_GROUP toExposureSrvGroup{
-            .Type = D3D12_BARRIER_TYPE_BUFFER,
-            .NumBarriers = 1,
-            .pBufferBarriers = &toExposureSrv,
-        };
-        commandList->Barrier(1, &toExposureSrvGroup);
-    }
+    // Defer exposure telemetry readback copy to CopyLdrToBackBuffer to avoid a mid-pass COMPUTE->COPY->COMPUTE stall.
+    m_pendingExposureCopySlot = (m_exposureReadbackAllocation != nullptr && frameSlot < kExposureReadbackSlots)
+        ? frameSlot
+        : UINT32_MAX;
+    const D3D12_BUFFER_BARRIER toExposureSrv{
+        .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        .pResource = m_exposureAllocation->GetResource(),
+        .Offset = 0,
+        .Size = UINT64_MAX,
+    };
+    const D3D12_BARRIER_GROUP toExposureSrvGroup{
+        .Type = D3D12_BARRIER_TYPE_BUFFER,
+        .NumBarriers = 1,
+        .pBufferBarriers = &toExposureSrv,
+    };
+    commandList->Barrier(1, &toExposureSrvGroup);
     m_exposureSync = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
     m_exposureAccess = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+
+    if (profiler) {
+        profiler->Timestamp(commandList, GpuProfiler::SlotAfterAutoExposure);
+    }
 
     // -------------------------------------------------------------------------
     // 2. Energy-Conserving Multi-Mip Compute Bloom (Jimenez 2014 + Karis)
@@ -1168,6 +1128,30 @@ void HdrPipeline::ExecuteTonemap(
     const bool runBloom = settings.bloomEnabled && settings.bloomIntensity > 0.0f &&
         m_bloomMipCount > 0u && m_bloomDownAllocation && m_bloomUpAllocation;
     if (runBloom) {
+        // Batch all bloom downsample mip transitions to UAV in a single Barrier call.
+        {
+            D3D12_TEXTURE_BARRIER downUavBarriers[kMaxBloomMips]{};
+            for (uint32_t m = 0; m < m_bloomMipCount; ++m) {
+                const bool fromUndefined = (m_bloomDownLayouts[m] == D3D12_BARRIER_LAYOUT_UNDEFINED);
+                downUavBarriers[m] = MakeSubresourceBarrier(
+                    m_bloomDownAllocation->GetResource(),
+                    m,
+                    fromUndefined ? D3D12_BARRIER_SYNC_NONE : D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    fromUndefined ? D3D12_BARRIER_ACCESS_NO_ACCESS : D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    m_bloomDownLayouts[m],
+                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
+                m_bloomDownLayouts[m] = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
+            }
+            const D3D12_BARRIER_GROUP downUavGroup{
+                .Type = D3D12_BARRIER_TYPE_TEXTURE,
+                .NumBarriers = m_bloomMipCount,
+                .pTextureBarriers = downUavBarriers,
+            };
+            commandList->Barrier(1, &downUavGroup);
+        }
+
         commandList->SetPipelineState(m_bloomDownsamplePso.Get());
 
         for (uint32_t m = 0; m < m_bloomMipCount; ++m) {
@@ -1176,24 +1160,6 @@ void HdrPipeline::ExecuteTonemap(
             const uint32_t srcH = (m == 0u) ? m_height : m_bloomMipHeights[m - 1u];
             const uint32_t dstW = m_bloomMipWidths[m];
             const uint32_t dstH = m_bloomMipHeights[m];
-
-            const bool fromUndefined = (m_bloomDownLayouts[m] == D3D12_BARRIER_LAYOUT_UNDEFINED);
-            const D3D12_TEXTURE_BARRIER toUav = MakeSubresourceBarrier(
-                m_bloomDownAllocation->GetResource(),
-                m,
-                fromUndefined ? D3D12_BARRIER_SYNC_NONE : D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                fromUndefined ? D3D12_BARRIER_ACCESS_NO_ACCESS : D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                m_bloomDownLayouts[m],
-                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
-            const D3D12_BARRIER_GROUP toUavGroup{
-                .Type = D3D12_BARRIER_TYPE_TEXTURE,
-                .NumBarriers = 1,
-                .pTextureBarriers = &toUav,
-            };
-            commandList->Barrier(1, &toUavGroup);
-            m_bloomDownLayouts[m] = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
 
             const HdrBloomRootConstants bloomRc{
                 .srcSrvIndex = srcSrv,
@@ -1233,6 +1199,31 @@ void HdrPipeline::ExecuteTonemap(
         }
 
         if (m_bloomMipCount >= 2u) {
+            // Batch all bloom upsample mip transitions to UAV in a single Barrier call.
+            {
+                const uint32_t upMipCount = m_bloomMipCount - 1u;
+                D3D12_TEXTURE_BARRIER upUavBarriers[kMaxBloomMips]{};
+                for (uint32_t mip = 0; mip < upMipCount; ++mip) {
+                    const bool fromUndefined = (m_bloomUpLayouts[mip] == D3D12_BARRIER_LAYOUT_UNDEFINED);
+                    upUavBarriers[mip] = MakeSubresourceBarrier(
+                        m_bloomUpAllocation->GetResource(),
+                        mip,
+                        fromUndefined ? D3D12_BARRIER_SYNC_NONE : D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        fromUndefined ? D3D12_BARRIER_ACCESS_NO_ACCESS : D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        m_bloomUpLayouts[mip],
+                        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
+                    m_bloomUpLayouts[mip] = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
+                }
+                const D3D12_BARRIER_GROUP upUavGroup{
+                    .Type = D3D12_BARRIER_TYPE_TEXTURE,
+                    .NumBarriers = upMipCount,
+                    .pTextureBarriers = upUavBarriers,
+                };
+                commandList->Barrier(1, &upUavGroup);
+            }
+
             commandList->SetPipelineState(m_bloomUpsamplePso.Get());
 
             for (int32_t m = static_cast<int32_t>(m_bloomMipCount) - 2; m >= 0; --m) {
@@ -1245,24 +1236,6 @@ void HdrPipeline::ExecuteTonemap(
                 const uint32_t srcH = m_bloomMipHeights[mip + 1u];
                 const uint32_t dstW = m_bloomMipWidths[mip];
                 const uint32_t dstH = m_bloomMipHeights[mip];
-
-                const bool fromUndefined = (m_bloomUpLayouts[mip] == D3D12_BARRIER_LAYOUT_UNDEFINED);
-                const D3D12_TEXTURE_BARRIER toUav = MakeSubresourceBarrier(
-                    m_bloomUpAllocation->GetResource(),
-                    mip,
-                    fromUndefined ? D3D12_BARRIER_SYNC_NONE : D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    fromUndefined ? D3D12_BARRIER_ACCESS_NO_ACCESS : D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    m_bloomUpLayouts[mip],
-                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
-                const D3D12_BARRIER_GROUP toUavGroup{
-                    .Type = D3D12_BARRIER_TYPE_TEXTURE,
-                    .NumBarriers = 1,
-                    .pTextureBarriers = &toUav,
-                };
-                commandList->Barrier(1, &toUavGroup);
-                m_bloomUpLayouts[mip] = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
 
                 const HdrBloomRootConstants bloomRc{
                     .srcSrvIndex = srcLowSrv,
@@ -1304,6 +1277,10 @@ void HdrPipeline::ExecuteTonemap(
         } else {
             bloomSrvIndex = m_bloomDownSrvIndices[0];
         }
+    }
+
+    if (profiler) {
+        profiler->Timestamp(commandList, GpuProfiler::SlotAfterBloom);
     }
 
     // -------------------------------------------------------------------------
@@ -1372,15 +1349,59 @@ void HdrPipeline::CopyLdrToBackBuffer(
             .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
         },
     };
-    const D3D12_BARRIER_GROUP preCopyGroup{
-        .Type = D3D12_BARRIER_TYPE_TEXTURE,
-        .NumBarriers = 2,
-        .pTextureBarriers = preCopyBarriers,
+    const uint32_t copySlot = m_pendingExposureCopySlot;
+    const bool copyExposureTelemetry =
+        copySlot < kExposureReadbackSlots && m_exposureAllocation != nullptr && m_exposureReadbackAllocation != nullptr;
+
+    const D3D12_BUFFER_BARRIER expCopyBufBarriers[2] = {
+        {
+            .SyncBefore = m_exposureSync,
+            .SyncAfter = D3D12_BARRIER_SYNC_COPY,
+            .AccessBefore = m_exposureAccess,
+            .AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            .pResource = m_exposureAllocation ? m_exposureAllocation->GetResource() : nullptr,
+            .Offset = 0,
+            .Size = UINT64_MAX,
+        },
+        {
+            .SyncBefore = m_exposureReadbackHasCopied ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_NONE,
+            .SyncAfter = D3D12_BARRIER_SYNC_COPY,
+            .AccessBefore = m_exposureReadbackHasCopied ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_NO_ACCESS,
+            .AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST,
+            .pResource = m_exposureReadbackAllocation ? m_exposureReadbackAllocation->GetResource() : nullptr,
+            .Offset = 0,
+            .Size = UINT64_MAX,
+        },
     };
-    commandList->Barrier(1, &preCopyGroup);
+    const D3D12_BARRIER_GROUP preCopyGroups[2] = {
+        {
+            .Type = D3D12_BARRIER_TYPE_TEXTURE,
+            .NumBarriers = 2,
+            .pTextureBarriers = preCopyBarriers,
+        },
+        {
+            .Type = D3D12_BARRIER_TYPE_BUFFER,
+            .NumBarriers = 2,
+            .pBufferBarriers = expCopyBufBarriers,
+        },
+    };
+    commandList->Barrier(copyExposureTelemetry ? 2u : 1u, preCopyGroups);
     m_ldrLayout = D3D12_BARRIER_LAYOUT_COPY_SOURCE;
 
     commandList->CopyResource(backBuffer, m_ldrAllocation->GetResource());
+    if (copyExposureTelemetry) {
+        commandList->CopyBufferRegion(
+            m_exposureReadbackAllocation->GetResource(),
+            static_cast<UINT64>(copySlot) * sizeof(GpuExposureState),
+            m_exposureAllocation->GetResource(),
+            0,
+            sizeof(GpuExposureState));
+        m_exposureSync = D3D12_BARRIER_SYNC_COPY;
+        m_exposureAccess = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+        m_exposureReadbackHasCopied = true;
+        m_exposureReadbackValid[copySlot] = true;
+        m_pendingExposureCopySlot = UINT32_MAX;
+    }
 
     const D3D12_TEXTURE_BARRIER toPresentBarrier{
         .SyncBefore = D3D12_BARRIER_SYNC_COPY,

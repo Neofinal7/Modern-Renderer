@@ -48,9 +48,10 @@ enum MaterialFlags : uint32_t {
 };
 
 enum InstanceFlags : uint32_t {
-    kInstanceFlagNone        = 0u,
-    kInstanceFlagFlipWinding = 1u << 0,
-    kInstanceFlagDoubleSided = 1u << 1,
+    kInstanceFlagNone         = 0u,
+    kInstanceFlagFlipWinding  = 1u << 0,
+    kInstanceFlagDoubleSided  = 1u << 1,
+    kInstanceFlagUniformScale = 1u << 2,
 };
 
 struct MaterialData {

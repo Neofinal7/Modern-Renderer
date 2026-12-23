@@ -34,6 +34,7 @@ class NaniteRadixSort final {
 public:
     static constexpr uint32_t kBlockSize = 256u;
     static constexpr uint32_t kRadixBuckets = 256u;
+    static constexpr uint32_t kFastSortMaxCount = 1024u;
 
     NaniteRadixSort() = default;
     ~NaniteRadixSort();
@@ -58,7 +59,8 @@ public:
         ID3D12Resource* blendQueueResource,
         uint32_t visibleClustersSrvIndex,
         uint32_t clustersSrvIndex,
-        uint32_t instancesSrvIndex);
+        uint32_t instancesSrvIndex,
+        uint32_t maxAlphaBlendClusters = UINT32_MAX);
 
 private:
     struct GpuBuffer {
@@ -77,6 +79,7 @@ private:
     GpuBuffer m_indirectArgs;
 
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildArgsPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_singleBlockSortPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildKeysPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_histogramPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_scanBucketsPso;

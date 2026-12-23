@@ -99,20 +99,26 @@ void HwVisMS(
     }
 
     if (gtid < vertCount) {
+        const float4x4 mvp = mul(inst.worldMatrix, fc.viewProj);
         const uint pageVertIdx = LoadClusterLocalVertexIndex(
             pagePool, physPage, fc.pageSizeBytes, cl.pageVertIdxByteOffset, gtid);
-        const Vertex v = LoadPageVertex(pagePool, physPage, fc.pageSizeBytes, pageVertIdx);
-        const float3 localPos = UnpackPosition(v.posXY, v.posZAndFlags, inst.posOffset, inst.posScale);
-        const float4 worldPos = mul(float4(localPos, 1.0f), inst.worldMatrix);
-        const float4 clipPos = mul(worldPos, fc.viewProj);
-
+#ifdef ALPHA_MASK
+        uint2 posPacked;
+        float2 uv0;
+        float2 uv1;
+        LoadPageVertexPosAndUvs(pagePool, physPage, fc.pageSizeBytes, pageVertIdx, posPacked, uv0, uv1);
+        const float3 localPos = UnpackPosition(posPacked.x, posPacked.y, inst.posOffset, inst.posScale);
+        const float4 clipPos = mul(float4(localPos, 1.0f), mvp);
+        outVerts[gtid].uv0 = uv0;
+        outVerts[gtid].uv1 = uv1;
+        outVerts[gtid].matIdx = inst.materialIndex;
+#else
+        const uint2 posPacked = LoadPageVertexPositionPacked(pagePool, physPage, fc.pageSizeBytes, pageVertIdx);
+        const float3 localPos = UnpackPosition(posPacked.x, posPacked.y, inst.posOffset, inst.posScale);
+        const float4 clipPos = mul(float4(localPos, 1.0f), mvp);
+#endif
         s_clipPos[gtid] = clipPos;
         outVerts[gtid].position = clipPos;
-#ifdef ALPHA_MASK
-        outVerts[gtid].uv0 = v.uv0;
-        outVerts[gtid].uv1 = v.uv1;
-        outVerts[gtid].matIdx = inst.materialIndex;
-#endif
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -211,12 +217,12 @@ void SwRasterOpaqueCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID) {
     const uint triCount = min((cl.countsAndDepth >> 8u) & 0xFFu, NANITE_MAX_TRIS_PER_CLUSTER);
 
     if (gtid < vertCount) {
+        const float4x4 mvp = mul(inst.worldMatrix, fc.viewProj);
         const uint pageVertIdx = LoadClusterLocalVertexIndex(
             pagePool, physPage, fc.pageSizeBytes, cl.pageVertIdxByteOffset, gtid);
-        const Vertex v = LoadPageVertex(pagePool, physPage, fc.pageSizeBytes, pageVertIdx);
-        const float3 localPos = UnpackPosition(v.posXY, v.posZAndFlags, inst.posOffset, inst.posScale);
-        const float4 worldPos = mul(float4(localPos, 1.0f), inst.worldMatrix);
-        const float4 clipPos = mul(worldPos, fc.viewProj);
+        const uint2 posPacked = LoadPageVertexPositionPacked(pagePool, physPage, fc.pageSizeBytes, pageVertIdx);
+        const float3 localPos = UnpackPosition(posPacked.x, posPacked.y, inst.posOffset, inst.posScale);
+        const float4 clipPos = mul(float4(localPos, 1.0f), mvp);
 
         const float invW = rcp(max(clipPos.w, 1e-6f));
         const float3 ndc = clipPos.xyz * invW;
@@ -276,6 +282,63 @@ void SwRasterOpaqueCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID) {
     const int2 d01 = f1 - f0;
     const int2 d12 = f2 - f1;
     const int2 d20 = f0 - f2;
+    const int maxDelta = max(max(abs(d01.x), abs(d01.y)), max(max(abs(d12.x), abs(d12.y)), max(abs(d20.x), abs(d20.y))));
+
+    Texture2D<float> hwDepthTex = ResourceDescriptorHeap[hwDepthSrvIndex];
+    RWTexture2D<uint64_t> swVisUav = ResourceDescriptorHeap[swVisUavIndex];
+    const uint swVisId = (2u << 30u) | ((visSlot + 1u) << 7u) | gtid;
+
+    // Fast native 32-bit integer edge equations when |edge| <= 64 px (16384 subpixels);
+    // max |twiceArea| and |rowC| <= 2 * 16384^2 = 5.36e8 << INT32_MAX (2.14e9).
+    if (maxDelta <= 16384 && (maxPx - minPx) <= 64 && (maxPy - minPy) <= 64) {
+        const int twiceArea32 = d01.x * (f2.y - f0.y) - d01.y * (f2.x - f0.x);
+        if (twiceArea32 <= 0) {
+            return;
+        }
+        const int bias0 = ((d12.y < 0) || (d12.y == 0 && d12.x > 0)) ? 0 : 1;
+        const int bias1 = ((d20.y < 0) || (d20.y == 0 && d20.x > 0)) ? 0 : 1;
+        const int bias2 = ((d01.y < 0) || (d01.y == 0 && d01.x > 0)) ? 0 : 1;
+
+        const int stepX0 = -d12.y * 256;
+        const int stepX1 = -d20.y * 256;
+        const int stepX2 = -d01.y * 256;
+        const int stepY0 =  d12.x * 256;
+        const int stepY1 =  d20.x * 256;
+        const int stepY2 =  d01.x * 256;
+
+        int rowC0 = d12.x * (minPy * 256 - f1.y) - d12.y * (minPx * 256 - f1.x);
+        int rowC1 = d20.x * (minPy * 256 - f2.y) - d20.y * (minPx * 256 - f2.x);
+        int rowC2 = d01.x * (minPy * 256 - f0.y) - d01.y * (minPx * 256 - f0.x);
+
+        const float invArea = rcp((float)twiceArea32);
+        const float dz1 = (v1.z - v0.z) * invArea;
+        const float dz2 = (v2.z - v0.z) * invArea;
+
+        for (int py = minPy; py <= maxPy; ++py) {
+            int c0 = rowC0;
+            int c1 = rowC1;
+            int c2 = rowC2;
+            for (int px = minPx; px <= maxPx; ++px) {
+                if (c0 >= bias0 && c1 >= bias1 && c2 >= bias2) {
+                    const float z = saturate(v0.z + (float)c1 * dz1 + (float)c2 * dz2);
+                    const float hwZ = hwDepthTex.Load(int3(px, py, 0));
+                    if (z > hwZ) {
+                        const uint64_t packed = ((uint64_t)asuint(z) << 32u) | (uint64_t)swVisId;
+                        uint64_t prevVal = (uint64_t)0;
+                        InterlockedMax(swVisUav[uint2(px, py)], packed, prevVal);
+                    }
+                }
+                c0 += stepX0;
+                c1 += stepX1;
+                c2 += stepX2;
+            }
+            rowC0 += stepY0;
+            rowC1 += stepY1;
+            rowC2 += stepY2;
+        }
+        return;
+    }
+
     const int64_t twiceAreaFx =
         (int64_t)d01.x * (int64_t)(f2.y - f0.y) -
         (int64_t)d01.y * (int64_t)(f2.x - f0.x);
@@ -302,10 +365,6 @@ void SwRasterOpaqueCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID) {
     const float invArea = rcp((float)twiceAreaFx);
     const float dz1 = (v1.z - v0.z) * invArea;
     const float dz2 = (v2.z - v0.z) * invArea;
-
-    Texture2D<float> hwDepthTex = ResourceDescriptorHeap[hwDepthSrvIndex];
-    RWTexture2D<uint64_t> swVisUav = ResourceDescriptorHeap[swVisUavIndex];
-    const uint swVisId = (2u << 30u) | ((visSlot + 1u) << 7u) | gtid;
 
     for (int py = minPy; py <= maxPy; ++py) {
         int64_t c0 = rowC0;

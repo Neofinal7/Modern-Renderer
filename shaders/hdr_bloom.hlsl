@@ -44,7 +44,7 @@ void BloomDownsampleCS(uint3 dtid : SV_DispatchThreadID) {
     const float2 uv = (float2(dtid.xy) + 0.5f) / float2(dstWidth, dstHeight);
     const float2 texel = 1.0f / float2(srcWidth, srcHeight);
 
-    // Jimenez 2014 13-tap filter footprint
+    // Jimenez 2014 13-tap filter footprint (direct hardware-bilinear L1 texture cache fetches).
     float3 a = srcTex.SampleLevel(linearClamp, uv + float2(-2.0f,  2.0f) * texel, 0.0f).rgb;
     float3 b = srcTex.SampleLevel(linearClamp, uv + float2( 0.0f,  2.0f) * texel, 0.0f).rgb;
     float3 c = srcTex.SampleLevel(linearClamp, uv + float2( 2.0f,  2.0f) * texel, 0.0f).rgb;
@@ -66,9 +66,13 @@ void BloomDownsampleCS(uint3 dtid : SV_DispatchThreadID) {
     if (isFirstMip != 0u) {
         float exposureMult = 1.0f;
         if (exposureSrvIndex != 0xFFFFFFFFu) {
-            StructuredBuffer<GpuExposureState> exposureBuf = ResourceDescriptorHeap[exposureSrvIndex];
-            exposureMult = exposureBuf[0].exposureMultiplier;
+            if (WaveIsFirstLane()) {
+                StructuredBuffer<GpuExposureState> exposureBuf = ResourceDescriptorHeap[exposureSrvIndex];
+                exposureMult = exposureBuf[0].exposureMultiplier;
+            }
+            exposureMult = WaveReadLaneFirst(exposureMult);
         }
+
         a = SanitizeAndClampFirefly(a, exposureMult, fireflyMax);
         b = SanitizeAndClampFirefly(b, exposureMult, fireflyMax);
         c = SanitizeAndClampFirefly(c, exposureMult, fireflyMax);
@@ -120,7 +124,6 @@ void BloomUpsampleCS(uint3 dtid : SV_DispatchThreadID) {
     const float2 uv = (float2(dtid.xy) + 0.5f) / float2(dstWidth, dstHeight);
     const float2 r = float2(filterRadius, filterRadius) / float2(srcWidth, srcHeight);
 
-    // 9-tap Jimenez tent filter (1, 2, 1 / 2, 4, 2 / 1, 2, 1) / 16
     const float3 a = srcLow.SampleLevel(linearClamp, uv + float2(-r.x,  r.y), 0.0f).rgb;
     const float3 b = srcLow.SampleLevel(linearClamp, uv + float2( 0.0f,  r.y), 0.0f).rgb;
     const float3 c = srcLow.SampleLevel(linearClamp, uv + float2( r.x,  r.y), 0.0f).rgb;

@@ -71,18 +71,23 @@ void VsmRasterMS(
     }
 
     if (gtid < vertCount) {
+        const float4x4 mvp = mul(inst.worldMatrix, vsm.clipmaps[level].viewProj);
         const uint pageVertIdx = LoadClusterLocalVertexIndex(
             pagePool, physPage, vsm.pageSizeBytes, cl.pageVertIdxByteOffset, gtid);
-        const Vertex v = LoadPageVertex(pagePool, physPage, vsm.pageSizeBytes, pageVertIdx);
-        const float3 localPos = UnpackPosition(v.posXY, v.posZAndFlags, inst.posOffset, inst.posScale);
-        const float4 worldPos = mul(float4(localPos, 1.0f), inst.worldMatrix);
-        const float4 clipPos = mul(worldPos, vsm.clipmaps[level].viewProj);
-
-        outVerts[gtid].position = clipPos;
 #ifdef ALPHA_MASK
-        outVerts[gtid].uv0 = v.uv0;
-        outVerts[gtid].uv1 = v.uv1;
+        uint2 posPacked;
+        float2 uv0;
+        float2 uv1;
+        LoadPageVertexPosAndUvs(pagePool, physPage, vsm.pageSizeBytes, pageVertIdx, posPacked, uv0, uv1);
+        const float3 localPos = UnpackPosition(posPacked.x, posPacked.y, inst.posOffset, inst.posScale);
+        outVerts[gtid].position = mul(float4(localPos, 1.0f), mvp);
+        outVerts[gtid].uv0 = uv0;
+        outVerts[gtid].uv1 = uv1;
         outVerts[gtid].matIdx = inst.materialIndex;
+#else
+        const uint2 posPacked = LoadPageVertexPositionPacked(pagePool, physPage, vsm.pageSizeBytes, pageVertIdx);
+        const float3 localPos = UnpackPosition(posPacked.x, posPacked.y, inst.posOffset, inst.posScale);
+        outVerts[gtid].position = mul(float4(localPos, 1.0f), mvp);
 #endif
     }
 

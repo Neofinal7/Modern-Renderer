@@ -37,15 +37,23 @@ void PerfBenchmark::Configure(bool enabled, uint32_t warmupFrames) noexcept {
     m_frameMs.clear();
     m_cpuMs.clear();
     m_sumLutMs = 0.0;
+    m_sumClearVisMs = 0.0;
     m_sumCullMs = 0.0;
+    m_sumRadixSortMs = 0.0;
     m_sumVisRasterMs = 0.0;
     m_sumHzbMs = 0.0;
+    m_sumSwDsvMs = 0.0;
+    m_sumVsmMs = 0.0;
     m_sumVisShadeMs = 0.0;
     m_sumMeshletsMs = 0.0;
     m_sumSkyMs = 0.0;
     m_sumAlphaBlendMs = 0.0;
+    m_sumAutoExposureMs = 0.0;
+    m_sumBloomMs = 0.0;
+    m_sumTonemapMs = 0.0;
     m_sumPostProcessMs = 0.0;
     m_sumOverlayMs = 0.0;
+    m_sumCopyEndFrameMs = 0.0;
 }
 
 void PerfBenchmark::RecordFrame(const GpuFrameTimings& gpuTimings, float cpuFrameMs) {
@@ -62,15 +70,23 @@ void PerfBenchmark::RecordFrame(const GpuFrameTimings& gpuTimings, float cpuFram
     m_cpuMs.push_back(static_cast<double>(cpuFrameMs));
 
     m_sumLutMs += gpuTimings.lutMs;
+    m_sumClearVisMs += gpuTimings.clearVisMs;
     m_sumCullMs += gpuTimings.cullMs;
+    m_sumRadixSortMs += gpuTimings.radixSortMs;
     m_sumVisRasterMs += gpuTimings.visRasterMs;
     m_sumHzbMs += gpuTimings.hzbMs;
+    m_sumSwDsvMs += gpuTimings.swDsvMs;
+    m_sumVsmMs += gpuTimings.vsmMs;
     m_sumVisShadeMs += gpuTimings.visShadeMs;
     m_sumMeshletsMs += gpuTimings.meshletsMs;
     m_sumSkyMs += gpuTimings.skyMs;
     m_sumAlphaBlendMs += gpuTimings.alphaBlendMs;
+    m_sumAutoExposureMs += gpuTimings.autoExposureMs;
+    m_sumBloomMs += gpuTimings.bloomMs;
+    m_sumTonemapMs += gpuTimings.tonemapMs;
     m_sumPostProcessMs += gpuTimings.postProcessMs;
     m_sumOverlayMs += gpuTimings.overlayMs;
+    m_sumCopyEndFrameMs += gpuTimings.copyEndFrameMs;
 }
 
 void PerfBenchmark::PrintReport(const PerfSceneSummary& summary) const {
@@ -90,10 +106,13 @@ void PerfBenchmark::PrintReport(const PerfSceneSummary& summary) const {
         static_cast<int>(summary.sceneName.size()), summary.sceneName.data(),
         static_cast<unsigned long long>(summary.sourceTriangles),
         summary.instanceCount);
-    std::fprintf(stdout, "Settings: Cull=%s | HZB=%s | SW=%s | Err<=%.2fpx | Warmup=%u | Samples=%zu\n",
+    std::fprintf(stdout, "Settings: Cull=%s | HZB=%s | SW=%s | Shadows=%s | Bloom=%s | AutoExp=%s | Err<=%.2fpx | Warmup=%u | Samples=%zu\n",
         summary.cullingEnabled ? "On" : "Off",
         summary.hzbEnabled ? "On" : "Off",
         summary.swRasterEnabled ? "On" : "Off",
+        summary.shadowsEnabled ? "On" : "Off",
+        summary.bloomEnabled ? "On" : "Off",
+        summary.autoExposureEnabled ? "On" : "Off",
         summary.errorThresholdPx,
         m_warmupFrames,
         n);
@@ -111,6 +130,16 @@ void PerfBenchmark::PrintReport(const PerfSceneSummary& summary) const {
             summary.culledHzb);
     }
 
+    if (summary.shadowsEnabled && summary.vsmStatsValid) {
+        std::fprintf(stdout,
+            "VSM: ReqPages=%u | CachedHits=%u | DirtyPages=%u | ShadowClusters(Opaque:%u Mask:%u)\n",
+            summary.vsmRequestedPages,
+            summary.vsmCachedHits,
+            summary.vsmDirtyPages,
+            summary.vsmOpaqueClusters,
+            summary.vsmMaskClusters);
+    }
+
     if (n == 0) {
         std::fprintf(stdout, "No valid GPU timestamp samples collected (seen=%u, warmup=%u).\n",
             m_seenFrames, m_warmupFrames);
@@ -124,21 +153,50 @@ void PerfBenchmark::PrintReport(const PerfSceneSummary& summary) const {
     const double gpuFps = (gpuStats.avg > 1e-6) ? (1000.0 / gpuStats.avg) : 0.0;
     const double cpuFps = (cpuStats.avg > 1e-6) ? (1000.0 / cpuStats.avg) : 0.0;
 
+    const double lutMs = m_sumLutMs * invN;
+    const double clearVisMs = m_sumClearVisMs * invN;
+    const double cullMs = m_sumCullMs * invN;
+    const double radixSortMs = m_sumRadixSortMs * invN;
+    const double visRasterMs = m_sumVisRasterMs * invN;
+    const double hzbMs = m_sumHzbMs * invN;
+    const double swDsvMs = m_sumSwDsvMs * invN;
+    const double vsmMs = m_sumVsmMs * invN;
+    const double visShadeMs = m_sumVisShadeMs * invN;
+    const double geomTotalMs = m_sumMeshletsMs * invN;
+    const double skyMs = m_sumSkyMs * invN;
+    const double alphaBlendMs = m_sumAlphaBlendMs * invN;
+    const double autoExposureMs = m_sumAutoExposureMs * invN;
+    const double bloomMs = m_sumBloomMs * invN;
+    const double tonemapMs = m_sumTonemapMs * invN;
+    const double postTotalMs = m_sumPostProcessMs * invN;
+    const double overlayMs = m_sumOverlayMs * invN;
+    const double copyEndFrameMs = m_sumCopyEndFrameMs * invN;
+    const double passSumMs = lutMs + geomTotalMs + skyMs + alphaBlendMs + postTotalMs + overlayMs + copyEndFrameMs;
+
     std::fprintf(stdout, "GPU Frame (ms): avg=%.4f  min=%.4f  p95=%.4f  max=%.4f  (%.1f GPU FPS)\n",
         gpuStats.avg, gpuStats.min, gpuStats.p95, gpuStats.max, gpuFps);
     std::fprintf(stdout, "CPU Frame (ms): avg=%.4f  min=%.4f  p95=%.4f  max=%.4f  (%.1f CPU FPS)\n",
         cpuStats.avg, cpuStats.min, cpuStats.p95, cpuStats.max, cpuFps);
     std::fprintf(stdout, "GPU Pass Breakdown (avg ms):\n");
-    std::fprintf(stdout, "  LUT:            %.4f ms\n", m_sumLutMs * invN);
-    std::fprintf(stdout, "  Cull (2-Phase): %.4f ms\n", m_sumCullMs * invN);
-    std::fprintf(stdout, "  VisRaster:      %.4f ms\n", m_sumVisRasterMs * invN);
-    std::fprintf(stdout, "  HZB Build:      %.4f ms\n", m_sumHzbMs * invN);
-    std::fprintf(stdout, "  Opaque/Shade:   %.4f ms\n", m_sumVisShadeMs * invN);
-    std::fprintf(stdout, "  Geometry Total: %.4f ms\n", m_sumMeshletsMs * invN);
-    std::fprintf(stdout, "  Sky:            %.4f ms\n", m_sumSkyMs * invN);
-    std::fprintf(stdout, "  AlphaBlend:     %.4f ms\n", m_sumAlphaBlendMs * invN);
-    std::fprintf(stdout, "  Tonemap:        %.4f ms\n", m_sumPostProcessMs * invN);
-    std::fprintf(stdout, "  Overlay:        %.4f ms\n", m_sumOverlayMs * invN);
+    std::fprintf(stdout, "  LUT:            %.4f ms\n", lutMs);
+    std::fprintf(stdout, "  ClearVis:       %.4f ms\n", clearVisMs);
+    std::fprintf(stdout, "  Cull (2-Phase): %.4f ms\n", cullMs);
+    std::fprintf(stdout, "  RadixSort:      %.4f ms\n", radixSortMs);
+    std::fprintf(stdout, "  VisRaster:      %.4f ms\n", visRasterMs);
+    std::fprintf(stdout, "  HZB Build:      %.4f ms\n", hzbMs);
+    std::fprintf(stdout, "  SwDepth->DSV:   %.4f ms\n", swDsvMs);
+    std::fprintf(stdout, "  VSM:            %.4f ms\n", vsmMs);
+    std::fprintf(stdout, "  Opaque/Shade:   %.4f ms\n", visShadeMs);
+    std::fprintf(stdout, "  Geometry Total: %.4f ms\n", geomTotalMs);
+    std::fprintf(stdout, "  Sky:            %.4f ms\n", skyMs);
+    std::fprintf(stdout, "  AlphaBlend:     %.4f ms\n", alphaBlendMs);
+    std::fprintf(stdout, "  AutoExposure:   %.4f ms\n", autoExposureMs);
+    std::fprintf(stdout, "  Bloom:          %.4f ms\n", bloomMs);
+    std::fprintf(stdout, "  Tonemap:        %.4f ms\n", tonemapMs);
+    std::fprintf(stdout, "  PostProc Total: %.4f ms\n", postTotalMs);
+    std::fprintf(stdout, "  Overlay:        %.4f ms\n", overlayMs);
+    std::fprintf(stdout, "  Copy/EndFrame:  %.4f ms\n", copyEndFrameMs);
+    std::fprintf(stdout, "  Pass Sum:       %.4f ms\n", passSumMs);
     std::fprintf(stdout, "=== END PERF REPORT ===\n");
     std::fflush(stdout);
 }

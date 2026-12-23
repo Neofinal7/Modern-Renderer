@@ -74,100 +74,57 @@ float EvaluateAlphaTest(
     return alpha;
 }
 
-float4 EvaluateNanitePbrSurface(
-    SceneConstants scene,
-    MaterialData mat,
-    uint materialIndex,
-    float3 worldPos,
-    float3 worldNormal,
-    float4 worldTangent,
+float4 SampleMaterialTextureScalar(
+    uint texIdx,
+    uint samplerIdx,
     float2 uv0,
     float2 uv0Ddx,
     float2 uv0Ddy,
     float2 uv1,
     float2 uv1Ddx,
     float2 uv1Ddy,
+    bool useUv1)
+{
+    const float2 uv = useUv1 ? uv1 : uv0;
+    const float2 duvx = useUv1 ? uv1Ddx : uv0Ddx;
+    const float2 duvy = useUv1 ? uv1Ddy : uv0Ddy;
+    Texture2D<float4> tex = ResourceDescriptorHeap[texIdx];
+    SamplerState samp = SamplerDescriptorHeap[samplerIdx];
+    return tex.SampleGrad(samp, uv, duvx, duvy);
+}
+
+float3 ComputeWaveUniformSunTransmittance(SceneConstants scene, float3 lightDir) {
+    float3 sunTransmittance = float3(0.0f, 0.0f, 0.0f);
+    if (WaveIsFirstLane()) {
+        const float observerRadiusKm = GetAtmosphereObserverRadiusKm(scene.cameraPos.y);
+        sunTransmittance = EvaluateSunTransmittance(
+            scene.transmittanceLutSrvIndex,
+            scene.linearClampSamplerIndex,
+            observerRadiusKm,
+            lightDir.y,
+            scene.sun.sunAngularRadius);
+    }
+    return WaveReadLaneFirst(sunTransmittance);
+}
+
+float4 EvaluateNanitePbrShading(
+    SceneConstants scene,
+    MaterialData mat,
+    float4 baseSample,
+    float2 normalSample,
+    float4 roughMetalSample,
+    float3 emissiveSample,
+    float  specWeightSample,
+    float3 specColorSample,
+    float3 worldPos,
+    float3 worldNormal,
+    float4 worldTangent,
     bool isFrontFace,
     uint clusterId,
-    uint clusterDepth,
-    uint pageId,
-    uint rasterMode, // 0=HW Opaque, 1=HW AlphaMask, 2=SW Opaque, 3=AlphaBlend
-    float reverseZDepth,
     uint viewMode,
-    float2 screenPx)
+    float2 screenPx,
+    float3 sunTransmittance)
 {
-    if (viewMode == VIEW_MODE_MATERIAL_ID) {
-        return float4(HashColor(materialIndex), 1.0f);
-    }
-    if (viewMode == VIEW_MODE_VSM_DEBUG) {
-        return float4(EvaluateVsmDebugColor(scene, worldPos), 1.0f);
-    }
-    if (viewMode == VIEW_MODE_DEPTH) {
-        const float visDepth = pow(saturate(reverseZDepth), 0.35f);
-        return float4(visDepth.xxx, 1.0f);
-    }
-    if (viewMode == VIEW_MODE_LOD_LEVEL) {
-        return float4(HeatMapColor(float(clusterDepth) / 7.0f), 1.0f);
-    }
-    if (viewMode == VIEW_MODE_RASTERIZER_MODE) {
-        if (rasterMode == 0u) return float4(0.10f, 0.85f, 0.35f, 1.0f); // HW Opaque: Green
-        if (rasterMode == 1u) return float4(0.95f, 0.78f, 0.12f, 1.0f); // HW AlphaMask: Gold
-        if (rasterMode == 2u) return float4(0.95f, 0.18f, 0.58f, 1.0f); // SW Compute: Magenta
-        return float4(0.15f, 0.65f, 0.98f, 1.0f);                       // AlphaBlend: Sky Blue
-    }
-    if (viewMode == VIEW_MODE_GROUP_RESIDENCY) {
-        return float4(HashColor(pageId + 17u), 1.0f);
-    }
-    if (viewMode == VIEW_MODE_UV0) {
-        const float2 checker = floor(uv0 * 16.0f);
-        const float pat = fmod(abs(checker.x + checker.y), 2.0f);
-        return float4(lerp(float3(0.18f, 0.22f, 0.28f), float3(frac(uv0.x), frac(uv0.y), 0.85f), 0.7f + 0.3f * pat), 1.0f);
-    }
-
-    float4 baseSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
-    float2 normalSample = float2(0.5f, 0.5f);
-    float4 roughMetalSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
-    float3 emissiveSample = float3(1.0f, 1.0f, 1.0f);
-    float specWeightSample = 1.0f;
-    float3 specColorSample = float3(1.0f, 1.0f, 1.0f);
-
-    if ((mat.flags & MATERIAL_FLAG_HAS_ALBEDO_MAP) != 0u) {
-        baseSample = SampleMaterialTextureUniform(
-            mat.albedoTexIdx, mat.albedoSamplerIdx,
-            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
-            (mat.flags & MATERIAL_FLAG_ALBEDO_UV1) != 0u);
-    }
-    if ((mat.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u) {
-        normalSample = SampleMaterialTextureUniform(
-            mat.normalTexIdx, mat.normalSamplerIdx,
-            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
-            (mat.flags & MATERIAL_FLAG_NORMAL_UV1) != 0u).xy;
-    }
-    if ((mat.flags & MATERIAL_FLAG_HAS_ROUGH_METAL) != 0u) {
-        roughMetalSample = SampleMaterialTextureUniform(
-            mat.roughnessMetalTexIdx, mat.roughnessMetalSamplerIdx,
-            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
-            (mat.flags & MATERIAL_FLAG_ROUGH_METAL_UV1) != 0u);
-    }
-    if ((mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
-        emissiveSample = SampleMaterialTextureUniform(
-            mat.emissiveTexIdx, mat.emissiveSamplerIdx,
-            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
-            (mat.flags & MATERIAL_FLAG_EMISSIVE_UV1) != 0u).rgb;
-    }
-    if ((mat.flags & MATERIAL_FLAG_HAS_SPECULAR_MAP) != 0u) {
-        specWeightSample = SampleMaterialTextureUniform(
-            mat.specularTexIdx, mat.specularSamplerIdx,
-            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
-            (mat.flags & MATERIAL_FLAG_SPECULAR_UV1) != 0u).a;
-    }
-    if ((mat.flags & MATERIAL_FLAG_HAS_SPEC_COLOR_MAP) != 0u) {
-        specColorSample = SampleMaterialTextureUniform(
-            mat.specularColorTexIdx, mat.specularColorSamplerIdx,
-            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
-            (mat.flags & MATERIAL_FLAG_SPEC_COLOR_UV1) != 0u).rgb;
-    }
-
     const float4 albedo = float4(mat.baseColorFactor.rgb * baseSample.rgb, mat.baseColorFactor.a * baseSample.a);
     if (viewMode == VIEW_MODE_ALBEDO) {
         return float4(saturate(albedo.rgb), 1.0f);
@@ -250,42 +207,40 @@ float4 EvaluateNanitePbrSurface(
     const float toCamLenSq = dot(toCam, toCam);
     const float3 viewDir = (toCamLenSq > 1e-12f) ? (toCam * rsqrt(toCamLenSq)) : float3(0.0f, 0.0f, -1.0f);
     const float ndotv = max(dot(n, viewDir), 1e-4f);
-
-    const float3 reflDir = reflect(-viewDir, n);
-    const float3 specLightDir = ClosestPointOnSunDisc(reflDir, lightDir, scene.sun.sunAngularRadius);
-    const float3 halfVecSum = viewDir + specLightDir;
-    const float halfVecLenSq = dot(halfVecSum, halfVecSum);
-    const float3 halfVec = (halfVecLenSq > 1e-12f) ? (halfVecSum * rsqrt(halfVecLenSq)) : float3(0.0f, 0.0f, 0.0f);
-
-    const float ndoth = saturate(dot(n, halfVec));
-    const float hdotv = saturate(dot(halfVec, viewDir));
-
-    const float alpha = roughness * roughness;
-    const float alphaSun = 0.5f * sin(scene.sun.sunAngularRadius);
-    const float alphaPrime = sqrt(alpha * alpha + alphaSun * alphaSun);
-    const float specEnergyNorm = (alpha * alpha + alphaSun * alphaSun) / max(alpha * alpha + 2.0f * alphaSun * alphaSun, 1e-10f);
-
-    const float3 F = FresnelSchlick(hdotv, f0, f90);
-    const float NDF = DistributionGGX(ndoth, alphaPrime) * specEnergyNorm;
-    const float V = V_SmithGGXCorrelated(ndotv, ndotl, alpha);
     const float2 dfg = EnvBRDFApprox(roughness, ndotv);
-    const float singleScatterEnergy = max(dfg.x + dfg.y, 1e-4f);
-    const float3 energyCompensation = 1.0f + f0 * (1.0f / singleScatterEnergy - 1.0f);
-    const float3 specular = (NDF * V * F) * energyCompensation;
 
-    const float3 kD = saturate(1.0f - F);
-    const float3 diffuse = kD * EvaluateEonDiffuse(diffuseBase, roughness, ndotv, ndotl, dot(lightDir, viewDir));
+    // Exact zero-work early-out when back-lit (ndotl <= 0) or fully shadowed (sunShadow <= 0).
+    float3 directLight = float3(0.0f, 0.0f, 0.0f);
+    if (ndotl > 0.0f) {
+        const float sunShadow = EvaluateVsmSunShadow(scene, worldPos, geoNormal, screenPx);
+        if (sunShadow > 0.0f) {
+            const float3 reflDir = reflect(-viewDir, n);
+            const float3 specLightDir = ClosestPointOnSunDisc(reflDir, lightDir, scene.sun.sunAngularRadius);
+            const float3 halfVecSum = viewDir + specLightDir;
+            const float halfVecLenSq = dot(halfVecSum, halfVecSum);
+            const float3 halfVec = (halfVecLenSq > 1e-12f) ? (halfVecSum * rsqrt(halfVecLenSq)) : float3(0.0f, 0.0f, 0.0f);
 
-    const float observerRadiusKm = GetAtmosphereObserverRadiusKm(scene.cameraPos.y);
-    const float3 sunTransmittance = EvaluateSunTransmittance(
-        scene.transmittanceLutSrvIndex,
-        scene.linearClampSamplerIndex,
-        observerRadiusKm,
-        lightDir.y,
-        scene.sun.sunAngularRadius);
-    const float3 sunIlluminance = scene.sun.sunIlluminanceLux * scene.sun.sunColor * sunTransmittance;
-    const float sunShadow = EvaluateVsmSunShadow(scene, worldPos, geoNormal, screenPx);
-    const float3 directLight = (diffuse + specular) * sunIlluminance * ndotl * sunShadow;
+            const float ndoth = saturate(dot(n, halfVec));
+            const float hdotv = saturate(dot(halfVec, viewDir));
+
+            const float alpha = roughness * roughness;
+            const float alphaSun = 0.5f * sin(scene.sun.sunAngularRadius);
+            const float alphaPrime = sqrt(alpha * alpha + alphaSun * alphaSun);
+            const float specEnergyNorm = (alpha * alpha + alphaSun * alphaSun) / max(alpha * alpha + 2.0f * alphaSun * alphaSun, 1e-10f);
+
+            const float3 F = FresnelSchlick(hdotv, f0, f90);
+            const float NDF = DistributionGGX(ndoth, alphaPrime) * specEnergyNorm;
+            const float V = V_SmithGGXCorrelated(ndotv, ndotl, alpha);
+            const float singleScatterEnergy = max(dfg.x + dfg.y, 1e-4f);
+            const float3 energyCompensation = 1.0f + f0 * (1.0f / singleScatterEnergy - 1.0f);
+            const float3 specular = (NDF * V * F) * energyCompensation;
+
+            const float3 kD = saturate(1.0f - F);
+            const float3 diffuse = kD * EvaluateEonDiffuse(diffuseBase, roughness, ndotv, ndotl, dot(lightDir, viewDir));
+            const float3 sunIlluminance = scene.sun.sunIlluminanceLux * scene.sun.sunColor * sunTransmittance;
+            directLight = (diffuse + specular) * sunIlluminance * ndotl * sunShadow;
+        }
+    }
 
     const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f);
     const float3 groundAmbientNits = float3(1600.0f, 1800.0f, 2000.0f) * sunHeightFactor;
@@ -301,4 +256,186 @@ float4 EvaluateNanitePbrSurface(
 
     const float3 litColor = (directLight + ambient + emissive) * scene.preExposure;
     return float4(min(max(litColor, 0.0f), kFp16SafeMax), albedo.a);
+}
+
+// Scalarized path for VisShadeCS: call inside wave-scalarized `if (matIdx == firstMat)` so
+// MaterialData and texture handles are wave-uniform and only float4 shaded stays live across loop iterations.
+float4 EvaluateNanitePbrSurfaceScalar(
+    SceneConstants scene,
+    MaterialData mat,
+    float3 worldPos,
+    float3 worldNormal,
+    float4 worldTangent,
+    float2 uv0,
+    float2 uv0Ddx,
+    float2 uv0Ddy,
+    float2 uv1,
+    float2 uv1Ddx,
+    float2 uv1Ddy,
+    bool isFrontFace,
+    uint clusterId,
+    uint viewMode,
+    float2 screenPx,
+    float3 sunTransmittance)
+{
+    const bool isLitMode = (viewMode == VIEW_MODE_LIT);
+    const bool needAlbedo = isLitMode || (viewMode == VIEW_MODE_ALBEDO);
+    const bool needNormal = isLitMode || (viewMode == VIEW_MODE_LIGHTING_ONLY) ||
+        (viewMode == VIEW_MODE_WORLD_NORMALS) || (viewMode == VIEW_MODE_MESHLET_COLORS);
+    const bool isMatLit = (mat.flags & MATERIAL_FLAG_UNLIT) == 0u;
+
+    float4 baseSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if (needAlbedo && (mat.flags & MATERIAL_FLAG_HAS_ALBEDO_MAP) != 0u) {
+        baseSample = SampleMaterialTextureScalar(
+            mat.albedoTexIdx, mat.albedoSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_ALBEDO_UV1) != 0u);
+    }
+
+    float2 normalSample = float2(0.5f, 0.5f);
+    if (needNormal && (mat.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u) {
+        normalSample = SampleMaterialTextureScalar(
+            mat.normalTexIdx, mat.normalSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_NORMAL_UV1) != 0u).xy;
+    }
+
+    float3 emissiveSample = float3(1.0f, 1.0f, 1.0f);
+    if (isLitMode && (mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
+        emissiveSample = SampleMaterialTextureScalar(
+            mat.emissiveTexIdx, mat.emissiveSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_EMISSIVE_UV1) != 0u).rgb;
+    }
+
+    float4 roughMetalSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    float specWeightSample = 1.0f;
+    float3 specColorSample = float3(1.0f, 1.0f, 1.0f);
+    if (isLitMode && isMatLit) {
+        if ((mat.flags & MATERIAL_FLAG_HAS_ROUGH_METAL) != 0u) {
+            roughMetalSample = SampleMaterialTextureScalar(
+                mat.roughnessMetalTexIdx, mat.roughnessMetalSamplerIdx,
+                uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+                (mat.flags & MATERIAL_FLAG_ROUGH_METAL_UV1) != 0u);
+        }
+        if ((mat.flags & MATERIAL_FLAG_HAS_SPECULAR_MAP) != 0u) {
+            specWeightSample = SampleMaterialTextureScalar(
+                mat.specularTexIdx, mat.specularSamplerIdx,
+                uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+                (mat.flags & MATERIAL_FLAG_SPECULAR_UV1) != 0u).a;
+        }
+        if ((mat.flags & MATERIAL_FLAG_HAS_SPEC_COLOR_MAP) != 0u) {
+            specColorSample = SampleMaterialTextureScalar(
+                mat.specularColorTexIdx, mat.specularColorSamplerIdx,
+                uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+                (mat.flags & MATERIAL_FLAG_SPEC_COLOR_UV1) != 0u).rgb;
+        }
+    }
+
+    return EvaluateNanitePbrShading(
+        scene, mat,
+        baseSample, normalSample, roughMetalSample, emissiveSample, specWeightSample, specColorSample,
+        worldPos, worldNormal, worldTangent, isFrontFace, clusterId, viewMode, screenPx, sunTransmittance);
+}
+
+float4 EvaluateNanitePbrSurface(
+    SceneConstants scene,
+    MaterialData mat,
+    uint materialIndex,
+    float3 worldPos,
+    float3 worldNormal,
+    float4 worldTangent,
+    float2 uv0,
+    float2 uv0Ddx,
+    float2 uv0Ddy,
+    float2 uv1,
+    float2 uv1Ddx,
+    float2 uv1Ddy,
+    bool isFrontFace,
+    uint clusterId,
+    uint clusterDepth,
+    uint pageId,
+    uint rasterMode, // 0=HW Opaque, 1=HW AlphaMask, 2=SW Opaque, 3=AlphaBlend
+    float reverseZDepth,
+    uint viewMode,
+    float2 screenPx)
+{
+    if (viewMode == VIEW_MODE_MATERIAL_ID) {
+        return float4(HashColor(materialIndex), 1.0f);
+    }
+    if (viewMode == VIEW_MODE_VSM_DEBUG) {
+        return float4(EvaluateVsmDebugColor(scene, worldPos), 1.0f);
+    }
+    if (viewMode == VIEW_MODE_DEPTH) {
+        const float visDepth = pow(saturate(reverseZDepth), 0.35f);
+        return float4(visDepth.xxx, 1.0f);
+    }
+    if (viewMode == VIEW_MODE_LOD_LEVEL) {
+        return float4(HeatMapColor(float(clusterDepth) / 7.0f), 1.0f);
+    }
+    if (viewMode == VIEW_MODE_RASTERIZER_MODE) {
+        if (rasterMode == 0u) return float4(0.10f, 0.85f, 0.35f, 1.0f); // HW Opaque: Green
+        if (rasterMode == 1u) return float4(0.95f, 0.78f, 0.12f, 1.0f); // HW AlphaMask: Gold
+        if (rasterMode == 2u) return float4(0.95f, 0.18f, 0.58f, 1.0f); // SW Compute: Magenta
+        return float4(0.15f, 0.65f, 0.98f, 1.0f);                       // AlphaBlend: Sky Blue
+    }
+    if (viewMode == VIEW_MODE_GROUP_RESIDENCY) {
+        return float4(HashColor(pageId + 17u), 1.0f);
+    }
+    if (viewMode == VIEW_MODE_UV0) {
+        const float2 checker = floor(uv0 * 16.0f);
+        const float pat = fmod(abs(checker.x + checker.y), 2.0f);
+        return float4(lerp(float3(0.18f, 0.22f, 0.28f), float3(frac(uv0.x), frac(uv0.y), 0.85f), 0.7f + 0.3f * pat), 1.0f);
+    }
+
+    float4 baseSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if ((mat.flags & MATERIAL_FLAG_HAS_ALBEDO_MAP) != 0u) {
+        baseSample = SampleMaterialTextureUniform(
+            mat.albedoTexIdx, mat.albedoSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_ALBEDO_UV1) != 0u);
+    }
+    float2 normalSample = float2(0.5f, 0.5f);
+    if ((mat.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u) {
+        normalSample = SampleMaterialTextureUniform(
+            mat.normalTexIdx, mat.normalSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_NORMAL_UV1) != 0u).xy;
+    }
+    float4 roughMetalSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if ((mat.flags & MATERIAL_FLAG_HAS_ROUGH_METAL) != 0u) {
+        roughMetalSample = SampleMaterialTextureUniform(
+            mat.roughnessMetalTexIdx, mat.roughnessMetalSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_ROUGH_METAL_UV1) != 0u);
+    }
+    float3 emissiveSample = float3(1.0f, 1.0f, 1.0f);
+    if ((mat.flags & MATERIAL_FLAG_HAS_EMISSIVE_MAP) != 0u) {
+        emissiveSample = SampleMaterialTextureUniform(
+            mat.emissiveTexIdx, mat.emissiveSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_EMISSIVE_UV1) != 0u).rgb;
+    }
+    float specWeightSample = 1.0f;
+    if ((mat.flags & MATERIAL_FLAG_HAS_SPECULAR_MAP) != 0u) {
+        specWeightSample = SampleMaterialTextureUniform(
+            mat.specularTexIdx, mat.specularSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_SPECULAR_UV1) != 0u).a;
+    }
+    float3 specColorSample = float3(1.0f, 1.0f, 1.0f);
+    if ((mat.flags & MATERIAL_FLAG_HAS_SPEC_COLOR_MAP) != 0u) {
+        specColorSample = SampleMaterialTextureUniform(
+            mat.specularColorTexIdx, mat.specularColorSamplerIdx,
+            uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+            (mat.flags & MATERIAL_FLAG_SPEC_COLOR_UV1) != 0u).rgb;
+    }
+
+    const float3 lightDir = normalize(scene.sun.sunDirection);
+    const float3 sunTransmittance = ComputeWaveUniformSunTransmittance(scene, lightDir);
+
+    return EvaluateNanitePbrShading(
+        scene, mat,
+        baseSample, normalSample, roughMetalSample, emissiveSample, specWeightSample, specColorSample,
+        worldPos, worldNormal, worldTangent, isFrontFace, clusterId, viewMode, screenPx, sunTransmittance);
 }

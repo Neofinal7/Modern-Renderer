@@ -33,24 +33,43 @@ void ExposureHistogramCS(uint3 dtid : SV_DispatchThreadID, uint gidx : SV_GroupI
     s_hist[gidx] = 0u;
     GroupMemoryBarrierWithGroupSync();
 
-    if (dtid.x < width && dtid.y < height) {
-        Texture2D<float4> hdrTex = ResourceDescriptorHeap[hdrSrvIndex];
-        const float3 rgb = hdrTex.Load(int3(dtid.xy, 0)).rgb;
-        const bool valid = all(isfinite(rgb));
-        const float luma = valid ? Rec709Luminance(max(rgb, 0.0f)) : 0.0f;
+    Texture2D<float4> hdrTex = ResourceDescriptorHeap[hdrSrvIndex];
+    const float minLuma = exp2(minLogLum);
+    const float2 invRes = 1.0f / float2(width, height);
 
-        uint bin = 0u;
-        if (luma >= exp2(minLogLum)) {
-            const float norm = saturate((log2(luma) - minLogLum) * invLogLumRange);
-            bin = clamp(uint(norm * 254.0f + 1.0f), 1u, 255u);
+    [unroll]
+    for (uint dy = 0u; dy < 2u; ++dy) {
+        [unroll]
+        for (uint dx = 0u; dx < 2u; ++dx) {
+            const uint2 px = dtid.xy * 2u + uint2(dx, dy);
+            const bool inBounds = (px.x < width && px.y < height);
+            uint bin = 0u;
+            uint weight = 0u;
+            if (inBounds) {
+                const float3 rgb = hdrTex.Load(int3(px, 0)).rgb;
+                const bool valid = all(isfinite(rgb));
+                const float luma = valid ? Rec709Luminance(max(rgb, 0.0f)) : 0.0f;
+
+                if (luma >= minLuma) {
+                    const float norm = saturate((log2(luma) - minLogLum) * invLogLumRange);
+                    bin = clamp(uint(norm * 254.0f + 1.0f), 1u, 255u);
+                }
+
+                // Center-weighted metering gives the central view area 2x weight.
+                const float2 uv = (float2(px) + 0.5f) * invRes;
+                const float2 d = uv - 0.5f;
+                weight = (dot(d, d) < 0.16f) ? 2u : 1u;
+            }
+
+            if (WaveActiveAllTrue(inBounds) && WaveActiveAllEqual(bin)) {
+                const uint wSum = WaveActiveSum(weight);
+                if (WaveIsFirstLane()) {
+                    InterlockedAdd(s_hist[bin], wSum);
+                }
+            } else if (inBounds) {
+                InterlockedAdd(s_hist[bin], weight);
+            }
         }
-
-        // Center-weighted metering gives the central view area 2x weight.
-        const float2 uv = (float2(dtid.xy) + 0.5f) / float2(width, height);
-        const float2 d = uv - 0.5f;
-        const uint weight = (dot(d, d) < 0.16f) ? 2u : 1u;
-
-        InterlockedAdd(s_hist[bin], weight);
     }
 
     GroupMemoryBarrierWithGroupSync();

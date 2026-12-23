@@ -1125,11 +1125,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             .cullingEnabled = app.cullingEnabled,
             .hzbEnabled = (cli.renderPath == RenderPath::Nanite) && app.enableHzbCull,
             .swRasterEnabled = (cli.renderPath == RenderPath::Nanite) && app.enableSwRaster && app.dx12.GetNanitePipeline().SupportsSwRaster(),
+            .shadowsEnabled = (cli.renderPath == RenderPath::Nanite) && app.enableShadows,
+            .bloomEnabled = app.hdrSettings.bloomEnabled,
+            .autoExposureEnabled = app.hdrSettings.autoExposureEnabled,
             .errorThresholdPx = app.errorThresholdPx,
         };
         if (cli.renderPath == RenderPath::Nanite) {
             const NaniteScene& ns = app.dx12.GetNanitePipeline().GetScene();
             const NaniteCullingStats& cs = app.dx12.GetNanitePipeline().GetCulling().GetLastStats();
+            const VsmStats& vs = app.dx12.GetNanitePipeline().GetVirtualShadowMap().GetLastStats();
             summary.sourceTriangles = ns.GetTotalInstancedTriangles();
             summary.instanceCount = ns.GetInstanceCount();
             if (cs.valid) {
@@ -1141,6 +1145,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
                 summary.blendClusters = cs.alphaBlendClusters;
                 summary.culledFrustumCone = cs.culledFrustumCone;
                 summary.culledHzb = cs.culledHzb;
+            }
+            if (vs.valid) {
+                summary.vsmStatsValid = true;
+                summary.vsmRequestedPages = vs.requestedPages;
+                summary.vsmCachedHits = vs.cachedHits;
+                summary.vsmDirtyPages = vs.dirtyPages;
+                summary.vsmOpaqueClusters = vs.opaqueClusters;
+                summary.vsmMaskClusters = vs.maskClusters;
             }
         } else {
             const MeshletScene& ms = app.dx12.GetMeshletScene();

@@ -46,7 +46,7 @@ void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
     RWTexture2D<float4> hdrOut = ResourceDescriptorHeap[hdrUavIndex];
 
     const uint visId = visIdTex.Load(int3(int2(px), 0));
-    if (visId == 0u) {
+    if (visId == 0u && viewMode != VIEW_MODE_LIT) {
         hdrOut[px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
     if (WaveActiveAllTrue(visId == 0u)) {
@@ -89,6 +89,33 @@ void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
             col = lerp(col, float3(1.0f, 0.35f, 0.05f), 0.65f);
         }
         hdrOut[px] = float4(col, 1.0f);
+        return;
+    }
+
+    // Early-out for non-textured debug view modes before vertex/material fetches where possible.
+    if (viewMode == VIEW_MODE_MATERIAL_ID) {
+        hdrOut[px] = float4(HashColor(inst.materialIndex), 1.0f);
+        return;
+    }
+    if (viewMode == VIEW_MODE_DEPTH) {
+        float revZ = 0.0f;
+        if (depthSrvIndex != 0xFFFFFFFFu) {
+            Texture2D<float> depthTex = ResourceDescriptorHeap[depthSrvIndex];
+            revZ = depthTex.Load(int3(int2(px), 0));
+        }
+        const float visDepth = pow(saturate(revZ), 0.35f);
+        hdrOut[px] = float4(visDepth.xxx, 1.0f);
+        return;
+    }
+    if (viewMode == VIEW_MODE_LOD_LEVEL) {
+        hdrOut[px] = float4(HeatMapColor(float(depth) / 7.0f), 1.0f);
+        return;
+    }
+    if (viewMode == VIEW_MODE_RASTERIZER_MODE) {
+        if (rasterMode == 0u) hdrOut[px] = float4(0.10f, 0.85f, 0.35f, 1.0f);
+        else if (rasterMode == 1u) hdrOut[px] = float4(0.95f, 0.78f, 0.12f, 1.0f);
+        else if (rasterMode == 2u) hdrOut[px] = float4(0.95f, 0.18f, 0.58f, 1.0f);
+        else hdrOut[px] = float4(0.15f, 0.65f, 0.98f, 1.0f);
         return;
     }
 
@@ -174,23 +201,31 @@ void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
     const float3 geomNormal = cross(wp1 - wp0, wp2 - wp0);
     const bool isFrontFace = (dot(geomNormal, worldPos - fc.cameraPos.xyz) <= 0.0f);
 
-    float revZ = 0.0f;
-    if (viewMode == VIEW_MODE_DEPTH && depthSrvIndex != 0xFFFFFFFFu) {
-        Texture2D<float> depthTex = ResourceDescriptorHeap[depthSrvIndex];
-        revZ = depthTex.Load(int3(int2(px), 0));
+    if (viewMode == VIEW_MODE_UV0) {
+        const float2 checker = floor(uv0 * 16.0f);
+        const float pat = fmod(abs(checker.x + checker.y), 2.0f);
+        hdrOut[px] = float4(lerp(float3(0.18f, 0.22f, 0.28f), float3(frac(uv0.x), frac(uv0.y), 0.85f), 0.7f + 0.3f * pat), 1.0f);
+        return;
+    }
+    if (viewMode == VIEW_MODE_VSM_DEBUG) {
+        hdrOut[px] = float4(EvaluateVsmDebugColor(scene, worldPos), 1.0f);
+        return;
     }
 
-    // Wave-scalarize material loads across lanes within each warp
+    // Compute frame-constant sun transmittance once per wave before the material loop.
+    const float3 sunLightDir = normalize(scene.sun.sunDirection);
+    const float3 sunTransmittance = ComputeWaveUniformSunTransmittance(scene, sunLightDir);
+
+    // Wave-scalarize MaterialData loads and bindless texture fetches, keeping only float4 shaded live.
     float4 shaded = float4(0.0f, 0.0f, 0.0f, 1.0f);
     const uint matIdx = inst.materialIndex;
-    for (uint waveIter = 0u; waveIter < 64u; ++waveIter) {
+    for (;;) {
         const uint firstMat = WaveReadLaneFirst(matIdx);
         if (matIdx == firstMat) {
             const MaterialData mat = materials[firstMat];
-            shaded = EvaluateNanitePbrSurface(
+            shaded = EvaluateNanitePbrSurfaceScalar(
                 scene,
                 mat,
-                firstMat,
                 worldPos,
                 worldNormal,
                 worldTangent,
@@ -198,12 +233,9 @@ void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
                 uv1, uv1Ddx, uv1Ddy,
                 isFrontFace,
                 vc.clusterIndex,
-                depth,
-                cl.pageId,
-                rasterMode,
-                revZ,
                 viewMode,
-                float2(px));
+                float2(px),
+                sunTransmittance);
             break;
         }
     }

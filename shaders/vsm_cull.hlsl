@@ -77,6 +77,11 @@ float VsmOrthoErrorPx(float localError, float boundScale, float texelWorldSize) 
 // -----------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
 void VsmInstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
+    RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
+    if (counters[VSM_CTR_DIRTY_PAGES] == 0u) {
+        return;
+    }
+
     ConstantBuffer<VsmFrameConstants> vsm = ResourceDescriptorHeap[vsmCbvIndex];
     const uint instIdx = dtid.x;
     if (instIdx >= vsm.instanceCount) {
@@ -94,7 +99,6 @@ void VsmInstanceCullCS(uint3 dtid : SV_DispatchThreadID) {
     StructuredBuffer<uint> levelDirtyFlags = ResourceDescriptorHeap[levelDirtyFlagsSrvIndex];
     RWStructuredBuffer<VsmCandidateItem> bvhQueueA = ResourceDescriptorHeap[dstQueueUavIndex];
     RWStructuredBuffer<VsmCandidateItem> candidateGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
-    RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[countersUavIndex];
 
     const NanitePrimitiveInfo prim = primInfos[inst.primitiveIndex];
     if (prim.bvhLevelCount == 0u) {
@@ -129,49 +133,67 @@ void VsmBvhTraverseCS(uint3 dtid : SV_DispatchThreadID) {
     const uint dstCtr = srcIsB ? VSM_CTR_BVH_A : VSM_CTR_BVH_B;
 
     const uint count = min(counters[srcCtr], vsm.maxBvhQueue);
-    if (dtid.x >= count) {
-        return;
-    }
+    bool active = (dtid.x < count);
+    bool emitGroup = false;
+    uint childPushMask = 0u;
+    uint instIdx = 0u;
+    uint level = 0u;
+    NaniteBvhNode node = (NaniteBvhNode)0;
 
-    RWStructuredBuffer<VsmCandidateItem> srcQueue = ResourceDescriptorHeap[srcQueueUavIndex];
-    RWStructuredBuffer<VsmCandidateItem> dstQueue = ResourceDescriptorHeap[dstQueueUavIndex];
-    RWStructuredBuffer<VsmCandidateItem> candidateGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
-    StructuredBuffer<NaniteBvhNode> bvhNodes = ResourceDescriptorHeap[bvhNodesSrvIndex];
-    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
-    StructuredBuffer<uint> dirtyRowMasks = ResourceDescriptorHeap[dirtyRowMasksSrvIndex];
-    StructuredBuffer<uint> levelDirtyFlags = ResourceDescriptorHeap[levelDirtyFlagsSrvIndex];
+    if (active) {
+        RWStructuredBuffer<VsmCandidateItem> srcQueue = ResourceDescriptorHeap[srcQueueUavIndex];
+        StructuredBuffer<NaniteBvhNode> bvhNodes = ResourceDescriptorHeap[bvhNodesSrvIndex];
+        StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+        StructuredBuffer<uint> dirtyRowMasks = ResourceDescriptorHeap[dirtyRowMasksSrvIndex];
+        StructuredBuffer<uint> levelDirtyFlags = ResourceDescriptorHeap[levelDirtyFlagsSrvIndex];
 
-    const VsmCandidateItem item = srcQueue[dtid.x];
-    const uint instIdx = item.instAndLevel & 0x00FFFFFFu;
-    const uint level = item.instAndLevel >> 24u;
-    const NaniteInstanceData inst = instances[instIdx];
-    const NaniteBvhNode node = bvhNodes[item.itemIndex];
+        const VsmCandidateItem item = srcQueue[dtid.x];
+        instIdx = item.instAndLevel & 0x00FFFFFFu;
+        level = item.instAndLevel >> 24u;
+        const NaniteInstanceData inst = instances[instIdx];
+        node = bvhNodes[item.itemIndex];
 
-    const float3 worldCenter = mul(float4(node.center, 1.0f), inst.worldMatrix).xyz;
-    const float worldRadius = node.radius * inst.boundScale;
-    if (!VsmSphereOverlapsDirtyPages(vsm, dirtyRowMasks, levelDirtyFlags, level, worldCenter, worldRadius)) {
-        return;
-    }
-
-    const float errPx = VsmOrthoErrorPx(node.error, inst.boundScale, vsm.clipmaps[level].texelWorldSize);
-    if (node.group >= 0) {
-        uint slot;
-        InterlockedAdd(counters[VSM_CTR_CANDIDATE_GROUPS], 1u, slot);
-        if (slot < vsm.maxCandidateGroups) {
-            candidateGroups[slot] = MakeVsmCandidate(uint(node.group), instIdx, level);
-        }
-        return;
-    }
-
-    // Internal node: descend if error exceeds shadow LOD threshold
-    if (errPx > vsm.shadowErrorThresholdPx) {
-        for (uint c = 0u; c < node.childCount; ++c) {
-            uint slot;
-            InterlockedAdd(counters[dstCtr], 1u, slot);
-            if (slot < vsm.maxBvhQueue) {
-                dstQueue[slot] = MakeVsmCandidate(node.childOffset + c, instIdx, level);
+        const float3 worldCenter = mul(float4(node.center, 1.0f), inst.worldMatrix).xyz;
+        const float worldRadius = node.radius * inst.boundScale;
+        if (!VsmSphereOverlapsDirtyPages(vsm, dirtyRowMasks, levelDirtyFlags, level, worldCenter, worldRadius)) {
+            active = false;
+        } else if (node.group >= 0) {
+            emitGroup = true;
+        } else {
+            const float errPx = VsmOrthoErrorPx(node.error, inst.boundScale, vsm.clipmaps[level].texelWorldSize);
+            if (errPx > vsm.shadowErrorThresholdPx) {
+                const uint cc = min(node.childCount, 32u);
+                childPushMask = (cc == 32u) ? 0xFFFFFFFFu : ((1u << cc) - 1u);
             }
         }
+    }
+
+    const uint grpCount = WaveActiveCountBits(emitGroup);
+    uint grpBase = 0u;
+    if (WaveIsFirstLane() && grpCount > 0u) {
+        InterlockedAdd(counters[VSM_CTR_CANDIDATE_GROUPS], grpCount, grpBase);
+    }
+    const uint grpSlot = WaveReadLaneFirst(grpBase) + WavePrefixCountBits(emitGroup);
+    if (emitGroup && grpSlot < vsm.maxCandidateGroups) {
+        RWStructuredBuffer<VsmCandidateItem> candidateGroups = ResourceDescriptorHeap[candidateGroupsUavIndex];
+        candidateGroups[grpSlot] = MakeVsmCandidate(uint(node.group), instIdx, level);
+    }
+
+    const uint myChildren = countbits(childPushMask);
+    const uint childTotal = WaveActiveSum(myChildren);
+    uint childBase = 0u;
+    if (WaveIsFirstLane() && childTotal > 0u) {
+        InterlockedAdd(counters[dstCtr], childTotal, childBase);
+    }
+    uint writeSlot = WaveReadLaneFirst(childBase) + WavePrefixSum(myChildren);
+    RWStructuredBuffer<VsmCandidateItem> dstQueue = ResourceDescriptorHeap[dstQueueUavIndex];
+    while (childPushMask != 0u) {
+        const uint c = firstbitlow(childPushMask);
+        childPushMask &= (childPushMask - 1u);
+        if (writeSlot < vsm.maxBvhQueue) {
+            dstQueue[writeSlot] = MakeVsmCandidate(node.childOffset + c, instIdx, level);
+        }
+        ++writeSlot;
     }
 }
 
@@ -219,32 +241,44 @@ void VsmGroupCutCS(uint3 dtid : SV_DispatchThreadID) {
         const uint clusterIdx = grp.clusterOffset + ci;
         const NaniteCluster cl = clusters[clusterIdx];
 
+        bool emit = true;
         if (cl.refinedGroup >= 0 && groupResidency[uint(cl.refinedGroup)] != 0u) {
             const NaniteGroup childGrp = groups[uint(cl.refinedGroup)];
             const float childErrPx = VsmOrthoErrorPx(childGrp.error, inst.boundScale, texelWorld);
             if (childErrPx > vsm.shadowErrorThresholdPx) {
-                continue; // Child group will render instead
+                emit = false; // Child group will render instead
             }
         }
 
-        const float3 worldCenter = mul(float4(cl.center, 1.0f), inst.worldMatrix).xyz;
-        const float worldRadius = cl.radius * inst.boundScale;
-        if (!VsmSphereOverlapsDirtyPages(vsm, dirtyRowMasks, levelDirtyFlags, level, worldCenter, worldRadius)) {
-            continue;
+        if (emit) {
+            const float3 worldCenter = mul(float4(cl.center, 1.0f), inst.worldMatrix).xyz;
+            const float worldRadius = cl.radius * inst.boundScale;
+            if (!VsmSphereOverlapsDirtyPages(vsm, dirtyRowMasks, levelDirtyFlags, level, worldCenter, worldRadius)) {
+                emit = false;
+            }
         }
 
-        if (isMask) {
-            uint slot;
-            InterlockedAdd(counters[VSM_CTR_MASK_CLUSTERS], 1u, slot);
-            if (slot < vsm.maxDrawClusters) {
-                maskQueue[slot] = MakeVsmVisibleCluster(clusterIdx, instIdx, level);
-            }
-        } else {
-            uint slot;
-            InterlockedAdd(counters[VSM_CTR_OPAQUE_CLUSTERS], 1u, slot);
-            if (slot < vsm.maxDrawClusters) {
-                opaqueQueue[slot] = MakeVsmVisibleCluster(clusterIdx, instIdx, level);
-            }
+        const bool emitMask = emit && isMask;
+        const bool emitOpaque = emit && !isMask;
+
+        const uint maskWaveCnt = WaveActiveCountBits(emitMask);
+        uint maskBase = 0u;
+        if (WaveIsFirstLane() && maskWaveCnt > 0u) {
+            InterlockedAdd(counters[VSM_CTR_MASK_CLUSTERS], maskWaveCnt, maskBase);
+        }
+        const uint maskSlot = WaveReadLaneFirst(maskBase) + WavePrefixCountBits(emitMask);
+        if (emitMask && maskSlot < vsm.maxDrawClusters) {
+            maskQueue[maskSlot] = MakeVsmVisibleCluster(clusterIdx, instIdx, level);
+        }
+
+        const uint opqWaveCnt = WaveActiveCountBits(emitOpaque);
+        uint opqBase = 0u;
+        if (WaveIsFirstLane() && opqWaveCnt > 0u) {
+            InterlockedAdd(counters[VSM_CTR_OPAQUE_CLUSTERS], opqWaveCnt, opqBase);
+        }
+        const uint opqSlot = WaveReadLaneFirst(opqBase) + WavePrefixCountBits(emitOpaque);
+        if (emitOpaque && opqSlot < vsm.maxDrawClusters) {
+            opaqueQueue[opqSlot] = MakeVsmVisibleCluster(clusterIdx, instIdx, level);
         }
     }
 }

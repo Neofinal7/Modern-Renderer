@@ -16,6 +16,9 @@ struct PerfSceneSummary {
     bool cullingEnabled = true;
     bool hzbEnabled = true;
     bool swRasterEnabled = true;
+    bool shadowsEnabled = true;
+    bool bloomEnabled = true;
+    bool autoExposureEnabled = true;
     float errorThresholdPx = 1.0f;
     uint64_t sourceTriangles = 0;
     uint32_t instanceCount = 0;
@@ -27,6 +30,12 @@ struct PerfSceneSummary {
     uint32_t blendClusters = 0;
     uint32_t culledFrustumCone = 0;
     uint32_t culledHzb = 0;
+    bool vsmStatsValid = false;
+    uint32_t vsmRequestedPages = 0;
+    uint32_t vsmCachedHits = 0;
+    uint32_t vsmDirtyPages = 0;
+    uint32_t vsmOpaqueClusters = 0;
+    uint32_t vsmMaskClusters = 0;
 };
 
 // Accumulates per-frame GPU and CPU timings after a warmup period and prints
@@ -49,13 +58,21 @@ private:
     std::vector<double> m_cpuMs;
 
     double m_sumLutMs = 0.0;
+    double m_sumClearVisMs = 0.0;
     double m_sumCullMs = 0.0;
+    double m_sumRadixSortMs = 0.0;
     double m_sumVisRasterMs = 0.0;
     double m_sumHzbMs = 0.0;
+    double m_sumSwDsvMs = 0.0;
+    double m_sumVsmMs = 0.0;
     double m_sumVisShadeMs = 0.0;
     double m_sumMeshletsMs = 0.0;
     double m_sumSkyMs = 0.0;
     double m_sumAlphaBlendMs = 0.0;
+    double m_sumAutoExposureMs = 0.0;
+    double m_sumBloomMs = 0.0;
+    double m_sumTonemapMs = 0.0;
     double m_sumPostProcessMs = 0.0;
     double m_sumOverlayMs = 0.0;
+    double m_sumCopyEndFrameMs = 0.0;
 };

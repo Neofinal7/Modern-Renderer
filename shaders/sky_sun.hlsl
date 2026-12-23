@@ -2,11 +2,17 @@
 
 cbuffer RootConstants : register(b0) {
     uint  sceneCbvIndex;
-    uint3 reserved0;
+    uint  skyViewLutIndex;
+    uint2 reserved0;
     uint4 reserved1;
     uint4 reserved2;
     uint4 reserved3;
 };
+
+static const float kSkyLutScale = 1e-3f;
+static const float kSkyLutWidth = 256.0f;
+static const float kSkyLutHeight = 128.0f;
+static const float kSkyLutHalfH = 64.0f;
 
 struct SkyVertex {
     float4 position : SV_Position;
@@ -59,15 +65,12 @@ float RaySphereExitDistance(float r, float mu, float radius) {
     return max(0.0f, -r * mu + sqrt(max(0.0f, discriminant)));
 }
 
-float RayPlanetHitDistance(float r, float mu) {
+float RayPlanetHitDistanceClamped(float r, float mu) {
     const float discriminant = r * r * (mu * mu - 1.0f) + kPlanetRadiusKm * kPlanetRadiusKm;
-    if (mu >= 0.0f || discriminant < 0.0f) {
-        return -1.0f;
-    }
-    return max(0.0f, -r * mu - sqrt(discriminant));
+    return max(0.0f, -r * mu - sqrt(max(0.0f, discriminant)));
 }
 
-float3 IntegrateSkyScattering(
+void IntegrateSkyScatteringSplit(
     uint lutSrvIndex,
     uint samplerIndex,
     float r,
@@ -76,23 +79,27 @@ float3 IntegrateSkyScattering(
     float sunMu,
     float3 sunIlluminanceToa,
     float3 atmosphereScales,
-    out bool hitGround,
+    bool hitGround,
+    out float3 outBaseInScatter,
+    out float3 outMieInScatter,
     out float3 outViewTransmittance)
 {
-    const float groundDist = RayPlanetHitDistance(r, mu);
-    hitGround = (groundDist >= 0.0f);
-    const float maxDist = hitGround ? groundDist : RaySphereExitDistance(r, mu, kAtmosphereTopRadiusKm);
+    const float maxDist = hitGround
+        ? RayPlanetHitDistanceClamped(r, mu)
+        : RaySphereExitDistance(r, mu, kAtmosphereTopRadiusKm);
 
     const float phaseR = RayleighPhase(cosRaySun);
-    // Dual-lobe Mie phase: broad aerosol haze + sharp circumsolar aureole (normalized convex combination).
-    const float phaseM = 0.65f * CornetteShanksMiePhase(cosRaySun, 0.76f) + 0.35f * HenyeyGreensteinPhase(cosRaySun, 0.985f);
     const float phaseIso = 1.0f / (4.0f * PI);
 
     static const uint kSkySteps = 20u;
     const float invSteps = 1.0f / float(kSkySteps);
+    static const float kInvRayleighH = 1.0f / kRayleighScaleHeightKm;
+    static const float kInvMieH = 1.0f / kMieScaleHeightKm;
+    static const float kInvOzoneHW = 1.0f / kOzoneHalfWidthKm;
 
-    float3 inScatter = float3(0.0f, 0.0f, 0.0f);
-    float3 opticalDepth = float3(0.0f, 0.0f, 0.0f);
+    float3 baseInScatter = float3(0.0f, 0.0f, 0.0f);
+    float3 mieInScatter = float3(0.0f, 0.0f, 0.0f);
+    float3 viewTransmittance = float3(1.0f, 1.0f, 1.0f);
 
     for (uint i = 0u; i < kSkySteps; ++i) {
         // Quadratic step distribution concentrates samples near sea level where Mie/Rayleigh density peaks.
@@ -106,15 +113,14 @@ float3 IntegrateSkyScattering(
         const float sampleR = sqrt(max(kPlanetRadiusKm * kPlanetRadiusKm, r * r + t * t + 2.0f * r * mu * t));
         const float altitudeKm = max(0.0f, sampleR - kPlanetRadiusKm);
 
-        const float densityR = exp(-altitudeKm / kRayleighScaleHeightKm) * atmosphereScales.x;
-        const float densityM = exp(-altitudeKm / kMieScaleHeightKm) * atmosphereScales.y;
-        const float densityO = max(0.0f, 1.0f - abs(altitudeKm - kOzoneCenterAltitudeKm) / kOzoneHalfWidthKm) * atmosphereScales.z;
+        const float densityR = exp(-altitudeKm * kInvRayleighH) * atmosphereScales.x;
+        const float densityM = exp(-altitudeKm * kInvMieH) * atmosphereScales.y;
+        const float densityO = max(0.0f, 1.0f - abs(altitudeKm - kOzoneCenterAltitudeKm) * kInvOzoneHW) * atmosphereScales.z;
 
         const float3 sigmaS = kRayleighScattering * densityR + kMieScattering * densityM;
         const float3 sigmaT = kRayleighScattering * densityR + kMieExtinction * densityM + kOzoneAbsorption * densityO;
 
         const float3 stepTransmittance = exp(-sigmaT * dt);
-        const float3 viewTransmittance = exp(-opticalDepth);
 
         const float muSunAtSample = clamp((r * sunMu + t * cosRaySun) / max(sampleR, kPlanetRadiusKm), -1.0f, 1.0f);
         const float3 sunTransmittance = RayIntersectsPlanet(sampleR, muSunAtSample)
@@ -123,7 +129,8 @@ float3 IntegrateSkyScattering(
 
         const float3 zenithTransmittance = SampleTransmittanceLut(lutSrvIndex, samplerIndex, sampleR, 1.0f);
 
-        const float3 singleScatter = (kRayleighScattering * (densityR * phaseR) + kMieScattering * (densityM * phaseM)) * sunTransmittance;
+        const float3 rayleighSingle = (kRayleighScattering * (densityR * phaseR)) * sunTransmittance;
+        const float3 mieSingleBase = (kMieScattering * densityM) * sunTransmittance;
         const float3 multiScatter = sigmaS * (phaseIso * 0.65f * max(muSunAtSample + 0.25f, 0.0f)) * zenithTransmittance;
 
         // Exact exponential step integration (Hillaire EGSR 2020, Eq. 7) with thin-air limit -> dt
@@ -131,17 +138,99 @@ float3 IntegrateSkyScattering(
             sigmaT > 1e-6f,
             (1.0f - stepTransmittance) / max(sigmaT, 1e-6f),
             float3(dt, dt, dt));
-        inScatter += sunIlluminanceToa * (singleScatter + multiScatter) * viewTransmittance * stepIntegral;
+        const float3 weight = sunIlluminanceToa * viewTransmittance * stepIntegral;
+        baseInScatter += (rayleighSingle + multiScatter) * weight;
+        mieInScatter += mieSingleBase * weight;
 
-        opticalDepth += sigmaT * dt;
+        viewTransmittance *= stepTransmittance;
     }
 
-    outViewTransmittance = exp(-opticalDepth);
-    return inScatter;
+    outBaseInScatter = baseInScatter;
+    outMieInScatter = mieInScatter;
+    outViewTransmittance = viewTransmittance;
+}
+
+// -----------------------------------------------------------------------------
+// Precompute 256x128x2 Sky-View LUT split strictly at the horizon to avoid seam bleeding.
+// Slice 0: Rayleigh + multi-scatter + ground radiance (scaled by kSkyLutScale).
+// Slice 1: Un-phased Mie single-scattering (scaled by kSkyLutScale; exact phaseM evaluated per pixel).
+// -----------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void SkyViewLutCS(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= uint(kSkyLutWidth) || dtid.y >= uint(kSkyLutHeight)) {
+        return;
+    }
+
+    ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
+    RWTexture2DArray<float4> lutOut = ResourceDescriptorHeap[skyViewLutIndex];
+
+    const float observerRadiusKm = GetAtmosphereObserverRadiusKm(scene.cameraPos.y);
+    const float3 sunDir = normalize(scene.sun.sunDirection);
+    const float sunMu = sunDir.y;
+    const float sinSun = sqrt(saturate(1.0f - sunMu * sunMu));
+    const float3 sunIlluminanceToa = scene.sun.sunIlluminanceLux * scene.sun.sunColor;
+
+    const float muHorizon = GetHorizonCosZenith(observerRadiusKm);
+    const float elevHorizon = asin(clamp(muHorizon, -1.0f, 1.0f));
+
+    const float u = float(dtid.x) / (kSkyLutWidth - 1.0f);
+    const float azimuth = u * PI;
+
+    bool hitGround = false;
+    float elev = elevHorizon;
+    if (dtid.y < uint(kSkyLutHalfH)) {
+        const float t = float(dtid.y) / (kSkyLutHalfH - 1.0f);
+        elev = elevHorizon + t * t * (0.5f * PI - elevHorizon);
+        hitGround = false;
+    } else {
+        const float t = float(dtid.y - uint(kSkyLutHalfH)) / (kSkyLutHalfH - 1.0f);
+        elev = elevHorizon - t * t * (elevHorizon + 0.5f * PI);
+        hitGround = true;
+    }
+
+    const float mu = sin(elev);
+    const float cosElev = cos(elev);
+    const float cosRaySun = clamp(mu * sunMu + cosElev * sinSun * cos(azimuth), -1.0f, 1.0f);
+
+    float3 baseInScatter = float3(0.0f, 0.0f, 0.0f);
+    float3 mieInScatter = float3(0.0f, 0.0f, 0.0f);
+    float3 viewTransmittance = float3(1.0f, 1.0f, 1.0f);
+    IntegrateSkyScatteringSplit(
+        scene.transmittanceLutSrvIndex,
+        scene.linearClampSamplerIndex,
+        observerRadiusKm,
+        mu,
+        cosRaySun,
+        sunMu,
+        sunIlluminanceToa,
+        scene.atmosphereScales.xyz,
+        hitGround,
+        baseInScatter,
+        mieInScatter,
+        viewTransmittance);
+
+    if (hitGround) {
+        const float3 groundSunT = EvaluateSunTransmittance(
+            scene.transmittanceLutSrvIndex,
+            scene.linearClampSamplerIndex,
+            observerRadiusKm,
+            sunMu,
+            scene.sun.sunAngularRadius);
+        const float3 groundAlbedo = float3(0.10f, 0.095f, 0.09f);
+        const float sunHeightFactor = saturate(sunMu * 2.0f + 0.12f);
+        const float3 groundDirectNits = (groundAlbedo / PI) * (sunIlluminanceToa * groundSunT * max(sunMu, 0.0f));
+        const float3 groundSkyFillNits = groundAlbedo * (float3(3000.0f, 3800.0f, 4800.0f) * sunHeightFactor);
+        baseInScatter += (groundDirectNits + groundSkyFillNits) * viewTransmittance;
+    }
+
+    lutOut[uint3(dtid.xy, 0u)] = float4(min(max(baseInScatter, 0.0f) * kSkyLutScale, kFp16SafeMax), 1.0f);
+    lutOut[uint3(dtid.xy, 1u)] = float4(min(max(mieInScatter, 0.0f) * kSkyLutScale, kFp16SafeMax), 1.0f);
 }
 
 float4 PSMain(SkyVertex input) : SV_Target0 {
     ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
+    Texture2DArray<float4> skyLut = ResourceDescriptorHeap[skyViewLutIndex];
+    SamplerState linearClamp = SamplerDescriptorHeap[scene.linearClampSamplerIndex];
 
     // Reconstruct world-space view ray from Infinite Reverse-Z near plane (z_ndc = 1.0f).
     const float4 worldNear = mul(float4(input.ndc.x, input.ndc.y, 1.0f, 1.0f), scene.invViewProj);
@@ -151,44 +240,43 @@ float4 PSMain(SkyVertex input) : SV_Target0 {
 
     const float observerRadiusKm = GetAtmosphereObserverRadiusKm(scene.cameraPos.y);
     const float mu = rayDir.y;
+    const float sunMu = sunDir.y;
     const float cosRaySun = dot(rayDir, sunDir);
     const float3 sunIlluminanceToa = scene.sun.sunIlluminanceLux * scene.sun.sunColor;
 
-    bool hitGround = false;
-    float3 viewTransmittance = float3(1.0f, 1.0f, 1.0f);
-    float3 skyRadianceNits = IntegrateSkyScattering(
-        scene.transmittanceLutSrvIndex,
-        scene.linearClampSamplerIndex,
-        observerRadiusKm,
-        mu,
-        cosRaySun,
-        sunDir.y,
-        sunIlluminanceToa,
-        scene.atmosphereScales.xyz,
-        hitGround,
-        viewTransmittance);
+    const float muHorizon = GetHorizonCosZenith(observerRadiusKm);
+    const float elevHorizon = asin(clamp(muHorizon, -1.0f, 1.0f));
+    const bool hitGround = (mu <= muHorizon);
+
+    const float cosElev = sqrt(saturate(1.0f - mu * mu));
+    const float sinSun = sqrt(saturate(1.0f - sunMu * sunMu));
+    const float denom = cosElev * sinSun;
+    const float cosAz = (denom > 1e-6f) ? clamp((cosRaySun - mu * sunMu) / denom, -1.0f, 1.0f) : 1.0f;
+    const float u = acos(cosAz) * (1.0f / PI);
+    const float uTex = (0.5f + u * (kSkyLutWidth - 1.0f)) / kSkyLutWidth;
+
+    const float elev = asin(clamp(mu, -1.0f, 1.0f));
+    float vTex;
+    if (!hitGround) {
+        const float t = sqrt(saturate((elev - elevHorizon) / max(0.5f * PI - elevHorizon, 1e-5f)));
+        vTex = (0.5f + t * (kSkyLutHalfH - 1.0f)) / kSkyLutHeight;
+    } else {
+        const float t = sqrt(saturate((elevHorizon - elev) / max(elevHorizon + 0.5f * PI, 1e-5f)));
+        vTex = (kSkyLutHalfH + 0.5f + t * (kSkyLutHalfH - 1.0f)) / kSkyLutHeight;
+    }
+
+    const float3 baseRad = skyLut.SampleLevel(linearClamp, float3(uTex, vTex, 0.0f), 0.0f).rgb;
+    const float3 mieBaseRad = skyLut.SampleLevel(linearClamp, float3(uTex, vTex, 1.0f), 0.0f).rgb;
+
+    // Exact per-pixel dual-lobe Mie phase (no angular blur on circumsolar aureole).
+    const float phaseM = 0.65f * CornetteShanksMiePhase(cosRaySun, 0.76f) + 0.35f * HenyeyGreensteinPhase(cosRaySun, 0.985f);
+    float3 skyRadianceNits = (baseRad + mieBaseRad * phaseM) * (1.0f / kSkyLutScale);
 
     // Compute pixel derivatives before branching so fwidth() is quad-uniform.
     const float theta = 2.0f * asin(clamp(0.5f * length(rayDir - sunDir), 0.0f, 1.0f));
     const float horizonDeltaMu = max(fwidth(mu), 1e-5f);
 
-    if (hitGround) {
-        const float3 groundSunT = EvaluateSunTransmittance(
-            scene.transmittanceLutSrvIndex,
-            scene.linearClampSamplerIndex,
-            observerRadiusKm,
-            sunDir.y,
-            scene.sun.sunAngularRadius);
-        const float3 groundAlbedo = float3(0.10f, 0.095f, 0.09f);
-        const float sunHeightFactor = saturate(sunDir.y * 2.0f + 0.12f);
-        const float3 groundDirectNits = (groundAlbedo / PI) * (sunIlluminanceToa * groundSunT * max(sunDir.y, 0.0f));
-        const float3 groundSkyFillNits = groundAlbedo * (float3(3000.0f, 3800.0f, 4800.0f) * sunHeightFactor);
-        skyRadianceNits += (groundDirectNits + groundSkyFillNits) * viewTransmittance;
-    } else {
-        // Soft sun: the old hard-edged physical disc (radiance = illuminance / solid
-        // angle) clipped to a small white "dot" sitting inside the Mie aureole.
-        // Replace it with a smooth compact profile that melts into the surrounding
-        // glow while keeping the Transmittance LUT tint and horizon clipping.
+    if (!hitGround) {
         const float sunRadius = max(scene.sun.sunAngularRadius, 1e-4f);
         const float sunX = theta / sunRadius;
         const float sunProfile = 1.8f * exp(-sunX * sunX * 0.9f) + 0.12f * exp(-sunX * 0.45f);
@@ -199,7 +287,6 @@ float4 PSMain(SkyVertex input) : SV_Target0 {
                 scene.linearClampSamplerIndex,
                 observerRadiusKm,
                 mu);
-            const float muHorizon = GetHorizonCosZenith(observerRadiusKm);
             const float horizonClip = smoothstep(muHorizon, muHorizon + horizonDeltaMu, mu);
             skyRadianceNits += sunIlluminanceToa * sunTransmittance * sunProfile * horizonClip;
         }

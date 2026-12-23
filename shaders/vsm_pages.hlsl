@@ -88,6 +88,9 @@ void MarkPageIfValid(RWStructuredBuffer<uint> pageTable, uint level, int px, int
         return;
     }
     const uint vIdx = level * VSM_PAGES_PER_LEVEL + uint(py) * VSM_PAGES_PER_AXIS + uint(px);
+    if ((pageTable[vIdx] & VSM_PAGE_REQUESTED) != 0u) {
+        return;
+    }
     uint dummy;
     InterlockedOr(pageTable[vIdx], VSM_PAGE_REQUESTED, dummy);
 }
@@ -112,37 +115,78 @@ void MarkClipmapPagesAtPos(RWStructuredBuffer<uint> currPageTable, uint level, f
 [numthreads(8, 8, 1)]
 void VsmMarkPagesCS(uint3 dtid : SV_DispatchThreadID) {
     ConstantBuffer<VsmFrameConstants> vsm = ResourceDescriptorHeap[vsmCbvIndex];
-    if (dtid.x >= vsm.screenWidth || dtid.y >= vsm.screenHeight) {
-        return;
+    const bool inBounds = (dtid.x < vsm.screenWidth && dtid.y < vsm.screenHeight);
+
+    bool validPixel = false;
+    uint level = VSM_CLIPMAP_LEVELS;
+    float2 clipNdcXy = float2(0.0f, 0.0f);
+    float3 worldPos = float3(0.0f, 0.0f, 0.0f);
+    float blendToNext = 0.0f;
+    uint primaryVIdx = 0xFFFFFFFFu;
+
+    if (inBounds) {
+        Texture2D<float> depthTex = ResourceDescriptorHeap[depthSrvIndex];
+        const float depth = depthTex.Load(int3(int2(dtid.xy), 0));
+        if (depth > 0.0f) { // Skip sky (Infinite Reverse-Z far plane)
+            ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
+            const float2 uvScreen = (float2(dtid.xy) + 0.5f) / float2(vsm.screenWidth, vsm.screenHeight);
+            const float2 ndcScreen = float2(uvScreen.x * 2.0f - 1.0f, 1.0f - uvScreen.y * 2.0f);
+            const float4 worldH = mul(float4(ndcScreen, depth, 1.0f), scene.invViewProj);
+            worldPos = worldH.xyz / max(abs(worldH.w), 1e-6f);
+
+            float3 clipNdc;
+            float continuousTexel;
+            level = VsmSelectClipmapLevelAndBlend(vsm, worldPos, clipNdc, blendToNext, continuousTexel);
+            if (level < VSM_CLIPMAP_LEVELS) {
+                validPixel = true;
+                clipNdcXy = clipNdc.xy;
+                const float2 uv = VsmNdcToUv(clipNdcXy);
+                const int2 vTexel = int2(clamp(uv, 0.0f, 0.9999f) * float(VSM_VIRTUAL_SIZE));
+                const int2 vPage = vTexel >> VSM_PAGE_SIZE_SHIFT;
+                primaryVIdx = level * VSM_PAGES_PER_LEVEL + uint(vPage.y) * VSM_PAGES_PER_AXIS + uint(vPage.x);
+            }
+        }
     }
 
-    Texture2D<float> depthTex = ResourceDescriptorHeap[depthSrvIndex];
-    const float depth = depthTex.Load(int3(int2(dtid.xy), 0));
-    if (depth <= 0.0f) {
-        return; // Sky (Infinite Reverse-Z far plane)
-    }
-
-    ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
-    const float2 uvScreen = (float2(dtid.xy) + 0.5f) / float2(vsm.screenWidth, vsm.screenHeight);
-    const float2 ndcScreen = float2(uvScreen.x * 2.0f - 1.0f, 1.0f - uvScreen.y * 2.0f);
-    const float4 worldH = mul(float4(ndcScreen, depth, 1.0f), scene.invViewProj);
-    const float3 worldPos = worldH.xyz / max(abs(worldH.w), 1e-6f);
-
-    float3 clipNdc;
-    float blendToNext;
-    float continuousTexel;
-    const uint level = VsmSelectClipmapLevelAndBlend(vsm, worldPos, clipNdc, blendToNext, continuousTexel);
-    if (level >= VSM_CLIPMAP_LEVELS) {
+    if (WaveActiveAllTrue(!validPixel)) {
         return;
     }
 
     RWStructuredBuffer<uint> currPageTable = ResourceDescriptorHeap[currPageTableUavIndex];
-    MarkClipmapPagesAtPos(currPageTable, level, clipNdc.xy);
 
-    if (blendToNext > 0.001f && level + 1u < VSM_CLIPMAP_LEVELS) {
-        const float4 nextClip = mul(float4(worldPos, 1.0f), vsm.clipmaps[level + 1u].viewProj);
-        const float2 nextNdc = nextClip.xy / max(abs(nextClip.w), 1e-6f);
-        MarkClipmapPagesAtPos(currPageTable, level + 1u, nextNdc);
+    // Coalesce primary page marking when all lanes in the wave map to the same virtual page.
+    if (WaveActiveAllTrue(validPixel) && WaveActiveAllEqual(primaryVIdx)) {
+        if (WaveIsFirstLane()) {
+            if ((currPageTable[primaryVIdx] & VSM_PAGE_REQUESTED) == 0u) {
+                uint dummy;
+                InterlockedOr(currPageTable[primaryVIdx], VSM_PAGE_REQUESTED, dummy);
+            }
+        }
+    } else if (validPixel) {
+        if ((currPageTable[primaryVIdx] & VSM_PAGE_REQUESTED) == 0u) {
+            uint dummy;
+            InterlockedOr(currPageTable[primaryVIdx], VSM_PAGE_REQUESTED, dummy);
+        }
+    }
+
+    if (validPixel) {
+        const float2 uv = VsmNdcToUv(clipNdcXy);
+        const int2 vTexel = int2(clamp(uv, 0.0f, 0.9999f) * float(VSM_VIRTUAL_SIZE));
+        const int2 vPage = vTexel >> VSM_PAGE_SIZE_SHIFT;
+        const int2 localPx = vTexel & int(VSM_PAGE_SIZE - 1u);
+
+        const int margin = 16;
+        const int dx = (localPx.x < margin) ? -1 : ((localPx.x >= int(VSM_PAGE_SIZE) - margin) ? 1 : 0);
+        const int dy = (localPx.y < margin) ? -1 : ((localPx.y >= int(VSM_PAGE_SIZE) - margin) ? 1 : 0);
+        if (dx != 0) MarkPageIfValid(currPageTable, level, vPage.x + dx, vPage.y);
+        if (dy != 0) MarkPageIfValid(currPageTable, level, vPage.x, vPage.y + dy);
+        if (dx != 0 && dy != 0) MarkPageIfValid(currPageTable, level, vPage.x + dx, vPage.y + dy);
+
+        if (blendToNext > 0.001f && level + 1u < VSM_CLIPMAP_LEVELS) {
+            const float4 nextClip = mul(float4(worldPos, 1.0f), vsm.clipmaps[level + 1u].viewProj);
+            const float2 nextNdc = nextClip.xy / max(abs(nextClip.w), 1e-6f);
+            MarkClipmapPagesAtPos(currPageTable, level + 1u, nextNdc);
+        }
     }
 }
 

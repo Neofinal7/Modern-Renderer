@@ -6,10 +6,11 @@ static const uint NANITE_INVALID_PAGE_SLOT = 0xFFFFFFFFu;
 static const uint NANITE_MAX_VERTS_PER_CLUSTER = 64u;
 static const uint NANITE_MAX_TRIS_PER_CLUSTER = 124u;
 
-static const uint NANITE_INSTANCE_FLAG_FLIP_WINDING = 1u << 0;
-static const uint NANITE_INSTANCE_FLAG_DOUBLE_SIDED = 1u << 1;
-static const uint NANITE_INSTANCE_FLAG_ALPHA_MASK   = 1u << 2;
-static const uint NANITE_INSTANCE_FLAG_ALPHA_BLEND  = 1u << 3;
+static const uint NANITE_INSTANCE_FLAG_FLIP_WINDING  = 1u << 0;
+static const uint NANITE_INSTANCE_FLAG_DOUBLE_SIDED  = 1u << 1;
+static const uint NANITE_INSTANCE_FLAG_ALPHA_MASK    = 1u << 2;
+static const uint NANITE_INSTANCE_FLAG_ALPHA_BLEND   = 1u << 3;
+static const uint NANITE_INSTANCE_FLAG_UNIFORM_SCALE = 1u << 4;
 
 static const uint MATERIAL_FLAG_ALPHA_MASK        = 1u << 0;
 static const uint MATERIAL_FLAG_DOUBLE_SIDED      = 1u << 1;
@@ -264,6 +265,27 @@ float4 UnpackTangent(uint packed) {
     const float3 t = DecodeOctahedral(float2(ox, oy));
     const float w = ((packed & (1u << 30u)) != 0u) ? -1.0f : 1.0f;
     return float4(t, w);
+}
+
+uint2 LoadPageVertexPositionPacked(ByteAddressBuffer pagePool, uint physicalPageSlot, uint pageSizeBytes, uint pageVertIdx) {
+    const uint byteAddr = physicalPageSlot * pageSizeBytes + pageVertIdx * 32u;
+    return pagePool.Load2(byteAddr);
+}
+
+void LoadPageVertexPosAndUvs(
+    ByteAddressBuffer pagePool,
+    uint physicalPageSlot,
+    uint pageSizeBytes,
+    uint pageVertIdx,
+    out uint2 outPosPacked,
+    out float2 outUv0,
+    out float2 outUv1)
+{
+    const uint byteAddr = physicalPageSlot * pageSizeBytes + pageVertIdx * 32u;
+    outPosPacked = pagePool.Load2(byteAddr);
+    const uint4 uvs = pagePool.Load4(byteAddr + 16u);
+    outUv0 = asfloat(uvs.xy);
+    outUv1 = asfloat(uvs.zw);
 }
 
 Vertex LoadPageVertex(ByteAddressBuffer pagePool, uint physicalPageSlot, uint pageSizeBytes, uint pageVertIdx) {

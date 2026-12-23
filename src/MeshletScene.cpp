@@ -2169,6 +2169,26 @@ MeshletScene::BuiltMeshletData MeshletScene::BuildMeshlets(const CpuSceneData& c
         if ((matFlags & kMaterialFlagDoubleSided) != 0u) {
             instFlags |= kInstanceFlagDoubleSided;
         }
+        {
+            const auto& m = cpuInst.worldMatrix.m;
+            const float sxSq = m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2];
+            const float sySq = m[1][0] * m[1][0] + m[1][1] * m[1][1] + m[1][2] * m[1][2];
+            const float szSq = m[2][0] * m[2][0] + m[2][1] * m[2][1] + m[2][2] * m[2][2];
+            const float r0r1 = m[0][0] * m[1][0] + m[0][1] * m[1][1] + m[0][2] * m[1][2];
+            const float r0r2 = m[0][0] * m[2][0] + m[0][1] * m[2][1] + m[0][2] * m[2][2];
+            const float r1r2 = m[1][0] * m[2][0] + m[1][1] * m[2][1] + m[1][2] * m[2][2];
+            const float minScale = std::sqrt(std::max(std::min({ sxSq, sySq, szSq }), 0.0f));
+            const float maxScaleSq = std::max({ sxSq, sySq, szSq });
+            const float maxScale = std::sqrt(maxScaleSq);
+            const float shearEps = maxScaleSq * 1e-3f + 1e-6f;
+            const bool isOrthogonal =
+                std::abs(r0r1) <= shearEps &&
+                std::abs(r0r2) <= shearEps &&
+                std::abs(r1r2) <= shearEps;
+            if (isOrthogonal && (maxScale <= minScale * 1.01f)) {
+                instFlags |= kInstanceFlagUniformScale;
+            }
+        }
 
         const uint32_t gpuInstIdx = static_cast<uint32_t>(result.instances.size());
         result.instances.push_back(InstanceData{

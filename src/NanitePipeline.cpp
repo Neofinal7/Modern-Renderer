@@ -127,6 +127,7 @@ void NanitePipeline::RenderVisibilityAndShade(
         depthBuffer,
         m_culling.GetNaniteCbvIndex(),
         options.enableSwRaster);
+    profiler.Timestamp(commandList, GpuProfiler::SlotAfterClearVis);
 
     // Phase 1: Coarse-to-fine CLOD cut + Previous-frame HZB occlusion
     m_culling.ExecutePhase1Cull(commandList, rootSignature, m_scene);
@@ -156,8 +157,7 @@ void NanitePipeline::RenderVisibilityAndShade(
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterHzb1);
 
     // Phase 2: Re-test Phase 1 HZB-occluded instances/clusters against Phase 1 HZB (0 popping)
-    m_culling.ExecutePhase2Cull(commandList, rootSignature, m_scene);
-    profiler.Timestamp(commandList, GpuProfiler::SlotAfterCull2);
+    m_culling.ExecutePhase2Cull(commandList, rootSignature, m_scene, &profiler);
 
     m_visibility.RenderPhase(
         commandList,
@@ -180,13 +180,15 @@ void NanitePipeline::RenderVisibilityAndShade(
         options.enableSwRaster,
         true);
     m_culling.BuildCurrHzbPyramid(commandList, rootSignature);
+    profiler.Timestamp(commandList, GpuProfiler::SlotAfterHzbFinal);
+
     m_visibility.SyncSwDepthToDsv(
         commandList,
         rootSignature,
         depthBuffer,
         m_culling.GetNaniteCbvIndex(),
         options.enableSwRaster);
-    profiler.Timestamp(commandList, GpuProfiler::SlotAfterHzbFinal);
+    profiler.Timestamp(commandList, GpuProfiler::SlotAfterSwDsv);
 
     // Virtual Shadow Maps (page mark, cache shift/alloc, dirty clear, culling, UAV-only raster)
     if (options.enableShadows) {

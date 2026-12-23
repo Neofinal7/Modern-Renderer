@@ -160,12 +160,23 @@ private:
         const wchar_t* debugName);
     void ReleaseBuffer(Dx12Context& dx12, GpuBuffer& buf);
 
+    struct BufferTransition {
+        GpuBuffer* buffer = nullptr;
+        D3D12_BARRIER_SYNC syncAfter = D3D12_BARRIER_SYNC_NONE;
+        D3D12_BARRIER_ACCESS accessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
+        bool forceBarrier = false;
+    };
+
     void TransitionBuffer(
         ID3D12GraphicsCommandList10* commandList,
         GpuBuffer& buf,
         D3D12_BARRIER_SYNC syncAfter,
         D3D12_BARRIER_ACCESS accessAfter,
         bool forceBarrier = false);
+
+    void TransitionBuffers(
+        ID3D12GraphicsCommandList10* commandList,
+        std::initializer_list<BufferTransition> transitions);
 
     void TransitionPhysicalPool(
         ID3D12GraphicsCommandList10* commandList,

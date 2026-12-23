@@ -22,6 +22,7 @@ cbuffer RootConstants : register(b0) {
 static const uint RADIX_BLOCK_SIZE = 256u;
 static const uint RADIX_BUCKETS    = 256u;
 static const uint MAX_WAVES        = 16u;
+static const uint FAST_SORT_MAX    = 1024u;
 
 groupshared uint  s_hist[RADIX_BUCKETS];
 groupshared uint  s_waveSums[MAX_WAVES];
@@ -29,6 +30,12 @@ groupshared uint  s_waveOffsets[MAX_WAVES];
 groupshared uint2 s_keys[RADIX_BLOCK_SIZE];
 groupshared uint  s_vals[RADIX_BLOCK_SIZE];
 groupshared uint  s_bucketStart[RADIX_BUCKETS];
+groupshared uint2 s_fastKeys[FAST_SORT_MAX];
+groupshared uint  s_fastVals[FAST_SORT_MAX];
+
+bool KeyGreater(uint2 a, uint2 b) {
+    return (a.y > b.y) || (a.y == b.y && a.x > b.x);
+}
 
 uint ExtractDigit(uint2 key, uint shift) {
     const uint word = (shift < 32u) ? key.x : key.y;
@@ -61,7 +68,10 @@ uint BlockPrefixSum(uint val, uint gtid, out uint outTotal) {
 }
 
 // -----------------------------------------------------------------------------
-// Entry 1: Build indirect dispatch args (0 groups if count <= 1)
+// Entry 1: Build indirect dispatch args:
+//   offset 0:  fastSortArgs   (count in [2..1024] -> 1 group, else 0)
+//   offset 16: multiBlockArgs (count > 1024 -> ceil(count/256), else 0)
+//   offset 32: multiScanArgs  (count > 1024 -> 1 group, else 0)
 // -----------------------------------------------------------------------------
 [numthreads(1, 1, 1)]
 void RadixBuildArgsCS() {
@@ -70,8 +80,82 @@ void RadixBuildArgsCS() {
     RWByteAddressBuffer indirectArgs = ResourceDescriptorHeap[sortIndirectArgsUavIndex];
 
     const uint count = min(counters[COUNTER_ALPHA_BLEND], fc.maxDrawQueueCapacity);
-    const uint numGroups = (count <= 1u) ? 0u : ((count + RADIX_BLOCK_SIZE - 1u) / RADIX_BLOCK_SIZE);
-    indirectArgs.Store4(0u, uint4(numGroups, 1u, 1u, count));
+    const uint fastGroups = (count > 1u && count <= FAST_SORT_MAX) ? 1u : 0u;
+    const uint multiGroups = (count > FAST_SORT_MAX) ? ((count + RADIX_BLOCK_SIZE - 1u) / RADIX_BLOCK_SIZE) : 0u;
+    const uint scanGroups = (count > FAST_SORT_MAX) ? 1u : 0u;
+    indirectArgs.Store4(0u,  uint4(fastGroups, 1u, 1u, count));
+    indirectArgs.Store4(16u, uint4(multiGroups, 1u, 1u, count));
+    indirectArgs.Store4(32u, uint4(scanGroups, 1u, 1u, count));
+}
+
+// -----------------------------------------------------------------------------
+// Entry 1b: Fast single-dispatch LDS bitonic sort for count <= 1024
+// Exact same 64-bit deterministic key ordering (invDistBits, tieKey) ascending.
+// -----------------------------------------------------------------------------
+[numthreads(512, 1, 1)]
+void RadixSingleBlockSortCS(uint gtid : SV_GroupThreadID) {
+    ConstantBuffer<NaniteFrameConstants> fc = ResourceDescriptorHeap[naniteCbvIndex];
+    StructuredBuffer<uint> counters = ResourceDescriptorHeap[countersSrvIndex];
+    RWStructuredBuffer<uint> blendQueue = ResourceDescriptorHeap[blendQueueUavIndex];
+    StructuredBuffer<NaniteVisibleCluster> visibleClusters = ResourceDescriptorHeap[visibleClustersSrvIndex];
+    StructuredBuffer<NaniteCluster> clusters = ResourceDescriptorHeap[clustersSrvIndex];
+    StructuredBuffer<NaniteInstanceData> instances = ResourceDescriptorHeap[instancesSrvIndex];
+
+    const uint count = min(counters[COUNTER_ALPHA_BLEND], min(fc.maxDrawQueueCapacity, FAST_SORT_MAX));
+
+    [unroll]
+    for (uint halfIdx = 0u; halfIdx < 2u; ++halfIdx) {
+        const uint idx = gtid + halfIdx * 512u;
+        if (idx < count) {
+            const uint visSlot = blendQueue[idx];
+            const NaniteVisibleCluster vc = visibleClusters[visSlot];
+            const NaniteCluster cl = clusters[vc.clusterIndex];
+            const NaniteInstanceData inst = instances[vc.instanceIndex];
+
+            const float3 wc = mul(float4(cl.center, 1.0f), inst.worldMatrix).xyz;
+            const float3 diff = wc - fc.cameraPos.xyz;
+            const float distSq = dot(diff, diff);
+
+            const uint invDistBits = ~asuint(distSq);
+            const uint tieKey =
+                (((vc.instanceIndex & 0x7FFFu) << 17u) | (vc.clusterIndex & 0x1FFFFu)) ^
+                ((vc.instanceIndex >> 15u) * 0x9E3779B1u);
+
+            s_fastKeys[idx] = uint2(tieKey, invDistBits);
+            s_fastVals[idx] = visSlot;
+        } else {
+            s_fastKeys[idx] = uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
+            s_fastVals[idx] = 0u;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint k = 2u; k <= FAST_SORT_MAX; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            const uint lo = ((gtid & ~(j - 1u)) << 1u) | (gtid & (j - 1u));
+            const uint hi = lo ^ j;
+            const bool ascending = ((lo & k) == 0u);
+            const uint2 kLo = s_fastKeys[lo];
+            const uint2 kHi = s_fastKeys[hi];
+            const bool doSwap = ascending ? KeyGreater(kLo, kHi) : KeyGreater(kHi, kLo);
+            if (doSwap) {
+                s_fastKeys[lo] = kHi;
+                s_fastKeys[hi] = kLo;
+                const uint vLo = s_fastVals[lo];
+                s_fastVals[lo] = s_fastVals[hi];
+                s_fastVals[hi] = vLo;
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+
+    [unroll]
+    for (uint halfOut = 0u; halfOut < 2u; ++halfOut) {
+        const uint idx = gtid + halfOut * 512u;
+        if (idx < count) {
+            blendQueue[idx] = s_fastVals[idx];
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -198,12 +282,10 @@ void RadixScatterCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID, uint3 
     [unroll]
     for (uint bit = 0u; bit < 8u; ++bit) {
         const uint isZero = (gtid < validCount && (((digit >> bit) & 1u) == 0u)) ? 1u : 0u;
-        const uint isOne  = (gtid < validCount && (((digit >> bit) & 1u) == 1u)) ? 1u : 0u;
 
         uint totalZeros = 0u;
-        uint totalOnes = 0u;
         const uint zeroRank = BlockPrefixSum(isZero, gtid, totalZeros);
-        const uint oneRank  = BlockPrefixSum(isOne, gtid, totalOnes);
+        const uint oneRank = gtid - zeroRank;
 
         if (gtid < validCount) {
             const uint dst = (isZero != 0u) ? zeroRank : (totalZeros + oneRank);

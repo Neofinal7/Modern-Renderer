@@ -984,9 +984,9 @@ bool Dx12Context::RenderFrame(
         uiData.gpuTimingsValid = timings.valid;
         if (timings.valid) {
             uiData.gpuFrameMs = timings.frameMs;
-            uiData.cullMs = timings.cullMs;
+            uiData.cullMs = timings.clearVisMs + timings.cullMs + timings.radixSortMs;
             uiData.visRasterMs = timings.visRasterMs;
-            uiData.hzbMs = timings.hzbMs;
+            uiData.hzbMs = timings.hzbMs + timings.swDsvMs;
             uiData.vsmMs = timings.vsmMs;
             uiData.visShadeMs = timings.visShadeMs;
             uiData.skyMs = timings.skyMs;
@@ -1076,13 +1076,19 @@ bool Dx12Context::RenderFrame(
 
     m_gpuProfiler.BeginFrame(m_commandList.Get(), backBufferIndex);
 
-    // Ensure atmospheric transmittance LUT is generated before scene and sky rendering.
+    // Ensure atmospheric transmittance & sky-view LUTs are generated before scene and sky rendering.
+    const uint32_t sceneCbvIndex = m_sceneConstants.GetBindlessCbvIndex(backBufferIndex);
     m_sunAtmosphere.EnsureTransmittanceLut(m_commandList.Get(), m_universalRootSignature.Get());
+    m_sunAtmosphere.EnsureSkyViewLut(
+        m_commandList.Get(),
+        m_universalRootSignature.Get(),
+        sceneCbvIndex,
+        camera.GetPosition().y,
+        sunSettings);
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterLut);
 
     const bool skyVisible = IsSkyVisibleInViewMode(debugOptions.viewMode);
     const D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle = m_depthBuffer.GetDsvHandle();
-    const uint32_t sceneCbvIndex = m_sceneConstants.GetBindlessCbvIndex(backBufferIndex);
 
     const D3D12_VIEWPORT viewport{
         .TopLeftX = 0.0f,
@@ -1121,12 +1127,15 @@ bool Dx12Context::RenderFrame(
         m_commandList->RSSetScissorRects(1, &scissorRect);
         m_commandList->SetGraphicsRootSignature(m_universalRootSignature.Get());
 
+        m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterClearVis);
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterCull1);
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterRaster1);
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterHzb1);
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterCull2);
+        m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterRadixSort);
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterRaster2);
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterHzbFinal);
+        m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterSwDsv);
         m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterVsm);
 
         m_meshletScene.RenderOpaqueAndAlphaMask(
@@ -1168,7 +1177,8 @@ bool Dx12Context::RenderFrame(
         debugOptions.hdrSettings,
         m_samplerManager.GetDefaultLinearClampIndex(),
         cameraExposure.GetEv100(),
-        backBufferIndex);
+        backBufferIndex,
+        &m_gpuProfiler);
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterTonemap);
 
     if (debugOptions.showStatsOverlay) {

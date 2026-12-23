@@ -8,6 +8,7 @@
 #include <cstdint>
 
 class Dx12Context;
+struct SunLightSettings;
 
 struct TransmittanceLutRootConstants {
     uint32_t lutUavIndex;
@@ -22,7 +23,8 @@ static_assert(sizeof(TransmittanceLutRootConstants) == 16 * sizeof(uint32_t), "T
 
 struct SkySunRootConstants {
     uint32_t sceneCbvIndex;
-    uint32_t reserved[15];
+    uint32_t skyViewLutIndex;
+    uint32_t reserved[14];
 };
 static_assert(sizeof(SkySunRootConstants) == 16 * sizeof(uint32_t), "SkySunRootConstants must match 16 DWORDs.");
 
@@ -31,6 +33,10 @@ public:
     static constexpr uint32_t kTransmittanceLutWidth = 256;
     static constexpr uint32_t kTransmittanceLutHeight = 64;
     static constexpr DXGI_FORMAT kTransmittanceLutFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+    static constexpr uint32_t kSkyViewLutWidth = 256;
+    static constexpr uint32_t kSkyViewLutHeight = 128;
+    static constexpr DXGI_FORMAT kSkyViewLutFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
     SunAtmosphere() = default;
     ~SunAtmosphere();
@@ -49,6 +55,14 @@ public:
     void EnsureTransmittanceLut(
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature);
+
+    // Generates the 2D Sky-View LUT (2 slices: base Rayleigh+MS+ground, Mie/phaseM) when sun/altitude/atmosphere changes.
+    void EnsureSkyViewLut(
+        ID3D12GraphicsCommandList10* commandList,
+        ID3D12RootSignature* rootSignature,
+        uint32_t sceneCbvIndex,
+        float cameraPosY,
+        const SunLightSettings& sunSettings);
 
     // Draws the physical sun disc & sky background where Reverse-Z depth == 0.0f.
     void RenderSkySun(
@@ -69,16 +83,32 @@ private:
     [[nodiscard]] bool CreatePipelines(Dx12Context& dx12);
 
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_transmittanceLutPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_skyViewLutPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_skySunPso;
     Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_lutAllocation;
+    Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_skyViewLutAllocation;
 
     uint32_t m_transmittanceUavIndex = UINT32_MAX;
     uint32_t m_transmittanceSrvIndex = UINT32_MAX;
     D3D12_BARRIER_LAYOUT m_lutLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
 
+    uint32_t m_skyViewLutUavIndex = UINT32_MAX;
+    uint32_t m_skyViewLutSrvIndex = UINT32_MAX;
+    D3D12_BARRIER_LAYOUT m_skyViewLutLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+
     float m_rayleighScale = 1.0f;
     float m_mieScale = 1.0f;
     float m_ozoneScale = 1.0f;
     bool m_lutDirty = true;
+
+    float m_lastObserverRadiusKm = -1.0f;
+    DirectX::XMFLOAT3 m_lastSunDir{ 0.0f, 0.0f, 0.0f };
+    float m_lastSunIlluminance = -1.0f;
+    DirectX::XMFLOAT3 m_lastSunColor{ 0.0f, 0.0f, 0.0f };
+    float m_lastSunAngularRadius = -1.0f;
+    float m_lastSkyRayleighScale = -1.0f;
+    float m_lastSkyMieScale = -1.0f;
+    float m_lastSkyOzoneScale = -1.0f;
+    bool m_skyViewLutDirty = true;
     bool m_initialized = false;
 };

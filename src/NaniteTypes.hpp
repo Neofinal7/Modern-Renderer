@@ -13,11 +13,12 @@ inline constexpr uint32_t kNanitePageSizeBytes          = 128u * 1024u; // 128 K
 inline constexpr uint32_t kNaniteInvalidPageSlot        = UINT32_MAX;
 
 enum NaniteInstanceFlags : uint32_t {
-    kNaniteInstanceFlagNone        = 0u,
-    kNaniteInstanceFlagFlipWinding = 1u << 0,
-    kNaniteInstanceFlagDoubleSided = 1u << 1,
-    kNaniteInstanceFlagAlphaMask   = 1u << 2,
-    kNaniteInstanceFlagAlphaBlend  = 1u << 3,
+    kNaniteInstanceFlagNone         = 0u,
+    kNaniteInstanceFlagFlipWinding  = 1u << 0,
+    kNaniteInstanceFlagDoubleSided  = 1u << 1,
+    kNaniteInstanceFlagAlphaMask    = 1u << 2,
+    kNaniteInstanceFlagAlphaBlend   = 1u << 3,
+    kNaniteInstanceFlagUniformScale = 1u << 4,
 };
 
 struct NaniteBvhNode {
@@ -242,12 +243,20 @@ static_assert(sizeof(NaniteVisShadeRootConstants) == 16 * sizeof(uint32_t), "Mus
 
 struct NaniteHzbRootConstants {
     uint32_t srcSrvIndex;
-    uint32_t dstUavIndex;
-    uint32_t srcMip;
+    uint32_t dstUav0;
+    uint32_t dstUav1;
+    uint32_t dstUav2;
+    uint32_t dstUav3;
     uint32_t srcWidth;
     uint32_t srcHeight;
-    uint32_t dstWidth;
-    uint32_t dstHeight;
-    uint32_t reserved[9];
+    uint32_t mipCountInBatch;
+    uint32_t dstW0;
+    uint32_t dstH0;
+    uint32_t dstW1;
+    uint32_t dstH1;
+    uint32_t dstW2;
+    uint32_t dstH2;
+    uint32_t dstW3;
+    uint32_t dstH3;
 };
 static_assert(sizeof(NaniteHzbRootConstants) == 16 * sizeof(uint32_t), "Must be 16 DWORDs.");
