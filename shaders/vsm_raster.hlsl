@@ -71,7 +71,6 @@ void VsmRasterMS(
     }
 
     if (gtid < vertCount) {
-        const float4x4 mvp = mul(inst.worldMatrix, vsm.clipmaps[level].viewProj);
         const uint pageVertIdx = LoadClusterLocalVertexIndex(
             pagePool, physPage, vsm.pageSizeBytes, cl.pageVertIdxByteOffset, gtid);
 #ifdef ALPHA_MASK
@@ -80,14 +79,16 @@ void VsmRasterMS(
         float2 uv1;
         LoadPageVertexPosAndUvs(pagePool, physPage, vsm.pageSizeBytes, pageVertIdx, posPacked, uv0, uv1);
         const float3 localPos = UnpackPosition(posPacked.x, posPacked.y, inst.posOffset, inst.posScale);
-        outVerts[gtid].position = mul(float4(localPos, 1.0f), mvp);
+        const float3 wp = mul(float4(localPos, 1.0f), inst.worldMatrix).xyz;
+        outVerts[gtid].position = mul(float4(wp, 1.0f), vsm.clipmaps[level].viewProj);
         outVerts[gtid].uv0 = uv0;
         outVerts[gtid].uv1 = uv1;
         outVerts[gtid].matIdx = inst.materialIndex;
 #else
         const uint2 posPacked = LoadPageVertexPositionPacked(pagePool, physPage, vsm.pageSizeBytes, pageVertIdx);
         const float3 localPos = UnpackPosition(posPacked.x, posPacked.y, inst.posOffset, inst.posScale);
-        outVerts[gtid].position = mul(float4(localPos, 1.0f), mvp);
+        const float3 wp = mul(float4(localPos, 1.0f), inst.worldMatrix).xyz;
+        outVerts[gtid].position = mul(float4(wp, 1.0f), vsm.clipmaps[level].viewProj);
 #endif
     }
 
@@ -131,12 +132,31 @@ void VsmRasterPS(
 
 #ifdef ALPHA_MASK
     StructuredBuffer<MaterialData> materials = ResourceDescriptorHeap[materialsSrvIndex];
-    const MaterialData mat = materials[input.matIdx];
-    const float alpha = EvaluateAlphaTest(
-        mat,
-        input.uv0, ddx(input.uv0), ddy(input.uv0),
-        input.uv1, ddx(input.uv1), ddy(input.uv1));
-    if (alpha < mat.alphaCutoff) {
+    const float2 uv0Dx = ddx(input.uv0);
+    const float2 uv0Dy = ddy(input.uv0);
+    const float2 uv1Dx = ddx(input.uv1);
+    const float2 uv1Dy = ddy(input.uv1);
+    float alpha = 1.0f;
+    float cutoff = 0.5f;
+    if (WaveActiveAllEqual(input.matIdx)) {
+        const MaterialData mat = materials[WaveReadLaneFirst(input.matIdx)];
+        cutoff = mat.alphaCutoff;
+        alpha = mat.baseColorFactor.a;
+        if ((mat.flags & MATERIAL_FLAG_HAS_ALBEDO_MAP) != 0u) {
+            alpha *= SampleMaterialTextureScalar(
+                mat.albedoTexIdx, mat.albedoSamplerIdx,
+                input.uv0, uv0Dx, uv0Dy, input.uv1, uv1Dx, uv1Dy,
+                (mat.flags & MATERIAL_FLAG_ALBEDO_UV1) != 0u).a;
+        }
+    } else {
+        const MaterialData mat = materials[input.matIdx];
+        cutoff = mat.alphaCutoff;
+        alpha = EvaluateAlphaTest(
+            mat,
+            input.uv0, uv0Dx, uv0Dy,
+            input.uv1, uv1Dx, uv1Dy);
+    }
+    if (alpha < cutoff) {
         discard;
     }
 #endif

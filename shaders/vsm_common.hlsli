@@ -59,8 +59,34 @@ struct VsmFrameConstants {
     uint            maxBvhQueue;
     uint            maxCandidateGroups;
     uint            maxDrawClusters;
-    uint3           pad;
+    uint            shadowCmpSamplerIndex;
+    float           twoTanSunRadius;
+    uint            pad0;
 };
+
+static const float kVsmInvPhysicalPoolSize = 1.0f / 4096.0f;
+
+static const float2 kVsmVogelBlocker[6] = {
+    float2(+0.28867513f, +0.00000000f),
+    float2(-0.36868444f, +0.33774515f),
+    float2(+0.05643306f, -0.64302564f),
+    float2(+0.46470286f, +0.60612259f),
+    float2(-0.85278689f, -0.15084599f),
+    float2(+0.80783419f, -0.51387799f),
+};
+
+static const float2 kVsmVogelPcf[6] = {
+    float2(+0.12316608f, +0.26108131f),
+    float2(-0.46276366f, -0.18934042f),
+    float2(+0.60563795f, -0.22331445f),
+    float2(-0.34991462f, +0.67889107f),
+    float2(-0.22742294f, -0.83563078f),
+    float2(+0.80942790f, +0.51136401f),
+};
+
+float2 VsmRotate(float2 v, float sinPhi, float cosPhi) {
+    return float2(v.x * cosPhi - v.y * sinPhi, v.x * sinPhi + v.y * cosPhi);
+}
 
 struct VsmPhysicalPageMeta {
     uint ownerVirtualIdx;
@@ -123,7 +149,7 @@ uint VsmSelectClipmapLevelAndBlend(
     const uint level = min(uint(floor(continuousLevel)), VSM_CLIPMAP_LEVELS - 1u);
 
     const float4 clipPos = mul(float4(worldPos, 1.0f), vsm.clipmaps[level].viewProj);
-    const float3 ndc = clipPos.xyz / max(abs(clipPos.w), 1e-6f);
+    const float3 ndc = clipPos.xyz;
     if (max(abs(ndc.x), abs(ndc.y)) > 0.98f) {
         outClipNdc = float3(0.0f, 0.0f, 0.0f);
         outBlendToNext = 0.0f;
@@ -140,7 +166,7 @@ uint VsmSelectClipmapLevelAndBlend(
 
 float SampleVsmPhysicalDepth(
     StructuredBuffer<uint> pageTable,
-    Texture2D<uint> physPool,
+    Texture2D<float> physPool,
     uint level,
     int2 vTexel,
     out bool outValid)
@@ -163,59 +189,92 @@ float SampleVsmPhysicalDepth(
     const uint2 physOrigin = uint2(physIdx & (VSM_PHYS_PAGES_PER_AXIS - 1u), physIdx >> 5u) * VSM_PAGE_SIZE;
     const uint2 physPx = physOrigin + (uint2(vTexel) & (VSM_PAGE_SIZE - 1u));
     outValid = true;
-    return asfloat(physPool.Load(int3(int2(physPx), 0)));
+    return physPool.Load(int3(int2(physPx), 0));
 }
 
-float SampleVsmBilinearShadow(
+float SampleVsmPhysicalDepthCached(
     StructuredBuffer<uint> pageTable,
-    Texture2D<uint> physPool,
+    Texture2D<float> physPool,
+    uint level,
+    int2 vTexel,
+    int2 centerVPage,
+    uint2 centerPhysOrigin,
+    out bool outValid)
+{
+    if (vTexel.x < 0 || vTexel.y < 0 ||
+        vTexel.x >= int(VSM_VIRTUAL_SIZE) || vTexel.y >= int(VSM_VIRTUAL_SIZE)) {
+        outValid = false;
+        return 0.0f;
+    }
+
+    const int2 vPage = vTexel >> VSM_PAGE_SIZE_SHIFT;
+    if (vPage.x == centerVPage.x && vPage.y == centerVPage.y) {
+        const uint2 physPx = centerPhysOrigin + (uint2(vTexel) & (VSM_PAGE_SIZE - 1u));
+        outValid = true;
+        return physPool.Load(int3(int2(physPx), 0));
+    }
+
+    const uint entry = pageTable[level * VSM_PAGES_PER_LEVEL + uint(vPage.y) * VSM_PAGES_PER_AXIS + uint(vPage.x)];
+    if ((entry & VSM_PAGE_ALLOCATED) == 0u) {
+        outValid = false;
+        return 0.0f;
+    }
+
+    const uint physIdx = entry & VSM_PAGE_PHYS_MASK;
+    const uint2 physOrigin = uint2(physIdx & (VSM_PHYS_PAGES_PER_AXIS - 1u), physIdx >> 5u) * VSM_PAGE_SIZE;
+    const uint2 physPx = physOrigin + (uint2(vTexel) & (VSM_PAGE_SIZE - 1u));
+    outValid = true;
+    return physPool.Load(int3(int2(physPx), 0));
+}
+
+float SampleVsmBilinearShadowCached(
+    StructuredBuffer<uint> pageTable,
+    Texture2D<float> physPool,
+    SamplerComparisonState cmpSamp,
     uint level,
     float2 vTexelF,
     float receiverDepth,
+    int2 centerVPage,
+    uint2 centerPhysOrigin,
     out bool outValid)
 {
     const float2 samplePos = vTexelF - 0.5f;
     const int2 p0 = int2(floor(samplePos));
-    const float2 f = frac(samplePos);
 
+    // Fast path: all 4 bilinear taps lie inside a single 128x128 physical page (~98.4% of taps)
+    if (p0.x >= 0 && p0.y >= 0 &&
+        p0.x < int(VSM_VIRTUAL_SIZE - 1u) && p0.y < int(VSM_VIRTUAL_SIZE - 1u)) {
+        const uint2 local = uint2(p0) & (VSM_PAGE_SIZE - 1u);
+        if (local.x < (VSM_PAGE_SIZE - 1u) && local.y < (VSM_PAGE_SIZE - 1u)) {
+            const int2 vPage = p0 >> VSM_PAGE_SIZE_SHIFT;
+            uint2 physOrigin = centerPhysOrigin;
+            if (vPage.x != centerVPage.x || vPage.y != centerVPage.y) {
+                const uint entry = pageTable[level * VSM_PAGES_PER_LEVEL + uint(vPage.y) * VSM_PAGES_PER_AXIS + uint(vPage.x)];
+                if ((entry & VSM_PAGE_ALLOCATED) == 0u) {
+                    outValid = false;
+                    return 1.0f;
+                }
+                const uint physIdx = entry & VSM_PAGE_PHYS_MASK;
+                physOrigin = uint2(physIdx & (VSM_PHYS_PAGES_PER_AXIS - 1u), physIdx >> 5u) * VSM_PAGE_SIZE;
+            }
+            const float2 localF = vTexelF - float2(vPage * int(VSM_PAGE_SIZE));
+            const float2 uv = (float2(physOrigin) + localF) * kVsmInvPhysicalPoolSize;
+            outValid = true;
+            return physPool.SampleCmpLevelZero(cmpSamp, uv, receiverDepth);
+        }
+    }
+
+    const float2 f = frac(samplePos);
     const float w00 = (1.0f - f.x) * (1.0f - f.y);
     const float w10 = f.x * (1.0f - f.y);
     const float w01 = (1.0f - f.x) * f.y;
     const float w11 = f.x * f.y;
 
-    // Fast path: all 4 bilinear taps lie inside the same virtual page (~98.4% of taps)
-    if (p0.x >= 0 && p0.y >= 0 &&
-        p0.x < int(VSM_VIRTUAL_SIZE - 1u) && p0.y < int(VSM_VIRTUAL_SIZE - 1u)) {
-        const uint2 local = uint2(p0) & (VSM_PAGE_SIZE - 1u);
-        if (local.x < (VSM_PAGE_SIZE - 1u) && local.y < (VSM_PAGE_SIZE - 1u)) {
-            const uint2 vPage = uint2(p0) >> VSM_PAGE_SIZE_SHIFT;
-            const uint entry = pageTable[level * VSM_PAGES_PER_LEVEL + vPage.y * VSM_PAGES_PER_AXIS + vPage.x];
-            if ((entry & VSM_PAGE_ALLOCATED) == 0u) {
-                outValid = false;
-                return 1.0f;
-            }
-            const uint physIdx = entry & VSM_PAGE_PHYS_MASK;
-            const uint2 physOrigin = uint2(physIdx & (VSM_PHYS_PAGES_PER_AXIS - 1u), physIdx >> 5u) * VSM_PAGE_SIZE;
-            const int2 px = int2(physOrigin + local);
-
-            const float d00 = asfloat(physPool.Load(int3(px + int2(0, 0), 0)));
-            const float d10 = asfloat(physPool.Load(int3(px + int2(1, 0), 0)));
-            const float d01 = asfloat(physPool.Load(int3(px + int2(0, 1), 0)));
-            const float d11 = asfloat(physPool.Load(int3(px + int2(1, 1), 0)));
-
-            outValid = true;
-            return ((d00 > receiverDepth) ? 0.0f : w00) +
-                   ((d10 > receiverDepth) ? 0.0f : w10) +
-                   ((d01 > receiverDepth) ? 0.0f : w01) +
-                   ((d11 > receiverDepth) ? 0.0f : w11);
-        }
-    }
-
     bool v00 = false, v10 = false, v01 = false, v11 = false;
-    const float d00 = SampleVsmPhysicalDepth(pageTable, physPool, level, p0 + int2(0, 0), v00);
-    const float d10 = SampleVsmPhysicalDepth(pageTable, physPool, level, p0 + int2(1, 0), v10);
-    const float d01 = SampleVsmPhysicalDepth(pageTable, physPool, level, p0 + int2(0, 1), v01);
-    const float d11 = SampleVsmPhysicalDepth(pageTable, physPool, level, p0 + int2(1, 1), v11);
+    const float d00 = SampleVsmPhysicalDepthCached(pageTable, physPool, level, p0 + int2(0, 0), centerVPage, centerPhysOrigin, v00);
+    const float d10 = SampleVsmPhysicalDepthCached(pageTable, physPool, level, p0 + int2(1, 0), centerVPage, centerPhysOrigin, v10);
+    const float d01 = SampleVsmPhysicalDepthCached(pageTable, physPool, level, p0 + int2(0, 1), centerVPage, centerPhysOrigin, v01);
+    const float d11 = SampleVsmPhysicalDepthCached(pageTable, physPool, level, p0 + int2(1, 1), centerVPage, centerPhysOrigin, v11);
 
     float sum = 0.0f;
     float wSum = 0.0f;
@@ -236,22 +295,17 @@ float VsmIgn(float2 px) {
     return frac(52.9829189f * frac(dot(px, float2(0.06711056f, 0.00583715f))));
 }
 
-float2 VsmVogelDisk(uint sampleIdx, uint sampleCount, float phi) {
-    const float goldenAngle = 2.39996323f;
-    const float r = sqrt((float(sampleIdx) + 0.5f) / float(sampleCount));
-    const float theta = float(sampleIdx) * goldenAngle + phi;
-    return float2(cos(theta), sin(theta)) * r;
-}
-
 float EvaluateVsmLevelPcf(
     VsmFrameConstants vsm,
     StructuredBuffer<uint> pageTable,
-    Texture2D<uint> physPool,
+    Texture2D<float> physPool,
+    SamplerComparisonState cmpSamp,
     uint level,
     float3 worldPos,
     float3 worldNormal,
     float sinTheta,
-    float phi,
+    float sinPhi,
+    float cosPhi,
     float continuousTexel,
     float filterWorld,
     out bool outValid)
@@ -260,16 +314,25 @@ float EvaluateVsmLevelPcf(
     const float biasTexel = max(texelWorld, continuousTexel);
     const float3 biasedPos = worldPos + worldNormal * (biasTexel * (1.25f + 1.25f * sinTheta));
     const float4 clipPos = mul(float4(biasedPos, 1.0f), vsm.clipmaps[level].viewProj);
-    const float3 ndc = clipPos.xyz / max(abs(clipPos.w), 1e-6f);
+    const float3 ndc = clipPos.xyz;
     const float2 uv = VsmNdcToUv(ndc.xy);
     const float2 centerTexelF = uv * float(VSM_VIRTUAL_SIZE);
 
-    bool centerValid = false;
-    SampleVsmPhysicalDepth(pageTable, physPool, level, int2(floor(centerTexelF)), centerValid);
-    if (!centerValid) {
+    const int2 centerTexelI = int2(floor(centerTexelF));
+    if (centerTexelI.x < 0 || centerTexelI.y < 0 ||
+        centerTexelI.x >= int(VSM_VIRTUAL_SIZE) || centerTexelI.y >= int(VSM_VIRTUAL_SIZE)) {
         outValid = false;
         return 1.0f;
     }
+    const int2 centerVPage = centerTexelI >> VSM_PAGE_SIZE_SHIFT;
+    const uint centerEntry = pageTable[level * VSM_PAGES_PER_LEVEL + uint(centerVPage.y) * VSM_PAGES_PER_AXIS + uint(centerVPage.x)];
+    if ((centerEntry & VSM_PAGE_ALLOCATED) == 0u) {
+        outValid = false;
+        return 1.0f;
+    }
+    const uint centerPhysIdx = centerEntry & VSM_PAGE_PHYS_MASK;
+    const uint2 centerPhysOrigin = uint2(centerPhysIdx & (VSM_PHYS_PAGES_PER_AXIS - 1u), centerPhysIdx >> 5u) * VSM_PAGE_SIZE;
+    const float2 centerLocalF = centerTexelF - float2(centerVPage * int(VSM_PAGE_SIZE));
 
     outValid = true;
     const float depthRange = max(2.0f * vsm.depthHalfRange, 1e-4f);
@@ -277,14 +340,29 @@ float EvaluateVsmLevelPcf(
     const float receiverDepth = saturate(ndc.z) + receiverBias;
     const float filterRadiusTexels = min(filterWorld / max(texelWorld, 1e-6f), 14.0f);
 
-    // 6-tap rotated Vogel-disk 2x2 bilinear PCF
+    // Interior-page fast path: all 6 hardware PCF taps lie strictly inside [0.5, 127.5] of centerVPage.
+    if (min(centerLocalF.x, centerLocalF.y) >= filterRadiusTexels + 0.5f &&
+        max(centerLocalF.x, centerLocalF.y) <= float(VSM_PAGE_SIZE) - 0.5f - filterRadiusTexels) {
+        const float2 basePx = float2(centerPhysOrigin) + centerLocalF;
+        float shadowSum = 0.0f;
+        [unroll]
+        for (uint i = 0u; i < 6u; ++i) {
+            const float2 offset = VsmRotate(kVsmVogelPcf[i], sinPhi, cosPhi) * filterRadiusTexels;
+            shadowSum += physPool.SampleCmpLevelZero(cmpSamp, (basePx + offset) * kVsmInvPhysicalPoolSize, receiverDepth);
+        }
+        return shadowSum * (1.0f / 6.0f);
+    }
+
+    // 6-tap rotated Vogel-disk 2x2 bilinear PCF with cross-page fallback
     float shadowSum = 0.0f;
     float weightSum = 0.0f;
     [unroll]
     for (uint i = 0u; i < 6u; ++i) {
-        const float2 offset = VsmVogelDisk(i, 6u, phi + 1.13f) * filterRadiusTexels;
+        const float2 offset = VsmRotate(kVsmVogelPcf[i], sinPhi, cosPhi) * filterRadiusTexels;
         bool valid = false;
-        const float s = SampleVsmBilinearShadow(pageTable, physPool, level, centerTexelF + offset, receiverDepth, valid);
+        const float s = SampleVsmBilinearShadowCached(
+            pageTable, physPool, cmpSamp, level, centerTexelF + offset, receiverDepth,
+            centerVPage, centerPhysOrigin, valid);
         if (valid) {
             shadowSum += s;
             weightSum += 1.0f;
@@ -294,15 +372,16 @@ float EvaluateVsmLevelPcf(
 }
 
 float EvaluateVsmLevelShadow(
-    SceneConstants scene,
     VsmFrameConstants vsm,
     StructuredBuffer<uint> pageTable,
-    Texture2D<uint> physPool,
+    Texture2D<float> physPool,
+    SamplerComparisonState cmpSamp,
     uint level,
     float3 worldPos,
     float3 worldNormal,
     float sinTheta,
-    float phi,
+    float sinPhi,
+    float cosPhi,
     float continuousTexel,
     out bool outValid,
     out float outFilterWorld,
@@ -312,18 +391,30 @@ float EvaluateVsmLevelShadow(
     const float biasTexel = max(texelWorld, continuousTexel);
     const float3 biasedPos = worldPos + worldNormal * (biasTexel * (1.25f + 1.25f * sinTheta));
     const float4 clipPos = mul(float4(biasedPos, 1.0f), vsm.clipmaps[level].viewProj);
-    const float3 ndc = clipPos.xyz / max(abs(clipPos.w), 1e-6f);
+    const float3 ndc = clipPos.xyz;
     const float2 uv = VsmNdcToUv(ndc.xy);
     const float2 centerTexelF = uv * float(VSM_VIRTUAL_SIZE);
 
-    bool centerValid = false;
-    const float centerDepth = SampleVsmPhysicalDepth(pageTable, physPool, level, int2(floor(centerTexelF)), centerValid);
-    if (!centerValid) {
+    const int2 centerTexelI = int2(floor(centerTexelF));
+    if (centerTexelI.x < 0 || centerTexelI.y < 0 ||
+        centerTexelI.x >= int(VSM_VIRTUAL_SIZE) || centerTexelI.y >= int(VSM_VIRTUAL_SIZE)) {
         outValid = false;
         outFilterWorld = continuousTexel * 1.15f;
         outEarlyLit = false;
         return 1.0f;
     }
+    const int2 centerVPage = centerTexelI >> VSM_PAGE_SIZE_SHIFT;
+    const uint centerEntry = pageTable[level * VSM_PAGES_PER_LEVEL + uint(centerVPage.y) * VSM_PAGES_PER_AXIS + uint(centerVPage.x)];
+    if ((centerEntry & VSM_PAGE_ALLOCATED) == 0u) {
+        outValid = false;
+        outFilterWorld = continuousTexel * 1.15f;
+        outEarlyLit = false;
+        return 1.0f;
+    }
+    const uint centerPhysIdx = centerEntry & VSM_PAGE_PHYS_MASK;
+    const uint2 centerPhysOrigin = uint2(centerPhysIdx & (VSM_PHYS_PAGES_PER_AXIS - 1u), centerPhysIdx >> 5u) * VSM_PAGE_SIZE;
+    const float2 centerLocalF = centerTexelF - float2(centerVPage * int(VSM_PAGE_SIZE));
+    const float centerDepth = physPool.Load(int3(int2(centerPhysOrigin) + (centerTexelI & int(VSM_PAGE_SIZE - 1u)), 0));
 
     outValid = true;
     const float depthRange = max(2.0f * vsm.depthHalfRange, 1e-4f);
@@ -335,16 +426,34 @@ float EvaluateVsmLevelShadow(
     const float searchRadiusTexels = min(searchWorld / max(texelWorld, 1e-6f), 14.0f);
     float blockerDepthSum = (centerDepth > receiverDepth) ? centerDepth : 0.0f;
     float blockerCount = (centerDepth > receiverDepth) ? 1.0f : 0.0f;
-    [unroll]
-    for (uint i = 0u; i < 6u; ++i) {
-        const float2 offset = VsmVogelDisk(i, 6u, phi) * searchRadiusTexels;
-        bool valid = false;
-        const float d = SampleVsmPhysicalDepth(pageTable, physPool, level, int2(round(centerTexelF + offset)), valid);
-        if (valid && d > receiverDepth) {
-            blockerDepthSum += d;
-            blockerCount += 1.0f;
+
+    if (min(centerLocalF.x, centerLocalF.y) >= searchRadiusTexels + 0.5f &&
+        max(centerLocalF.x, centerLocalF.y) <= float(VSM_PAGE_SIZE) - 0.5f - searchRadiusTexels) {
+        const float2 basePx = float2(centerPhysOrigin) + centerLocalF;
+        [unroll]
+        for (uint i = 0u; i < 6u; ++i) {
+            const float2 offset = VsmRotate(kVsmVogelBlocker[i], sinPhi, cosPhi) * searchRadiusTexels;
+            const float d = physPool.Load(int3(int2(round(basePx + offset)), 0));
+            if (d > receiverDepth) {
+                blockerDepthSum += d;
+                blockerCount += 1.0f;
+            }
+        }
+    } else {
+        [unroll]
+        for (uint i = 0u; i < 6u; ++i) {
+            const float2 offset = VsmRotate(kVsmVogelBlocker[i], sinPhi, cosPhi) * searchRadiusTexels;
+            bool valid = false;
+            const float d = SampleVsmPhysicalDepthCached(
+                pageTable, physPool, level, int2(round(centerTexelF + offset)),
+                centerVPage, centerPhysOrigin, valid);
+            if (valid && d > receiverDepth) {
+                blockerDepthSum += d;
+                blockerCount += 1.0f;
+            }
         }
     }
+
     if (blockerCount <= 0.0f) {
         outFilterWorld = continuousTexel * 1.15f;
         outEarlyLit = true;
@@ -352,23 +461,38 @@ float EvaluateVsmLevelShadow(
     }
 
     outEarlyLit = false;
-    // Contact-hardening penumbra scaled by physical sun angular radius
+    // Contact-hardening penumbra scaled by precomputed physical sun angular radius
     const float avgBlockerDepth = blockerDepthSum / blockerCount;
     const float blockerDistWorld = max(0.0f, (avgBlockerDepth - saturate(ndc.z)) * depthRange);
-    const float penumbraWorld = blockerDistWorld * (2.0f * tan(max(scene.sun.sunAngularRadius, 0.001f)));
+    const float penumbraWorld = blockerDistWorld * vsm.twoTanSunRadius;
     const float minFilterWorld = max(texelWorld * 0.75f, continuousTexel * 1.15f);
     const float maxFilterWorld = 7.0f * continuousTexel;
     outFilterWorld = clamp(penumbraWorld, minFilterWorld, maxFilterWorld);
     const float filterRadiusTexels = min(outFilterWorld / max(texelWorld, 1e-6f), 14.0f);
 
-    // 6-tap rotated Vogel-disk 2x2 bilinear PCF
+    // Interior-page fast path: all 6 hardware PCF taps lie strictly inside [0.5, 127.5] of centerVPage.
+    if (min(centerLocalF.x, centerLocalF.y) >= filterRadiusTexels + 0.5f &&
+        max(centerLocalF.x, centerLocalF.y) <= float(VSM_PAGE_SIZE) - 0.5f - filterRadiusTexels) {
+        const float2 basePx = float2(centerPhysOrigin) + centerLocalF;
+        float shadowSum = 0.0f;
+        [unroll]
+        for (uint i = 0u; i < 6u; ++i) {
+            const float2 offset = VsmRotate(kVsmVogelPcf[i], sinPhi, cosPhi) * filterRadiusTexels;
+            shadowSum += physPool.SampleCmpLevelZero(cmpSamp, (basePx + offset) * kVsmInvPhysicalPoolSize, receiverDepth);
+        }
+        return shadowSum * (1.0f / 6.0f);
+    }
+
+    // 6-tap rotated Vogel-disk 2x2 bilinear PCF with cross-page fallback
     float shadowSum = 0.0f;
     float weightSum = 0.0f;
     [unroll]
     for (uint i = 0u; i < 6u; ++i) {
-        const float2 offset = VsmVogelDisk(i, 6u, phi + 1.13f) * filterRadiusTexels;
+        const float2 offset = VsmRotate(kVsmVogelPcf[i], sinPhi, cosPhi) * filterRadiusTexels;
         bool valid = false;
-        const float s = SampleVsmBilinearShadow(pageTable, physPool, level, centerTexelF + offset, receiverDepth, valid);
+        const float s = SampleVsmBilinearShadowCached(
+            pageTable, physPool, cmpSamp, level, centerTexelF + offset, receiverDepth,
+            centerVPage, centerPhysOrigin, valid);
         if (valid) {
             shadowSum += s;
             weightSum += 1.0f;
@@ -387,7 +511,8 @@ float EvaluateVsmSunShadow(SceneConstants scene, float3 worldPos, float3 worldNo
 
     ConstantBuffer<VsmFrameConstants> vsm = ResourceDescriptorHeap[scene.vsmCbvIndex];
     StructuredBuffer<uint> pageTable = ResourceDescriptorHeap[scene.vsmPageTableSrvIndex];
-    Texture2D<uint> physPool = ResourceDescriptorHeap[scene.vsmPhysicalPoolSrvIndex];
+    Texture2D<float> physPool = ResourceDescriptorHeap[scene.vsmPhysicalPoolSrvIndex];
+    SamplerComparisonState cmpSamp = SamplerDescriptorHeap[vsm.shadowCmpSamplerIndex];
 
     float3 clipNdc;
     float blendToNext;
@@ -397,16 +522,18 @@ float EvaluateVsmSunShadow(SceneConstants scene, float3 worldPos, float3 worldNo
         return 1.0f;
     }
 
-    const float3 lightDir = normalize(scene.sun.sunDirection);
+    const float3 lightDir = scene.sun.sunDirection;
     const float cosTheta = saturate(dot(worldNormal, lightDir));
     const float sinTheta = sqrt(saturate(1.0f - cosTheta * cosTheta));
     const float phi = VsmIgn(screenPx) * 6.2831853f;
+    float sinPhi, cosPhi;
+    sincos(phi, sinPhi, cosPhi);
 
     bool valid0 = false;
     float filterWorld0 = continuousTexel * 1.15f;
     bool earlyLit0 = false;
     const float s0 = EvaluateVsmLevelShadow(
-        scene, vsm, pageTable, physPool, level, worldPos, worldNormal, sinTheta, phi, continuousTexel,
+        vsm, pageTable, physPool, cmpSamp, level, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
         valid0, filterWorld0, earlyLit0);
 
     float shadow = 1.0f;
@@ -416,7 +543,7 @@ float EvaluateVsmSunShadow(SceneConstants scene, float3 worldPos, float3 worldNo
         if (valid0) {
             bool valid1 = false;
             const float s1 = EvaluateVsmLevelPcf(
-                vsm, pageTable, physPool, level + 1u, worldPos, worldNormal, sinTheta, phi, continuousTexel,
+                vsm, pageTable, physPool, cmpSamp, level + 1u, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
                 filterWorld0, valid1);
             shadow = valid1 ? lerp(s0, s1, blendToNext) : s0;
         } else {
@@ -424,7 +551,7 @@ float EvaluateVsmSunShadow(SceneConstants scene, float3 worldPos, float3 worldNo
             float filterWorld1 = 0.0f;
             bool earlyLit1 = false;
             const float s1 = EvaluateVsmLevelShadow(
-                scene, vsm, pageTable, physPool, level + 1u, worldPos, worldNormal, sinTheta, phi, continuousTexel,
+                vsm, pageTable, physPool, cmpSamp, level + 1u, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
                 valid1, filterWorld1, earlyLit1);
             shadow = valid1 ? s1 : 1.0f;
         }
@@ -433,7 +560,7 @@ float EvaluateVsmSunShadow(SceneConstants scene, float3 worldPos, float3 worldNo
         float filterWorld1 = 0.0f;
         bool earlyLit1 = false;
         const float s1 = EvaluateVsmLevelShadow(
-            scene, vsm, pageTable, physPool, level + 1u, worldPos, worldNormal, sinTheta, phi, continuousTexel,
+            vsm, pageTable, physPool, cmpSamp, level + 1u, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
             valid1, filterWorld1, earlyLit1);
         shadow = valid1 ? s1 : 1.0f;
     } else {

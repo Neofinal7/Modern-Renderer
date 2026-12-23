@@ -146,14 +146,14 @@ void NanitePipeline::RenderVisibilityAndShade(
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterRaster1);
 
     // Resolve Phase 1 Depth & downsample Phase 1 HZB pyramid for Phase 2 catch-up
-    m_visibility.ResolveToHzbMip0(
+    const uint32_t fusedMips1 = m_visibility.ResolveToHzbMip0(
         commandList,
         rootSignature,
         depthBuffer,
         m_culling,
         options.enableSwRaster,
         false);
-    m_culling.BuildCurrHzbPyramid(commandList, rootSignature);
+    m_culling.BuildCurrHzbPyramid(commandList, rootSignature, fusedMips1);
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterHzb1);
 
     // Phase 2: Re-test Phase 1 HZB-occluded instances/clusters against Phase 1 HZB (0 popping)
@@ -172,14 +172,14 @@ void NanitePipeline::RenderVisibilityAndShade(
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterRaster2);
 
     // Final Resolve (merge SW + HW VisID & final HZB mip 0), build final HZB pyramid for next frame, sync SW depth to DSV
-    m_visibility.ResolveToHzbMip0(
+    const uint32_t fusedMips2 = m_visibility.ResolveToHzbMip0(
         commandList,
         rootSignature,
         depthBuffer,
         m_culling,
         options.enableSwRaster,
         true);
-    m_culling.BuildCurrHzbPyramid(commandList, rootSignature);
+    m_culling.BuildCurrHzbPyramid(commandList, rootSignature, fusedMips2);
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterHzbFinal);
 
     m_visibility.SyncSwDepthToDsv(
@@ -190,17 +190,15 @@ void NanitePipeline::RenderVisibilityAndShade(
         options.enableSwRaster);
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterSwDsv);
 
-    // Virtual Shadow Maps (page mark, cache shift/alloc, dirty clear, culling, UAV-only raster)
+    // Virtual Shadow Maps (uses resolved HZB Mip 0 directly — zero extra depth transitions)
     if (options.enableShadows) {
-        depthBuffer.TransitionToShaderRead(commandList);
         m_vsm.Execute(
             commandList,
             rootSignature,
             sceneCbvIndex,
-            m_visibility.GetDepthSrvIndex(),
+            m_culling.GetCurrHzbMip0SrvIndex(),
             m_scene,
             true);
-        depthBuffer.TransitionToDepthWrite(commandList);
     }
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterVsm);
 

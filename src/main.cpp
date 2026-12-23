@@ -64,6 +64,11 @@ struct CliOptions {
     bool forceProcedural = false;
     bool showStatsOverlay = true;
     bool perfReport = false;
+    bool headless = false;
+    bool hasCamPos = false;
+    bool hasCamTarget = false;
+    DirectX::XMFLOAT3 camPos{};
+    DirectX::XMFLOAT3 camTarget{};
     uint32_t warmupFrames = 10;
     RenderPath renderPath = RenderPath::Nanite;
     uint32_t viewMode = 0;
@@ -654,6 +659,30 @@ bool ParseCliArgs(CliOptions& outOptions) {
             outOptions.showStatsOverlay = false;
         } else if (arg == L"--perf-report") {
             outOptions.perfReport = true;
+        } else if (arg == L"--headless") {
+            outOptions.headless = true;
+        } else if (arg == L"--cam-pos") {
+            if (i + 3 >= argc ||
+                !ParseFloatRange(argv[i + 1], -100000.0f, 100000.0f, outOptions.camPos.x) ||
+                !ParseFloatRange(argv[i + 2], -100000.0f, 100000.0f, outOptions.camPos.y) ||
+                !ParseFloatRange(argv[i + 3], -100000.0f, 100000.0f, outOptions.camPos.z)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing values for --cam-pos X Y Z.\n");
+                ok = false;
+                break;
+            }
+            outOptions.hasCamPos = true;
+            i += 3;
+        } else if (arg == L"--cam-target") {
+            if (i + 3 >= argc ||
+                !ParseFloatRange(argv[i + 1], -100000.0f, 100000.0f, outOptions.camTarget.x) ||
+                !ParseFloatRange(argv[i + 2], -100000.0f, 100000.0f, outOptions.camTarget.y) ||
+                !ParseFloatRange(argv[i + 3], -100000.0f, 100000.0f, outOptions.camTarget.z)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing values for --cam-target X Y Z.\n");
+                ok = false;
+                break;
+            }
+            outOptions.hasCamTarget = true;
+            i += 3;
         } else if (arg == L"--warmup") {
             if (i + 1 >= argc || !ParseUnsignedInt(argv[i + 1], outOptions.warmupFrames)) {
                 std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --warmup.\n");
@@ -897,7 +926,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         .hIconSm = nullptr,
     };
 
-    const bool skipStartupDialog = (cli.maxFrames > 0);
+    const bool skipStartupDialog = (cli.maxFrames > 0) || cli.headless;
 
     if (!RegisterClassExW(&wc)) {
         ReportStartupError(
@@ -907,8 +936,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         return 1;
     }
 
+    const DWORD windowExStyle = cli.headless ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) : 0;
+    const DWORD windowStyle = cli.headless ? WS_POPUP : WS_OVERLAPPEDWINDOW;
     RECT windowRect{ 0, 0, kInitialWidth, kInitialHeight };
-    AdjustWindowRectEx(&windowRect, WS_OVERLAPPEDWINDOW, FALSE, 0);
+    AdjustWindowRectEx(&windowRect, windowStyle, FALSE, windowExStyle);
 
     AppState app{};
     app.viewMode = cli.viewMode;
@@ -928,12 +959,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     app.cameraExposure.iso = cli.iso;
 
     HWND hwnd = CreateWindowExW(
-        0,
+        windowExStyle,
         kWindowClassName,
         kWindowTitle,
-        WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
+        windowStyle,
+        cli.headless ? 0 : CW_USEDEFAULT,
+        cli.headless ? 0 : CW_USEDEFAULT,
         windowRect.right - windowRect.left,
         windowRect.bottom - windowRect.top,
         nullptr,
@@ -952,10 +983,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     RECT clientRect{};
     GetClientRect(hwnd, &clientRect);
     const uint32_t clientWidth = static_cast<uint32_t>(clientRect.right - clientRect.left);
-    const uint32_t clientHeight = static_cast<uint32_t>(clientRect.bottom - clientRect.top);
+    const uint32_t clientHeight = static_cast<uint32_t>(clientRect.top < clientRect.bottom ? clientRect.bottom - clientRect.top : 0);
 
-    ShowWindow(hwnd, nCmdShow);
-    UpdateWindow(hwnd);
+    if (!cli.headless) {
+        ShowWindow(hwnd, nCmdShow);
+        UpdateWindow(hwnd);
+    }
 
     LoadingScreen loadingScreen;
     if (!skipStartupDialog) {
@@ -1004,9 +1037,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         aspectRatio,
         nearPlane);
     app.camera.SetMoveSpeed(std::max(1.0f, sceneRadius * 2.0f));
-    app.camera.LookAt(
-        DirectX::XMFLOAT3{ sceneCenter.x, sceneCenter.y, sceneCenter.z - sceneRadius * 2.5f },
-        sceneCenter);
+    if (cli.hasCamPos && cli.hasCamTarget) {
+        app.camera.LookAt(cli.camPos, cli.camTarget);
+    } else {
+        app.camera.LookAt(
+            DirectX::XMFLOAT3{ sceneCenter.x, sceneCenter.y, sceneCenter.z - sceneRadius * 2.5f },
+            sceneCenter);
+    }
 
     LARGE_INTEGER freq{};
     LARGE_INTEGER prevCounter{};
@@ -1049,7 +1086,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         app.smoothedFps = (app.smoothedCpuMs > 1e-4f) ? 1000.0f / app.smoothedCpuMs : 0.0f;
 
         titleUpdateTimer += frameSeconds;
-        if (titleUpdateTimer >= 0.25f) {
+        if (!cli.headless && titleUpdateTimer >= 0.25f) {
             titleUpdateTimer = 0.0f;
             wchar_t title[256];
             swprintf_s(

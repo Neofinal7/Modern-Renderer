@@ -321,6 +321,7 @@ bool VirtualShadowMap::Initialize(Dx12Context& dx12) {
         return false;
     }
 
+    m_shadowCmpSamplerIndex = dx12.GetSamplerManager().GetDefaultShadowCmpLinearClampIndex();
     m_initialized = true;
     std::fprintf(stderr, "[VSM] Initialized Virtual Shadow Maps (%u levels, %ux%u virtual, %ux%u physical pool = %u pages).\n",
         kClipmapLevels, kVirtualSize, kVirtualSize, kPhysicalPoolSize, kPhysicalPoolSize, kMaxPhysicalPages);
@@ -520,7 +521,7 @@ bool VirtualShadowMap::CreateResources(Dx12Context& dx12) {
         .Height = kPhysicalPoolSize,
         .DepthOrArraySize = 1,
         .MipLevels = 1,
-        .Format = DXGI_FORMAT_R32_UINT,
+        .Format = DXGI_FORMAT_R32_TYPELESS,
         .SampleDesc = { 1, 0 },
         .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
         .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -542,7 +543,7 @@ bool VirtualShadowMap::CreateResources(Dx12Context& dx12) {
         return false;
     }
     const D3D12_SHADER_RESOURCE_VIEW_DESC poolSrv{
-        .Format = DXGI_FORMAT_R32_UINT,
+        .Format = DXGI_FORMAT_R32_FLOAT,
         .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
         .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         .Texture2D = { .MostDetailedMip = 0, .MipLevels = 1, .PlaneSlice = 0, .ResourceMinLODClamp = 0.0f },
@@ -569,7 +570,7 @@ bool VirtualShadowMap::CreateResources(Dx12Context& dx12) {
         !CreateBuffer(dx12, m_opaqueDrawQueue, kMaxDrawClusterCapacity, 8, true, true, L"VsmOpaqueDrawQueue") ||
         !CreateBuffer(dx12, m_alphaMaskDrawQueue, kMaxDrawClusterCapacity, 8, true, true, L"VsmMaskDrawQueue") ||
         !CreateBuffer(dx12, m_countersBuffer, kCounterCount, 4, true, true, L"VsmCounters") ||
-        !CreateBuffer(dx12, m_indirectArgsBuffer, 6 * 3, 4, false, true, L"VsmIndirectArgs")) {
+        !CreateBuffer(dx12, m_indirectArgsBuffer, 7 * 3, 4, false, true, L"VsmIndirectArgs")) {
         return false;
     }
 
@@ -893,6 +894,9 @@ VsmSceneBindings VirtualShadowMap::BeginFrame(
     fc.maxBvhQueue = kMaxBvhQueueCapacity;
     fc.maxCandidateGroups = kMaxCandidateGroupCapacity;
     fc.maxDrawClusters = kMaxDrawClusterCapacity;
+    fc.shadowCmpSamplerIndex = m_shadowCmpSamplerIndex;
+    fc.twoTanSunRadius = 2.0f * std::tan(std::max(sunSettings.angularRadius, 0.001f));
+    fc.pad0 = 0u;
 
     std::memcpy(m_frameConstantsMapped[slot], &fc, sizeof(fc));
     m_currentCbvIndex = m_frameConstantsCbvIndices[slot];
@@ -940,30 +944,28 @@ void VirtualShadowMap::Execute(
         .reserved1 = 0u,
     };
 
-    // 1. Clear counters & level dirty flags
+    // 1. Batch pre-transitions for ClearCounters & CacheShift (disjoint buffers, zero barrier between them)
     TransitionBuffers(commandList, {
         { &m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
         { &m_levelDirtyFlagsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &prevPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, false },
+        { &currPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_physMetaBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
     });
     commandList->SetPipelineState(m_clearCountersPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
     commandList->Dispatch(1, 1, 1);
 
     // 2. Cache shift from previous page table
-    TransitionBuffers(commandList, {
-        { &prevPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, false },
-        { &currPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
-        { &m_physMetaBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
-    });
     commandList->SetPipelineState(m_cacheShiftPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
     commandList->Dispatch(kPagesPerAxis / 8u, kPagesPerAxis / 8u, kClipmapLevels);
 
-    // 3. Mark requested pages from resolved screen depth buffer
+    // 3. Mark requested pages from resolved screen depth buffer (2x2 pixels per thread)
     TransitionBuffer(commandList, currPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
     commandList->SetPipelineState(m_markPagesPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
-    commandList->Dispatch((m_screenWidth + 7u) / 8u, (m_screenHeight + 7u) / 8u, 1);
+    commandList->Dispatch((m_screenWidth + 15u) / 16u, (m_screenHeight + 15u) / 16u, 1);
 
     // 4. Build free & evict lists
     TransitionBuffers(commandList, {
@@ -988,28 +990,11 @@ void VirtualShadowMap::Execute(
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
     commandList->Dispatch(kTotalVirtualPages / 64u, 1, 1);
 
-    // 6. Build indirect dispatch args for clearing dirty pages
-    TransitionBuffers(commandList, {
-        { &m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
-        { &m_indirectArgsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
-    });
-    commandList->SetPipelineState(m_buildClearIndPso.Get());
-    commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
-    commandList->Dispatch(1, 1, 1);
-
-    // 7. Clear dirty 128x128 physical pages to Reverse-Z 0.0f
-    TransitionBuffers(commandList, {
-        { &m_indirectArgsBuffer, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, false },
-        { &m_dirtyPagesBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
-    });
-    TransitionPhysicalPool(commandList, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
-    commandList->SetPipelineState(m_clearDirtyPso.Get());
-    commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
-    commandList->ExecuteIndirect(m_dispatchCmdSig.Get(), 1, m_indirectArgsBuffer.allocation->GetResource(), 0, nullptr, 0);
-
-    // 8. Build compact dirty-page bitmask per row/level
+    // 6. Build compact dirty-page bitmask per row/level AND fused indirect args (slot 0 clear-dirty, slot 6 instance-cull)
     TransitionBuffers(commandList, {
         { &currPT, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_countersBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
+        { &m_indirectArgsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
         { &m_dirtyRowMasksBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
         { &m_levelDirtyFlagsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
     });
@@ -1017,8 +1002,10 @@ void VirtualShadowMap::Execute(
     commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
     commandList->Dispatch(1, 1, 1);
 
-    // 9. GPU-driven Nanite shadow culling against dirty page masks
+    // 7. Batch transitions and run ClearDirtyPagesCS + InstanceCullCS with zero barrier between them (disjoint resources)
     TransitionBuffers(commandList, {
+        { &m_indirectArgsBuffer, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, false },
+        { &m_dirtyPagesBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
         { &m_dirtyRowMasksBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, false },
         { &m_levelDirtyFlagsBuffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, false },
         { &m_bvhQueueA, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
@@ -1027,7 +1014,12 @@ void VirtualShadowMap::Execute(
         { &m_opaqueDrawQueue, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
         { &m_alphaMaskDrawQueue, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true },
     });
+    TransitionPhysicalPool(commandList, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, true);
+    commandList->SetPipelineState(m_clearDirtyPso.Get());
+    commandList->SetComputeRoot32BitConstants(0, 16, &pageRc, 0);
+    commandList->ExecuteIndirect(m_dispatchCmdSig.Get(), 1, m_indirectArgsBuffer.allocation->GetResource(), 0, nullptr, 0);
 
+    // 8. GPU-driven Nanite shadow culling against dirty page masks (0 groups when dirtyPages == 0!)
     VsmCullRootConstants cullRc{
         .vsmCbvIndex = m_currentCbvIndex,
         .instancesSrvIndex = scene.GetInstancesSrvIndex(),
@@ -1047,11 +1039,10 @@ void VirtualShadowMap::Execute(
         .auxIndex = 0u,
     };
 
-    const uint32_t instCount = scene.GetInstanceCount();
-    if (instCount > 0u) {
+    if (scene.GetInstanceCount() > 0u) {
         commandList->SetPipelineState(m_instanceCullPso.Get());
         commandList->SetComputeRoot32BitConstants(0, 16, &cullRc, 0);
-        commandList->Dispatch((instCount + 63u) / 64u, 1, 1);
+        commandList->ExecuteIndirect(m_dispatchCmdSig.Get(), 1, m_indirectArgsBuffer.allocation->GetResource(), 6u * 12u, nullptr, 0);
     }
 
     // Ping-pong BVH traversal

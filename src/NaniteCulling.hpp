@@ -83,9 +83,13 @@ public:
 
     // Call before ResolveVisAndDepthCS writes HZB Mip 0, and after it finishes to build Mips 1..N-1.
     void PrepareCurrHzbMip0ForWrite(ID3D12GraphicsCommandList10* commandList);
+    // Prepares mips 0..maxMip (inclusive) for UAV write (fused Resolve+HZB) and returns count of downsampled mips (1..4) that fit safely inside a 16x16 LDS tile.
+    [[nodiscard]] uint32_t PrepareCurrHzbMipsForFusedResolve(ID3D12GraphicsCommandList10* commandList);
+    void FinalizeCurrHzbMipsAfterFusedResolve(ID3D12GraphicsCommandList10* commandList, uint32_t dstMipCount);
     void BuildCurrHzbPyramid(
         ID3D12GraphicsCommandList10* commandList,
-        ID3D12RootSignature* rootSignature);
+        ID3D12RootSignature* rootSignature,
+        uint32_t startBaseMip = 0u);
 
     void ExecutePhase2Cull(
         ID3D12GraphicsCommandList10* commandList,
@@ -118,6 +122,10 @@ public:
 
     [[nodiscard]] uint32_t GetCurrHzbMip0UavIndex() const noexcept {
         return m_hzbPyramids[m_currHzbIdx].mipUavIndices.empty() ? UINT32_MAX : m_hzbPyramids[m_currHzbIdx].mipUavIndices[0];
+    }
+    [[nodiscard]] uint32_t GetCurrHzbMipUavIndex(uint32_t mip) const noexcept {
+        const auto& uavs = m_hzbPyramids[m_currHzbIdx].mipUavIndices;
+        return (mip < uavs.size()) ? uavs[mip] : UINT32_MAX;
     }
     [[nodiscard]] uint32_t GetCurrHzbMip0SrvIndex() const noexcept {
         return m_hzbPyramids[m_currHzbIdx].mipSrvIndices.empty() ? UINT32_MAX : m_hzbPyramids[m_currHzbIdx].mipSrvIndices[0];
@@ -233,6 +241,7 @@ private:
     uint32_t m_currHzbIdx = 0;
     uint32_t m_width = 0;
     uint32_t m_height = 0;
+    uint32_t m_pointClampSamplerIndex = UINT32_MAX;
 
     DirectX::XMFLOAT4X4 m_prevViewProj{};
     DirectX::XMFLOAT4X4 m_prevView{};

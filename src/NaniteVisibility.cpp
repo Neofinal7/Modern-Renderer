@@ -168,9 +168,12 @@ NaniteVisibility::~NaniteVisibility() {
     m_hwVisAlphaMaskPso.Reset();
     m_swRasterOpaquePso.Reset();
     m_resolveVisPso.Reset();
+    m_resolveAndHzbPso.Reset();
     m_swDepthToDsvPso.Reset();
     m_visShadePso.Reset();
+    m_visShadeLitPso.Reset();
     m_alphaBlendPso.Reset();
+    m_alphaBlendLitPso.Reset();
     m_hwVisRtvHeap.Reset();
     m_hwVisAllocation.Reset();
     m_swVisAllocation.Reset();
@@ -231,9 +234,12 @@ void NaniteVisibility::Shutdown(Dx12Context& dx12) {
     m_hwVisAlphaMaskPso.Reset();
     m_swRasterOpaquePso.Reset();
     m_resolveVisPso.Reset();
+    m_resolveAndHzbPso.Reset();
     m_swDepthToDsvPso.Reset();
     m_visShadePso.Reset();
+    m_visShadeLitPso.Reset();
     m_alphaBlendPso.Reset();
+    m_alphaBlendLitPso.Reset();
     m_hwVisRtvHeap.Reset();
 
     m_supportsSwRaster = false;
@@ -422,7 +428,9 @@ bool NaniteVisibility::CreatePipelines(Dx12Context& dx12) {
 
     if (!CreateComputePso(dx12, shaderDir / L"nanite_clear_vis.cs.dxil", L"NaniteClearVisPSO", m_clearVisPso) ||
         !CreateComputePso(dx12, shaderDir / L"nanite_resolve_vis.cs.dxil", L"NaniteResolveVisPSO", m_resolveVisPso) ||
-        !CreateComputePso(dx12, shaderDir / L"nanite_vis_shade.cs.dxil", L"NaniteVisShadePSO", m_visShadePso)) {
+        !CreateComputePso(dx12, shaderDir / L"nanite_resolve_and_hzb.cs.dxil", L"NaniteResolveAndHzbPSO", m_resolveAndHzbPso) ||
+        !CreateComputePso(dx12, shaderDir / L"nanite_vis_shade.cs.dxil", L"NaniteVisShadePSO", m_visShadePso) ||
+        !CreateComputePso(dx12, shaderDir / L"nanite_vis_shade_lit.cs.dxil", L"NaniteVisShadeLitPSO", m_visShadeLitPso)) {
         return false;
     }
 
@@ -458,7 +466,18 @@ bool NaniteVisibility::CreatePipelines(Dx12Context& dx12) {
             D3D12_COMPARISON_FUNC_GREATER_EQUAL,
             true,
             L"NaniteAlphaBlendPSO",
-            m_alphaBlendPso)) {
+            m_alphaBlendPso) ||
+        !CreateMeshGraphicsPso(
+            dx12,
+            shaderDir / L"nanite_alpha_blend.ms.dxil",
+            shaderDir / L"nanite_alpha_blend_lit.ps.dxil",
+            hdrRtFormats,
+            DepthBuffer::kFormat,
+            false,
+            D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+            true,
+            L"NaniteAlphaBlendLitPSO",
+            m_alphaBlendLitPso)) {
         return false;
     }
 
@@ -734,7 +753,7 @@ void NaniteVisibility::RenderPhase(
     }
 }
 
-void NaniteVisibility::ResolveToHzbMip0(
+uint32_t NaniteVisibility::ResolveToHzbMip0(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
     DepthBuffer& depthBuffer,
@@ -742,7 +761,7 @@ void NaniteVisibility::ResolveToHzbMip0(
     bool enableSwRaster,
     bool mergeFinalVisId) {
     if (!m_initialized) {
-        return;
+        return 0u;
     }
 
     const bool useSw = m_supportsSwRaster && enableSwRaster && m_swClearedThisFrame;
@@ -761,6 +780,39 @@ void NaniteVisibility::ResolveToHzbMip0(
             D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    }
+
+    if (culling.GetHzbMipCount() > 1u && m_resolveAndHzbPso) {
+        const uint32_t dstMipCount = culling.PrepareCurrHzbMipsForFusedResolve(commandList);
+        const uint32_t dstW1 = std::max(1u, m_width >> 1u);
+        const uint32_t dstH1 = std::max(1u, m_height >> 1u);
+
+        const uint32_t rc[16] = {
+            m_depthSrvIndex,
+            useSw ? m_swVisSrvIndex : UINT32_MAX,
+            (mergeFinalVisId && useSw) ? m_hwVisUavIndex : UINT32_MAX,
+            culling.GetCurrHzbMipUavIndex(0u),
+            culling.GetCurrHzbMipUavIndex(1u),
+            (dstMipCount >= 2u) ? culling.GetCurrHzbMipUavIndex(2u) : 0u,
+            (dstMipCount >= 3u) ? culling.GetCurrHzbMipUavIndex(3u) : 0u,
+            (dstMipCount >= 4u) ? culling.GetCurrHzbMipUavIndex(4u) : 0u,
+            m_width,
+            m_height,
+            dstMipCount,
+            mergeFinalVisId ? 1u : 0u,
+            dstW1,
+            dstH1,
+            0u,
+            0u,
+        };
+
+        commandList->SetComputeRootSignature(rootSignature);
+        commandList->SetPipelineState(m_resolveAndHzbPso.Get());
+        commandList->SetComputeRoot32BitConstants(0, 16, rc, 0);
+        commandList->Dispatch((dstW1 + 15u) / 16u, (dstH1 + 15u) / 16u, 1);
+
+        culling.FinalizeCurrHzbMipsAfterFusedResolve(commandList, dstMipCount);
+        return dstMipCount;
     }
 
     culling.PrepareCurrHzbMip0ForWrite(commandList);
@@ -788,6 +840,7 @@ void NaniteVisibility::ResolveToHzbMip0(
     commandList->SetPipelineState(m_resolveVisPso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &rc, 0);
     commandList->Dispatch(ComputeGroups8(m_width), ComputeGroups8(m_height), 1);
+    return 0u;
 }
 
 void NaniteVisibility::SyncSwDepthToDsv(
@@ -882,7 +935,7 @@ void NaniteVisibility::ShadeVisibilityBuffer(
     };
 
     commandList->SetComputeRootSignature(rootSignature);
-    commandList->SetPipelineState(m_visShadePso.Get());
+    commandList->SetPipelineState((viewMode == 0u && m_visShadeLitPso) ? m_visShadeLitPso.Get() : m_visShadePso.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &rc, 0);
     commandList->Dispatch(ComputeGroups8(m_width), ComputeGroups8(m_height), 1);
 }
@@ -923,7 +976,7 @@ void NaniteVisibility::RenderAlphaBlend(
     };
 
     commandList->SetGraphicsRootSignature(rootSignature);
-    commandList->SetPipelineState(m_alphaBlendPso.Get());
+    commandList->SetPipelineState((viewMode == 0u && m_alphaBlendLitPso) ? m_alphaBlendLitPso.Get() : m_alphaBlendPso.Get());
     commandList->SetGraphicsRoot32BitConstants(0, 16, &rc, 0);
     commandList->ExecuteIndirect(
         culling.GetDispatchMeshCommandSignature(),

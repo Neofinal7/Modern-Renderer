@@ -231,6 +231,7 @@ bool NaniteCulling::Initialize(
     m_supportsSwRaster = supportsSwRaster;
     m_width = width;
     m_height = height;
+    m_pointClampSamplerIndex = dx12.GetSamplerManager().GetDefaultPointClampIndex();
     m_currHzbIdx = 0;
     m_hasValidPrevHzb = false;
     m_indirectInArgState = false;
@@ -985,14 +986,45 @@ void NaniteCulling::ExecutePhase1Cull(
         SetCullRootConstants(commandList, scene, m_queueTableCbvIndices[bvhVariant], m_phase2Instances.uavIndex, prevHzb.fullSrvIndex);
         commandList->ExecuteIndirect(m_dispatchCmdSig.Get(), 1, indirectRes, argOffset, nullptr, 0);
 
-        EmitUavBufferBarriers(commandList, {
-            m_countersBuffer.allocation->GetResource(),
-            isB ? m_bvhQueueA.allocation->GetResource() : m_bvhQueueB.allocation->GetResource(),
-            m_candidateGroups.allocation->GetResource(),
-            m_phase2BvhQueue.allocation->GetResource(),
-        });
-
-        TransitionIndirectArgs(commandList, false);
+        {
+            D3D12_BUFFER_BARRIER barriers[6]{};
+            uint32_t count = 0;
+            auto addUav = [&](ID3D12Resource* res) {
+                if (res) {
+                    barriers[count++] = D3D12_BUFFER_BARRIER{
+                        .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        .pResource = res,
+                        .Offset = 0,
+                        .Size = UINT64_MAX,
+                    };
+                }
+            };
+            addUav(m_countersBuffer.allocation->GetResource());
+            addUav(isB ? m_bvhQueueA.allocation->GetResource() : m_bvhQueueB.allocation->GetResource());
+            addUav(m_candidateGroups.allocation->GetResource());
+            addUav(m_phase2BvhQueue.allocation->GetResource());
+            if (m_indirectInArgState) {
+                barriers[count++] = D3D12_BUFFER_BARRIER{
+                    .SyncBefore = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                    .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    .AccessBefore = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                    .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    .pResource = m_indirectArgsBuffer.allocation->GetResource(),
+                    .Offset = 0,
+                    .Size = UINT64_MAX,
+                };
+                m_indirectInArgState = false;
+            }
+            const D3D12_BARRIER_GROUP group{
+                .Type = D3D12_BARRIER_TYPE_BUFFER,
+                .NumBarriers = count,
+                .pBufferBarriers = barriers,
+            };
+            commandList->Barrier(1, &group);
+        }
         commandList->SetPipelineState(m_buildIndirectArgsPso.Get());
         SetCullRootConstants(commandList, scene, m_queueTableCbvIndices[resetVariant], m_phase2Instances.uavIndex, prevHzb.fullSrvIndex);
         commandList->Dispatch(1, 1, 1);
@@ -1056,30 +1088,138 @@ void NaniteCulling::PrepareCurrHzbMip0ForWrite(ID3D12GraphicsCommandList10* comm
     currHzb.mipLayouts[0] = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
 }
 
+uint32_t NaniteCulling::PrepareCurrHzbMipsForFusedResolve(ID3D12GraphicsCommandList10* commandList) {
+    HzbPyramid& currHzb = m_hzbPyramids[m_currHzbIdx];
+    if (currHzb.mipCount <= 1u) {
+        PrepareCurrHzbMip0ForWrite(commandList);
+        return 0u;
+    }
+
+    std::vector<uint32_t> mipWidths(currHzb.mipCount, 1u);
+    std::vector<uint32_t> mipHeights(currHzb.mipCount, 1u);
+    mipWidths[0] = currHzb.width;
+    mipHeights[0] = currHzb.height;
+    for (uint32_t m = 1; m < currHzb.mipCount; ++m) {
+        mipWidths[m] = std::max(1u, mipWidths[m - 1u] >> 1u);
+        mipHeights[m] = std::max(1u, mipHeights[m - 1u] >> 1u);
+    }
+
+    uint32_t dstMipCount = 1u;
+    for (uint32_t k = 1u; k < 4u && (1u + k) < currHzb.mipCount; ++k) {
+        const uint32_t prevW = mipWidths[k];
+        const uint32_t prevH = mipHeights[k];
+        const uint32_t tileSize = 16u >> (k - 1u); // 16, 8, 4
+        const bool oddCrossX = (prevW > 1u) && ((prevW & 1u) != 0u) && ((prevW % tileSize) == 1u);
+        const bool oddCrossY = (prevH > 1u) && ((prevH & 1u) != 0u) && ((prevH % tileSize) == 1u);
+        if (oddCrossX || oddCrossY) {
+            break;
+        }
+        ++dstMipCount;
+    }
+
+    D3D12_TEXTURE_BARRIER barriers[5]{};
+    UINT32 count = 0;
+    const uint32_t totalMips = 1u + dstMipCount;
+    for (uint32_t m = 0; m < totalMips; ++m) {
+        if (currHzb.mipLayouts[m] == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS) {
+            continue;
+        }
+        const bool fromUndefined = (currHzb.mipLayouts[m] == D3D12_BARRIER_LAYOUT_UNDEFINED);
+        barriers[count++] = D3D12_TEXTURE_BARRIER{
+            .SyncBefore = fromUndefined ? D3D12_BARRIER_SYNC_NONE : D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .AccessBefore = fromUndefined ? D3D12_BARRIER_ACCESS_NO_ACCESS : D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .LayoutBefore = currHzb.mipLayouts[m],
+            .LayoutAfter = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            .pResource = currHzb.allocation->GetResource(),
+            .Subresources = {
+                .IndexOrFirstMipLevel = m,
+                .NumMipLevels = 1,
+                .FirstArraySlice = 0,
+                .NumArraySlices = 1,
+                .FirstPlane = 0,
+                .NumPlanes = 1,
+            },
+            .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        currHzb.mipLayouts[m] = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
+    }
+    if (count > 0) {
+        const D3D12_BARRIER_GROUP group{
+            .Type = D3D12_BARRIER_TYPE_TEXTURE,
+            .NumBarriers = count,
+            .pTextureBarriers = barriers,
+        };
+        commandList->Barrier(1, &group);
+    }
+    return dstMipCount;
+}
+
+void NaniteCulling::FinalizeCurrHzbMipsAfterFusedResolve(ID3D12GraphicsCommandList10* commandList, uint32_t dstMipCount) {
+    HzbPyramid& currHzb = m_hzbPyramids[m_currHzbIdx];
+    const uint32_t totalMips = std::min(currHzb.mipCount, 1u + dstMipCount);
+    D3D12_TEXTURE_BARRIER barriers[5]{};
+    UINT32 count = 0;
+    for (uint32_t m = 0; m < totalMips; ++m) {
+        if (currHzb.mipLayouts[m] == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE) {
+            continue;
+        }
+        barriers[count++] = D3D12_TEXTURE_BARRIER{
+            .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            .LayoutBefore = currHzb.mipLayouts[m],
+            .LayoutAfter = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            .pResource = currHzb.allocation->GetResource(),
+            .Subresources = {
+                .IndexOrFirstMipLevel = m,
+                .NumMipLevels = 1,
+                .FirstArraySlice = 0,
+                .NumArraySlices = 1,
+                .FirstPlane = 0,
+                .NumPlanes = 1,
+            },
+            .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        currHzb.mipLayouts[m] = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+    }
+    if (count > 0) {
+        const D3D12_BARRIER_GROUP group{
+            .Type = D3D12_BARRIER_TYPE_TEXTURE,
+            .NumBarriers = count,
+            .pTextureBarriers = barriers,
+        };
+        commandList->Barrier(1, &group);
+    }
+}
+
 void NaniteCulling::BuildCurrHzbPyramid(
     ID3D12GraphicsCommandList10* commandList,
-    ID3D12RootSignature* rootSignature) {
+    ID3D12RootSignature* rootSignature,
+    uint32_t startBaseMip) {
     HzbPyramid& currHzb = m_hzbPyramids[m_currHzbIdx];
-    if (currHzb.mipCount == 0) {
+    if (currHzb.mipCount == 0 || startBaseMip + 1u >= currHzb.mipCount) {
         return;
     }
 
-    // Batch Mip 0 -> SRV and ALL Mips 1..mipCount-1 -> UAV in a single Barrier() call.
+    // Batch srcMip -> SRV (if needed) and mips (startBaseMip+1)..mipCount-1 -> UAV in a single Barrier() call.
     {
         std::vector<D3D12_TEXTURE_BARRIER> barriers;
         barriers.reserve(currHzb.mipCount);
 
-        if (currHzb.mipLayouts[0] != D3D12_BARRIER_LAYOUT_SHADER_RESOURCE) {
+        if (currHzb.mipLayouts[startBaseMip] != D3D12_BARRIER_LAYOUT_SHADER_RESOURCE) {
             barriers.push_back(D3D12_TEXTURE_BARRIER{
                 .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                 .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                 .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                 .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                .LayoutBefore = currHzb.mipLayouts[0],
+                .LayoutBefore = currHzb.mipLayouts[startBaseMip],
                 .LayoutAfter = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
                 .pResource = currHzb.allocation->GetResource(),
                 .Subresources = {
-                    .IndexOrFirstMipLevel = 0,
+                    .IndexOrFirstMipLevel = startBaseMip,
                     .NumMipLevels = 1,
                     .FirstArraySlice = 0,
                     .NumArraySlices = 1,
@@ -1088,10 +1228,10 @@ void NaniteCulling::BuildCurrHzbPyramid(
                 },
                 .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
             });
-            currHzb.mipLayouts[0] = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+            currHzb.mipLayouts[startBaseMip] = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
         }
 
-        for (uint32_t m = 1; m < currHzb.mipCount; ++m) {
+        for (uint32_t m = startBaseMip + 1u; m < currHzb.mipCount; ++m) {
             if (currHzb.mipLayouts[m] == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS) {
                 continue;
             }
@@ -1127,10 +1267,6 @@ void NaniteCulling::BuildCurrHzbPyramid(
         }
     }
 
-    if (currHzb.mipCount <= 1u) {
-        return;
-    }
-
     // Precompute exact mip dimensions.
     std::vector<uint32_t> mipWidths(currHzb.mipCount, 1u);
     std::vector<uint32_t> mipHeights(currHzb.mipCount, 1u);
@@ -1144,7 +1280,7 @@ void NaniteCulling::BuildCurrHzbPyramid(
     commandList->SetComputeRootSignature(rootSignature);
     commandList->SetPipelineState(m_hzbDownsamplePso.Get());
 
-    uint32_t baseMip = 0u;
+    uint32_t baseMip = startBaseMip;
     while (baseMip + 1u < currHzb.mipCount) {
         uint32_t batchCount = 1u;
         for (uint32_t k = 1u; k < 4u && (baseMip + 1u + k) < currHzb.mipCount; ++k) {
@@ -1180,7 +1316,7 @@ void NaniteCulling::BuildCurrHzbPyramid(
             .dstW2 = (batchCount >= 3u) ? mipWidths[m2] : 0u,
             .dstH2 = (batchCount >= 3u) ? mipHeights[m2] : 0u,
             .dstW3 = (batchCount >= 4u) ? mipWidths[m3] : 0u,
-            .dstH3 = (batchCount >= 4u) ? mipHeights[m3] : 0u,
+            .dstH3 = m_pointClampSamplerIndex,
         };
         commandList->SetComputeRoot32BitConstants(0, 16, &rc, 0);
         commandList->Dispatch((mipWidths[m0] + 15u) / 16u, (mipHeights[m0] + 15u) / 16u, 1);
@@ -1285,9 +1421,6 @@ void NaniteCulling::ExecutePhase2Cull(
 
     // 3. Test Phase 1 HZB-occluded instances -> appends root BVH nodes to Phase2BvhQueue
     commandList->SetPipelineState(m_phase2InstanceCullPso.Get());
-    SetCullRootConstants(commandList, scene, m_queueTableCbvIndices[kTableNoReset], m_phase2Instances.uavIndex, currHzb.fullSrvIndex);
-    // Note: Phase2InstanceCullCS writes into queueAUavIndex slot -> bind m_phase2BvhQueue.uavIndex via queueAUavIndex?
-    // Wait: SetCullRootConstants binds m_bvhQueueA.uavIndex to queueAUavIndex; let's bind m_phase2BvhQueue.uavIndex explicitly!
     {
         const NaniteCullRootConstants p2InstRc{
             .naniteCbvIndex = m_currentCbvIndex,
@@ -1351,13 +1484,44 @@ void NaniteCulling::ExecutePhase2Cull(
         SetCullRootConstants(commandList, scene, m_queueTableCbvIndices[bvhVariant], m_phase2Instances.uavIndex, currHzb.fullSrvIndex);
         commandList->ExecuteIndirect(m_dispatchCmdSig.Get(), 1, indirectRes, argOffset, nullptr, 0);
 
-        EmitUavBufferBarriers(commandList, {
-            m_countersBuffer.allocation->GetResource(),
-            isB ? m_bvhQueueA.allocation->GetResource() : m_bvhQueueB.allocation->GetResource(),
-            m_candidateGroups.allocation->GetResource(),
-        });
-
-        TransitionIndirectArgs(commandList, false);
+        {
+            D3D12_BUFFER_BARRIER barriers[5]{};
+            uint32_t count = 0;
+            auto addUav = [&](ID3D12Resource* res) {
+                if (res) {
+                    barriers[count++] = D3D12_BUFFER_BARRIER{
+                        .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        .pResource = res,
+                        .Offset = 0,
+                        .Size = UINT64_MAX,
+                    };
+                }
+            };
+            addUav(m_countersBuffer.allocation->GetResource());
+            addUav(isB ? m_bvhQueueA.allocation->GetResource() : m_bvhQueueB.allocation->GetResource());
+            addUav(m_candidateGroups.allocation->GetResource());
+            if (m_indirectInArgState) {
+                barriers[count++] = D3D12_BUFFER_BARRIER{
+                    .SyncBefore = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                    .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    .AccessBefore = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                    .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    .pResource = m_indirectArgsBuffer.allocation->GetResource(),
+                    .Offset = 0,
+                    .Size = UINT64_MAX,
+                };
+                m_indirectInArgState = false;
+            }
+            const D3D12_BARRIER_GROUP group{
+                .Type = D3D12_BARRIER_TYPE_BUFFER,
+                .NumBarriers = count,
+                .pBufferBarriers = barriers,
+            };
+            commandList->Barrier(1, &group);
+        }
         commandList->SetPipelineState(m_buildIndirectArgsPso.Get());
         SetCullRootConstants(commandList, scene, m_queueTableCbvIndices[resetVariant], m_phase2Instances.uavIndex, currHzb.fullSrvIndex);
         commandList->Dispatch(1, 1, 1);

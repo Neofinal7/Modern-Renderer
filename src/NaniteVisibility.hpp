@@ -59,8 +59,9 @@ public:
         bool enableSwRaster,
         uint32_t viewMode);
 
-    // Resolves HW + SW visibility into HZB Mip 0 (and merges final VisID when mergeFinalVisId == true).
-    void ResolveToHzbMip0(
+    // Resolves HW + SW visibility into HZB Mip 0 (+ Mips 1..N fused in LDS when mipCount > 1) and merges final VisID.
+    // Returns the highest HZB mip written and transitioned to SHADER_RESOURCE (0 if only Mip 0 was written).
+    [[nodiscard]] uint32_t ResolveToHzbMip0(
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
         DepthBuffer& depthBuffer,
@@ -150,9 +151,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_hwVisAlphaMaskPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_swRasterOpaquePso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_resolveVisPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_resolveAndHzbPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_swDepthToDsvPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_visShadePso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_visShadeLitPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_alphaBlendPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_alphaBlendLitPso;
 
     uint32_t m_width = 0;
     uint32_t m_height = 0;

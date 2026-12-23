@@ -301,6 +301,7 @@ set(MESHLET_PS_DXIL "${SHADER_STAGE_DIR}/meshlet.ps.dxil")
 set(MESHLET_PS_ALPHAMASK_DXIL "${SHADER_STAGE_DIR}/meshlet.alphamask.ps.dxil")
 set(MESHLET_PS_ALPHABLEND_DXIL "${SHADER_STAGE_DIR}/meshlet.alphablend.ps.dxil")
 set(NANITE_HZB_DXIL "${SHADER_STAGE_DIR}/nanite_hzb_downsample.cs.dxil")
+set(NANITE_RESOLVE_AND_HZB_DXIL "${SHADER_STAGE_DIR}/nanite_resolve_and_hzb.cs.dxil")
 set(NANITE_CLEAR_FRAME_DXIL "${SHADER_STAGE_DIR}/nanite_clear_frame.cs.dxil")
 set(NANITE_RESET_PHASE2_DXIL "${SHADER_STAGE_DIR}/nanite_reset_phase2.cs.dxil")
 set(NANITE_INSTANCE_CULL_DXIL "${SHADER_STAGE_DIR}/nanite_instance_cull.cs.dxil")
@@ -328,7 +329,9 @@ set(NANITE_SW_DSV_MS_DXIL "${SHADER_STAGE_DIR}/nanite_sw_dsv.ms.dxil")
 set(NANITE_SW_DSV_PS_DXIL "${SHADER_STAGE_DIR}/nanite_sw_dsv.ps.dxil")
 set(NANITE_ALPHA_BLEND_MS_DXIL "${SHADER_STAGE_DIR}/nanite_alpha_blend.ms.dxil")
 set(NANITE_ALPHA_BLEND_PS_DXIL "${SHADER_STAGE_DIR}/nanite_alpha_blend.ps.dxil")
+set(NANITE_ALPHA_BLEND_LIT_PS_DXIL "${SHADER_STAGE_DIR}/nanite_alpha_blend_lit.ps.dxil")
 set(NANITE_VIS_SHADE_DXIL "${SHADER_STAGE_DIR}/nanite_vis_shade.cs.dxil")
+set(NANITE_VIS_SHADE_LIT_DXIL "${SHADER_STAGE_DIR}/nanite_vis_shade_lit.cs.dxil")
 set(SKY_VIEW_LUT_CS_DXIL "${SHADER_STAGE_DIR}/sky_view_lut.cs.dxil")
 set(SKY_SUN_MS_DXIL "${SHADER_STAGE_DIR}/sky_sun.ms.dxil")
 set(SKY_SUN_PS_DXIL "${SHADER_STAGE_DIR}/sky_sun.ps.dxil")
@@ -524,6 +527,7 @@ function(add_nanite_shader OUT_VAR TARGET ENTRY SOURCE)
 endfunction()
 
 add_nanite_shader(NANITE_HZB_DXIL              cs_6_9 HzbDownsampleCS       "${NANITE_HZB_SHADER_SOURCE}")
+add_nanite_shader(NANITE_RESOLVE_AND_HZB_DXIL  cs_6_9 ResolveAndHzbCS       "${NANITE_HZB_SHADER_SOURCE}")
 add_nanite_shader(NANITE_CLEAR_FRAME_DXIL      cs_6_9 ClearFrameCS          "${NANITE_CULL_SHADER_SOURCE}")
 add_nanite_shader(NANITE_RESET_PHASE2_DXIL     cs_6_9 ResetPhase2QueuesCS   "${NANITE_CULL_SHADER_SOURCE}")
 add_nanite_shader(NANITE_INSTANCE_CULL_DXIL    cs_6_9 InstanceCullCS        "${NANITE_CULL_SHADER_SOURCE}")
@@ -550,8 +554,10 @@ add_nanite_shader(NANITE_RESOLVE_VIS_DXIL      cs_6_9 ResolveVisAndDepthCS  "${N
 add_nanite_shader(NANITE_SW_DSV_MS_DXIL        ms_6_9 SwDepthToDsvMS        "${NANITE_VIS_RASTER_SHADER_SOURCE}")
 add_nanite_shader(NANITE_SW_DSV_PS_DXIL        ps_6_9 SwDepthToDsvPS        "${NANITE_VIS_RASTER_SHADER_SOURCE}")
 add_nanite_shader(NANITE_ALPHA_BLEND_MS_DXIL   ms_6_9 AlphaBlendMS          "${NANITE_VIS_RASTER_SHADER_SOURCE}")
-add_nanite_shader(NANITE_ALPHA_BLEND_PS_DXIL   ps_6_9 AlphaBlendPS          "${NANITE_VIS_RASTER_SHADER_SOURCE}")
-add_nanite_shader(NANITE_VIS_SHADE_DXIL        cs_6_9 VisShadeCS            "${NANITE_VIS_SHADE_SHADER_SOURCE}")
+add_nanite_shader(NANITE_ALPHA_BLEND_PS_DXIL     ps_6_9 AlphaBlendPS          "${NANITE_VIS_RASTER_SHADER_SOURCE}")
+add_nanite_shader(NANITE_ALPHA_BLEND_LIT_PS_DXIL ps_6_9 AlphaBlendPS          "${NANITE_VIS_RASTER_SHADER_SOURCE}" -DALPHA_BLEND_LIT_ONLY=1)
+add_nanite_shader(NANITE_VIS_SHADE_DXIL          cs_6_9 VisShadeCS            "${NANITE_VIS_SHADE_SHADER_SOURCE}")
+add_nanite_shader(NANITE_VIS_SHADE_LIT_DXIL      cs_6_9 VisShadeCS            "${NANITE_VIS_SHADE_SHADER_SOURCE}" -DVIS_SHADE_LIT_ONLY=1)
 add_nanite_shader(VSM_CLEAR_COUNTERS_DXIL      cs_6_9 VsmClearCountersCS    "${VSM_PAGES_SHADER_SOURCE}")
 add_nanite_shader(VSM_CACHE_SHIFT_DXIL         cs_6_9 VsmCacheShiftCS       "${VSM_PAGES_SHADER_SOURCE}")
 add_nanite_shader(VSM_MARK_PAGES_DXIL          cs_6_9 VsmMarkPagesCS        "${VSM_PAGES_SHADER_SOURCE}")
@@ -578,6 +584,7 @@ add_custom_target(CompileShaders ALL
         "${MESHLET_PS_ALPHAMASK_DXIL}"
         "${MESHLET_PS_ALPHABLEND_DXIL}"
         "${NANITE_HZB_DXIL}"
+        "${NANITE_RESOLVE_AND_HZB_DXIL}"
         "${NANITE_CLEAR_FRAME_DXIL}"
         "${NANITE_RESET_PHASE2_DXIL}"
         "${NANITE_INSTANCE_CULL_DXIL}"
@@ -605,7 +612,9 @@ add_custom_target(CompileShaders ALL
         "${NANITE_SW_DSV_PS_DXIL}"
         "${NANITE_ALPHA_BLEND_MS_DXIL}"
         "${NANITE_ALPHA_BLEND_PS_DXIL}"
+        "${NANITE_ALPHA_BLEND_LIT_PS_DXIL}"
         "${NANITE_VIS_SHADE_DXIL}"
+        "${NANITE_VIS_SHADE_LIT_DXIL}"
         "${SKY_VIEW_LUT_CS_DXIL}"
         "${SKY_SUN_MS_DXIL}"
         "${SKY_SUN_PS_DXIL}"
@@ -636,14 +645,14 @@ add_custom_target(CompileShaders ALL
         "$<TARGET_FILE_DIR:ModernRenderer>/shaders/"
     DEPENDS
         "${MESHLET_AS_DXIL}" "${MESHLET_MS_DXIL}" "${MESHLET_PS_DXIL}" "${MESHLET_PS_ALPHAMASK_DXIL}" "${MESHLET_PS_ALPHABLEND_DXIL}"
-        "${NANITE_HZB_DXIL}" "${NANITE_CLEAR_FRAME_DXIL}" "${NANITE_RESET_PHASE2_DXIL}" "${NANITE_INSTANCE_CULL_DXIL}"
+        "${NANITE_HZB_DXIL}" "${NANITE_RESOLVE_AND_HZB_DXIL}" "${NANITE_CLEAR_FRAME_DXIL}" "${NANITE_RESET_PHASE2_DXIL}" "${NANITE_INSTANCE_CULL_DXIL}"
         "${NANITE_P2_INSTANCE_CULL_DXIL}" "${NANITE_BVH_TRAVERSE_DXIL}" "${NANITE_GROUP_CUT_DXIL}" "${NANITE_P2_CLUSTER_CULL_DXIL}"
         "${NANITE_BUILD_INDIRECT_DXIL}" "${NANITE_BUILD_P2_BVH_ARG_DXIL}"
         "${NANITE_RADIX_BUILD_ARGS_DXIL}" "${NANITE_RADIX_SINGLE_BLOCK_DXIL}" "${NANITE_RADIX_BUILD_KEYS_DXIL}" "${NANITE_RADIX_HISTOGRAM_DXIL}"
         "${NANITE_RADIX_SCAN_BUCKETS_DXIL}" "${NANITE_RADIX_SCATTER_DXIL}" "${NANITE_RADIX_WRITE_BACK_DXIL}"
         "${NANITE_CLEAR_VIS_DXIL}" "${NANITE_HW_VIS_MS_DXIL}" "${NANITE_HW_VIS_PS_DXIL}" "${NANITE_HW_VIS_MASK_MS_DXIL}" "${NANITE_HW_VIS_MASK_PS_DXIL}"
         "${NANITE_SW_RASTER_DXIL}" "${NANITE_RESOLVE_VIS_DXIL}" "${NANITE_SW_DSV_MS_DXIL}" "${NANITE_SW_DSV_PS_DXIL}"
-        "${NANITE_ALPHA_BLEND_MS_DXIL}" "${NANITE_ALPHA_BLEND_PS_DXIL}" "${NANITE_VIS_SHADE_DXIL}"
+        "${NANITE_ALPHA_BLEND_MS_DXIL}" "${NANITE_ALPHA_BLEND_PS_DXIL}" "${NANITE_ALPHA_BLEND_LIT_PS_DXIL}" "${NANITE_VIS_SHADE_DXIL}" "${NANITE_VIS_SHADE_LIT_DXIL}"
         "${SKY_VIEW_LUT_CS_DXIL}" "${SKY_SUN_MS_DXIL}" "${SKY_SUN_PS_DXIL}" "${TONEMAP_CS_DXIL}"
         "${HDR_HISTOGRAM_CLEAR_CS_DXIL}" "${HDR_EXPOSURE_HISTOGRAM_CS_DXIL}" "${HDR_EXPOSURE_ADAPT_CS_DXIL}"
         "${HDR_BLOOM_DOWNSAMPLE_CS_DXIL}" "${HDR_BLOOM_UPSAMPLE_CS_DXIL}"

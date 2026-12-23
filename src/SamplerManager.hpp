@@ -29,6 +29,8 @@ public:
     [[nodiscard]] ID3D12DescriptorHeap* GetHeap() const noexcept { return m_samplerHeap.Get(); }
     [[nodiscard]] uint32_t GetDefaultAnisoWrapIndex() const noexcept { return m_defaultAnisoWrapIndex; }
     [[nodiscard]] uint32_t GetDefaultLinearClampIndex() const noexcept { return m_defaultLinearClampIndex; }
+    [[nodiscard]] uint32_t GetDefaultShadowCmpLinearClampIndex() const noexcept { return m_defaultShadowCmpLinearClampIndex; }
+    [[nodiscard]] uint32_t GetDefaultPointClampIndex() const noexcept { return m_defaultPointClampIndex; }
 
     struct SamplerKey {
         D3D12_FILTER filter = D3D12_FILTER_ANISOTROPIC;
@@ -59,6 +61,8 @@ private:
     uint32_t m_nextSlot = 0;
     uint32_t m_defaultAnisoWrapIndex = 0;
     uint32_t m_defaultLinearClampIndex = 0;
+    uint32_t m_defaultShadowCmpLinearClampIndex = 0;
+    uint32_t m_defaultPointClampIndex = 0;
     std::unordered_map<SamplerKey, uint32_t, SamplerKeyHash> m_cache;
     bool m_initialized = false;
 };

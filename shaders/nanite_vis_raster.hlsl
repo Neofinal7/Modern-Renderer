@@ -99,7 +99,6 @@ void HwVisMS(
     }
 
     if (gtid < vertCount) {
-        const float4x4 mvp = mul(inst.worldMatrix, fc.viewProj);
         const uint pageVertIdx = LoadClusterLocalVertexIndex(
             pagePool, physPage, fc.pageSizeBytes, cl.pageVertIdxByteOffset, gtid);
 #ifdef ALPHA_MASK
@@ -108,14 +107,16 @@ void HwVisMS(
         float2 uv1;
         LoadPageVertexPosAndUvs(pagePool, physPage, fc.pageSizeBytes, pageVertIdx, posPacked, uv0, uv1);
         const float3 localPos = UnpackPosition(posPacked.x, posPacked.y, inst.posOffset, inst.posScale);
-        const float4 clipPos = mul(float4(localPos, 1.0f), mvp);
+        const float3 wp = mul(float4(localPos, 1.0f), inst.worldMatrix).xyz;
+        const float4 clipPos = mul(float4(wp, 1.0f), fc.viewProj);
         outVerts[gtid].uv0 = uv0;
         outVerts[gtid].uv1 = uv1;
         outVerts[gtid].matIdx = inst.materialIndex;
 #else
         const uint2 posPacked = LoadPageVertexPositionPacked(pagePool, physPage, fc.pageSizeBytes, pageVertIdx);
         const float3 localPos = UnpackPosition(posPacked.x, posPacked.y, inst.posOffset, inst.posScale);
-        const float4 clipPos = mul(float4(localPos, 1.0f), mvp);
+        const float3 wp = mul(float4(localPos, 1.0f), inst.worldMatrix).xyz;
+        const float4 clipPos = mul(float4(wp, 1.0f), fc.viewProj);
 #endif
         s_clipPos[gtid] = clipPos;
         outVerts[gtid].position = clipPos;
@@ -140,13 +141,20 @@ void HwVisMS(
         outTris[gtid] = uint3(i0, i1, i2);
 
         bool cullPrim = false;
-        if (!doubleSided) {
-            const float4 c0 = s_clipPos[i0];
-            const float4 c1 = s_clipPos[i1];
-            const float4 c2 = s_clipPos[i2];
-            if (c0.w > 0.0f && c1.w > 0.0f && c2.w > 0.0f) {
+        const float4 c0 = s_clipPos[i0];
+        const float4 c1 = s_clipPos[i1];
+        const float4 c2 = s_clipPos[i2];
+        if (c0.w > 0.0f && c1.w > 0.0f && c2.w > 0.0f) {
+            if ((c0.x < -c0.w && c1.x < -c1.w && c2.x < -c2.w) ||
+                (c0.x >  c0.w && c1.x >  c1.w && c2.x >  c2.w) ||
+                (c0.y < -c0.w && c1.y < -c1.w && c2.y < -c2.w) ||
+                (c0.y >  c0.w && c1.y >  c1.w && c2.y >  c2.w) ||
+                (c0.z <  0.0f && c1.z <  0.0f && c2.z <  0.0f) ||
+                (c0.z >  c0.w && c1.z >  c1.w && c2.z >  c2.w)) {
+                cullPrim = true;
+            } else {
                 const float det = dot(c0.xyw, cross(c1.xyw, c2.xyw));
-                if (det > 0.0f) {
+                if ((!doubleSided && det >= 0.0f) || det == 0.0f) {
                     cullPrim = true;
                 }
             }
@@ -168,12 +176,31 @@ uint HwVisPS(
 {
 #ifdef ALPHA_MASK
     StructuredBuffer<MaterialData> materials = ResourceDescriptorHeap[materialsSrvIndex];
-    const MaterialData mat = materials[input.matIdx];
-    const float alpha = EvaluateAlphaTest(
-        mat,
-        input.uv0, ddx(input.uv0), ddy(input.uv0),
-        input.uv1, ddx(input.uv1), ddy(input.uv1));
-    if (alpha < mat.alphaCutoff) {
+    const float2 uv0Dx = ddx(input.uv0);
+    const float2 uv0Dy = ddy(input.uv0);
+    const float2 uv1Dx = ddx(input.uv1);
+    const float2 uv1Dy = ddy(input.uv1);
+    float alpha = 1.0f;
+    float cutoff = 0.5f;
+    if (WaveActiveAllEqual(input.matIdx)) {
+        const MaterialData mat = materials[WaveReadLaneFirst(input.matIdx)];
+        cutoff = mat.alphaCutoff;
+        alpha = mat.baseColorFactor.a;
+        if ((mat.flags & MATERIAL_FLAG_HAS_ALBEDO_MAP) != 0u) {
+            alpha *= SampleMaterialTextureScalar(
+                mat.albedoTexIdx, mat.albedoSamplerIdx,
+                input.uv0, uv0Dx, uv0Dy, input.uv1, uv1Dx, uv1Dy,
+                (mat.flags & MATERIAL_FLAG_ALBEDO_UV1) != 0u).a;
+        }
+    } else {
+        const MaterialData mat = materials[input.matIdx];
+        cutoff = mat.alphaCutoff;
+        alpha = EvaluateAlphaTest(
+            mat,
+            input.uv0, uv0Dx, uv0Dy,
+            input.uv1, uv1Dx, uv1Dy);
+    }
+    if (alpha < cutoff) {
         discard;
     }
 #endif
@@ -217,12 +244,12 @@ void SwRasterOpaqueCS(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID) {
     const uint triCount = min((cl.countsAndDepth >> 8u) & 0xFFu, NANITE_MAX_TRIS_PER_CLUSTER);
 
     if (gtid < vertCount) {
-        const float4x4 mvp = mul(inst.worldMatrix, fc.viewProj);
         const uint pageVertIdx = LoadClusterLocalVertexIndex(
             pagePool, physPage, fc.pageSizeBytes, cl.pageVertIdxByteOffset, gtid);
         const uint2 posPacked = LoadPageVertexPositionPacked(pagePool, physPage, fc.pageSizeBytes, pageVertIdx);
         const float3 localPos = UnpackPosition(posPacked.x, posPacked.y, inst.posOffset, inst.posScale);
-        const float4 clipPos = mul(float4(localPos, 1.0f), mvp);
+        const float3 wp = mul(float4(localPos, 1.0f), inst.worldMatrix).xyz;
+        const float4 clipPos = mul(float4(wp, 1.0f), fc.viewProj);
 
         const float invW = rcp(max(clipPos.w, 1e-6f));
         const float3 ndc = clipPos.xyz * invW;
@@ -568,13 +595,20 @@ void AlphaBlendMS(
         outTris[gtid] = uint3(i0, i1, i2);
 
         bool cullPrim = false;
-        if (!doubleSided) {
-            const float4 c0 = s_blendClipPos[i0];
-            const float4 c1 = s_blendClipPos[i1];
-            const float4 c2 = s_blendClipPos[i2];
-            if (c0.w > 0.0f && c1.w > 0.0f && c2.w > 0.0f) {
+        const float4 c0 = s_blendClipPos[i0];
+        const float4 c1 = s_blendClipPos[i1];
+        const float4 c2 = s_blendClipPos[i2];
+        if (c0.w > 0.0f && c1.w > 0.0f && c2.w > 0.0f) {
+            if ((c0.x < -c0.w && c1.x < -c1.w && c2.x < -c2.w) ||
+                (c0.x >  c0.w && c1.x >  c1.w && c2.x >  c2.w) ||
+                (c0.y < -c0.w && c1.y < -c1.w && c2.y < -c2.w) ||
+                (c0.y >  c0.w && c1.y >  c1.w && c2.y >  c2.w) ||
+                (c0.z <  0.0f && c1.z <  0.0f && c2.z <  0.0f) ||
+                (c0.z >  c0.w && c1.z >  c1.w && c2.z >  c2.w)) {
+                cullPrim = true;
+            } else {
                 const float det = dot(c0.xyw, cross(c1.xyw, c2.xyw));
-                if (det > 0.0f) {
+                if ((!doubleSided && det >= 0.0f) || det == 0.0f) {
                     cullPrim = true;
                 }
             }
@@ -586,8 +620,34 @@ void AlphaBlendMS(
 float4 AlphaBlendPS(AlphaBlendVertOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 {
     ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
     StructuredBuffer<MaterialData> materials = ResourceDescriptorHeap[materialsSrvIndex];
-    const MaterialData mat = materials[input.matIdx];
+    const float2 uv0Dx = ddx(input.uv0);
+    const float2 uv0Dy = ddy(input.uv0);
+    const float2 uv1Dx = ddx(input.uv1);
+    const float2 uv1Dy = ddy(input.uv1);
 
+#ifdef ALPHA_BLEND_LIT_ONLY
+    const uint activeViewMode = VIEW_MODE_LIT;
+#else
+    const uint activeViewMode = viewMode;
+#endif
+
+    if (WaveActiveAllEqual(input.matIdx)) {
+        const MaterialData mat = materials[WaveReadLaneFirst(input.matIdx)];
+        return EvaluateNanitePbrSurfaceWaveUniform(
+            scene,
+            mat,
+            input.worldPos,
+            input.worldNormal,
+            input.worldTangent,
+            input.uv0, uv0Dx, uv0Dy,
+            input.uv1, uv1Dx, uv1Dy,
+            isFrontFace,
+            input.clusterId,
+            activeViewMode,
+            input.position.xy);
+    }
+
+    const MaterialData mat = materials[input.matIdx];
     return EvaluateNanitePbrSurface(
         scene,
         mat,
@@ -595,14 +655,14 @@ float4 AlphaBlendPS(AlphaBlendVertOut input, bool isFrontFace : SV_IsFrontFace) 
         input.worldPos,
         input.worldNormal,
         input.worldTangent,
-        input.uv0, ddx(input.uv0), ddy(input.uv0),
-        input.uv1, ddx(input.uv1), ddy(input.uv1),
+        input.uv0, uv0Dx, uv0Dy,
+        input.uv1, uv1Dx, uv1Dy,
         isFrontFace,
         input.clusterId,
         input.clusterDepth,
         input.pageId,
         3u, // AlphaBlend tag
         input.position.z,
-        viewMode,
+        activeViewMode,
         input.position.xy);
 }

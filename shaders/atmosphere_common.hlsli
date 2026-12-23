@@ -83,9 +83,7 @@ float3 EvaluateSunTransmittance(uint lutSrvIndex, uint samplerIndex, float r, fl
     return SampleTransmittanceLut(lutSrvIndex, samplerIndex, r, sunMu) * horizonVisibility;
 }
 
-float3 ClosestPointOnSunDisc(float3 reflDir, float3 sunDir, float sunAngularRadius) {
-    const float cosRadius = cos(sunAngularRadius);
-    const float sinRadius = sin(sunAngularRadius);
+float3 ClosestPointOnSunDiscPrecomp(float3 reflDir, float3 sunDir, float cosRadius, float sinRadius) {
     const float cosAngle = dot(reflDir, sunDir);
     if (cosAngle >= cosRadius) {
         return reflDir;
@@ -97,6 +95,10 @@ float3 ClosestPointOnSunDisc(float3 reflDir, float3 sunDir, float sunAngularRadi
         return normalize(sunDir * cosRadius + (perp * rsqrt(perpLenSq)) * sinRadius);
     }
     return sunDir;
+}
+
+float3 ClosestPointOnSunDisc(float3 reflDir, float3 sunDir, float sunAngularRadius) {
+    return ClosestPointOnSunDiscPrecomp(reflDir, sunDir, cos(sunAngularRadius), sin(sunAngularRadius));
 }
 
 float E_FON_Approx(float mu, float roughness, float AF) {

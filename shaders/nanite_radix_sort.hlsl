@@ -22,7 +22,7 @@ cbuffer RootConstants : register(b0) {
 static const uint RADIX_BLOCK_SIZE = 256u;
 static const uint RADIX_BUCKETS    = 256u;
 static const uint MAX_WAVES        = 16u;
-static const uint FAST_SORT_MAX    = 1024u;
+static const uint FAST_SORT_MAX    = 2048u;
 
 groupshared uint  s_hist[RADIX_BUCKETS];
 groupshared uint  s_waveSums[MAX_WAVES];
@@ -89,7 +89,7 @@ void RadixBuildArgsCS() {
 }
 
 // -----------------------------------------------------------------------------
-// Entry 1b: Fast single-dispatch LDS bitonic sort for count <= 1024
+// Entry 1b: Fast single-dispatch LDS bitonic sort for count <= 2048
 // Exact same 64-bit deterministic key ordering (invDistBits, tieKey) ascending.
 // -----------------------------------------------------------------------------
 [numthreads(512, 1, 1)]
@@ -104,8 +104,8 @@ void RadixSingleBlockSortCS(uint gtid : SV_GroupThreadID) {
     const uint count = min(counters[COUNTER_ALPHA_BLEND], min(fc.maxDrawQueueCapacity, FAST_SORT_MAX));
 
     [unroll]
-    for (uint halfIdx = 0u; halfIdx < 2u; ++halfIdx) {
-        const uint idx = gtid + halfIdx * 512u;
+    for (uint chunkIdx = 0u; chunkIdx < 4u; ++chunkIdx) {
+        const uint idx = gtid + chunkIdx * 512u;
         if (idx < count) {
             const uint visSlot = blendQueue[idx];
             const NaniteVisibleCluster vc = visibleClusters[visSlot];
@@ -132,26 +132,30 @@ void RadixSingleBlockSortCS(uint gtid : SV_GroupThreadID) {
 
     for (uint k = 2u; k <= FAST_SORT_MAX; k <<= 1u) {
         for (uint j = k >> 1u; j > 0u; j >>= 1u) {
-            const uint lo = ((gtid & ~(j - 1u)) << 1u) | (gtid & (j - 1u));
-            const uint hi = lo ^ j;
-            const bool ascending = ((lo & k) == 0u);
-            const uint2 kLo = s_fastKeys[lo];
-            const uint2 kHi = s_fastKeys[hi];
-            const bool doSwap = ascending ? KeyGreater(kLo, kHi) : KeyGreater(kHi, kLo);
-            if (doSwap) {
-                s_fastKeys[lo] = kHi;
-                s_fastKeys[hi] = kLo;
-                const uint vLo = s_fastVals[lo];
-                s_fastVals[lo] = s_fastVals[hi];
-                s_fastVals[hi] = vLo;
+            [unroll]
+            for (uint pairHalf = 0u; pairHalf < 2u; ++pairHalf) {
+                const uint p = gtid + pairHalf * 512u;
+                const uint lo = ((p & ~(j - 1u)) << 1u) | (p & (j - 1u));
+                const uint hi = lo ^ j;
+                const bool ascending = ((lo & k) == 0u);
+                const uint2 kLo = s_fastKeys[lo];
+                const uint2 kHi = s_fastKeys[hi];
+                const bool doSwap = ascending ? KeyGreater(kLo, kHi) : KeyGreater(kHi, kLo);
+                if (doSwap) {
+                    s_fastKeys[lo] = kHi;
+                    s_fastKeys[hi] = kLo;
+                    const uint vLo = s_fastVals[lo];
+                    s_fastVals[lo] = s_fastVals[hi];
+                    s_fastVals[hi] = vLo;
+                }
             }
             GroupMemoryBarrierWithGroupSync();
         }
     }
 
     [unroll]
-    for (uint halfOut = 0u; halfOut < 2u; ++halfOut) {
-        const uint idx = gtid + halfOut * 512u;
+    for (uint chunkOut = 0u; chunkOut < 4u; ++chunkOut) {
+        const uint idx = gtid + chunkOut * 512u;
         if (idx < count) {
             blendQueue[idx] = s_fastVals[idx];
         }

@@ -29,6 +29,13 @@ static const uint MATERIAL_FLAG_HAS_SPECULAR_MAP  = 1u << 13;
 static const uint MATERIAL_FLAG_SPECULAR_UV1      = 1u << 14;
 static const uint MATERIAL_FLAG_HAS_SPEC_COLOR_MAP = 1u << 15;
 static const uint MATERIAL_FLAG_SPEC_COLOR_UV1    = 1u << 16;
+static const uint MATERIAL_FLAG_ANY_UV1 =
+    MATERIAL_FLAG_ALBEDO_UV1 |
+    MATERIAL_FLAG_NORMAL_UV1 |
+    MATERIAL_FLAG_ROUGH_METAL_UV1 |
+    MATERIAL_FLAG_EMISSIVE_UV1 |
+    MATERIAL_FLAG_SPECULAR_UV1 |
+    MATERIAL_FLAG_SPEC_COLOR_UV1;
 
 // Keep in sync with ViewMode in src/ViewModes.hpp.
 static const uint VIEW_MODE_LIT             = 0u;

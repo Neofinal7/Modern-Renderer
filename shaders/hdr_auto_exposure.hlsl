@@ -21,6 +21,9 @@ cbuffer RootConstants : register(b0) {
 
 groupshared uint s_hist[kHdrHistogramBins];
 groupshared uint s_bins[kHdrHistogramBins];
+groupshared uint s_waveTotals[16];
+groupshared float s_waveLogSum[16];
+groupshared float s_waveKept[16];
 
 [numthreads(256, 1, 1)]
 void HistogramClearCS(uint3 dtid : SV_DispatchThreadID) {
@@ -83,39 +86,60 @@ void ExposureHistogramCS(uint3 dtid : SV_DispatchThreadID, uint gidx : SV_GroupI
 [numthreads(256, 1, 1)]
 void ExposureAdaptCS(uint gidx : SV_GroupIndex) {
     RWStructuredBuffer<uint> globalHist = ResourceDescriptorHeap[histogramUavIndex];
-    s_bins[gidx] = globalHist[gidx];
+    const uint binVal = (gidx == 0u) ? 0u : globalHist[gidx];
+    s_bins[gidx] = binVal;
+    // Clear histogram in-place for the next frame (eliminates separate HistogramClearCS dispatch + barrier).
+    globalHist[gidx] = 0u;
+
+    const uint laneCount = WaveGetLaneCount();
+    const uint waveIdx = gidx / laneCount;
+    const uint numWaves = kHdrHistogramBins / laneCount;
+
+    const uint waveSum = WaveActiveSum(binVal);
+    const uint lanePrefix = WavePrefixSum(binVal);
+    if (WaveIsFirstLane()) {
+        s_waveTotals[waveIdx] = waveSum;
+    }
     GroupMemoryBarrierWithGroupSync();
 
-    if (gidx != 0u) {
-        return;
-    }
-
+    uint waveBase = 0u;
     uint totalWeight = 0u;
-    for (uint b = 1u; b < kHdrHistogramBins; ++b) {
-        totalWeight += s_bins[b];
+    for (uint w = 0u; w < numWaves; ++w) {
+        const uint wt = s_waveTotals[w];
+        if (w < waveIdx) {
+            waveBase += wt;
+        }
+        totalWeight += wt;
     }
 
     const float logLumRange = 1.0f / max(invLogLumRange, 1e-6f);
     const float lowCount = float(totalWeight) * kHdrLowPercentile;
     const float highCount = float(totalWeight) * kHdrHighPercentile;
 
-    float cumulative = 0.0f;
-    float keptWeight = 0.0f;
-    float weightedLogSum = 0.0f;
-    for (uint b = 1u; b < kHdrHistogramBins; ++b) {
-        const float binWeight = float(s_bins[b]);
-        const float binStart = cumulative;
-        const float binEnd = cumulative + binWeight;
-        cumulative = binEnd;
+    const float binWeight = float(binVal);
+    const float binStart = float(waveBase + lanePrefix);
+    const float binEnd = binStart + binWeight;
+    const float overlap = max(0.0f, min(binEnd, highCount) - max(binStart, lowCount));
+    const float binLogLum = (gidx > 0u) ? (((float(gidx) - 1.0f) / 254.0f) * logLumRange + minLogLum) : 0.0f;
 
-        const float overlapStart = max(binStart, lowCount);
-        const float overlapEnd = min(binEnd, highCount);
-        const float overlap = max(0.0f, overlapEnd - overlapStart);
-        if (overlap > 0.0f) {
-            const float binLogLum = ((float(b) - 1.0f) / 254.0f) * logLumRange + minLogLum;
-            weightedLogSum += binLogLum * overlap;
-            keptWeight += overlap;
-        }
+    const float myWeightedLog = binLogLum * overlap;
+    const float waveWeightedLog = WaveActiveSum(myWeightedLog);
+    const float waveKept = WaveActiveSum(overlap);
+    if (WaveIsFirstLane()) {
+        s_waveLogSum[waveIdx] = waveWeightedLog;
+        s_waveKept[waveIdx] = waveKept;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gidx != 0u) {
+        return;
+    }
+
+    float weightedLogSum = 0.0f;
+    float keptWeight = 0.0f;
+    for (uint w = 0u; w < numWaves; ++w) {
+        weightedLogSum += s_waveLogSum[w];
+        keptWeight += s_waveKept[w];
     }
 
     const float targetLum = (keptWeight > 0.0f) ? exp2(weightedLogSum / keptWeight) : keyValue;

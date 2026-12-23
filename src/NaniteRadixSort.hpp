@@ -34,7 +34,7 @@ class NaniteRadixSort final {
 public:
     static constexpr uint32_t kBlockSize = 256u;
     static constexpr uint32_t kRadixBuckets = 256u;
-    static constexpr uint32_t kFastSortMaxCount = 1024u;
+    static constexpr uint32_t kFastSortMaxCount = 2048u;
 
     NaniteRadixSort() = default;
     ~NaniteRadixSort();

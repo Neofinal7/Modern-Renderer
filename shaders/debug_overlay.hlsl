@@ -16,13 +16,15 @@ cbuffer RootConstants : register(b0) {
 
 [numthreads(8, 8, 1)]
 void CSMain(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= screenWidth || dtid.y >= screenHeight) {
+    const int2 overlayPixel = int2(dtid.xy);
+    if (overlayPixel.x >= int(overlayWidth) || overlayPixel.y >= int(panelHeight) ||
+        overlayPixel.y >= int(overlayHeight)) {
         return;
     }
 
-    const int2 overlayPixel = int2(dtid.xy) - int2(originX, originY);
-    if (overlayPixel.x < 0 || overlayPixel.y < 0 ||
-        overlayPixel.x >= int(overlayWidth) || overlayPixel.y >= int(overlayHeight)) {
+    const int2 screenPixel = overlayPixel + int2(originX, originY);
+    if (screenPixel.x < 0 || screenPixel.y < 0 ||
+        screenPixel.x >= int(screenWidth) || screenPixel.y >= int(screenHeight)) {
         return;
     }
 
@@ -42,6 +44,6 @@ void CSMain(uint3 dtid : SV_DispatchThreadID) {
     }
 
     RWTexture2D<float4> ldrOutput = ResourceDescriptorHeap[ldrUavIndex];
-    const float3 destination = ldrOutput[dtid.xy].rgb;
-    ldrOutput[dtid.xy] = float4(lerp(destination, overlay.rgb, outAlpha), 1.0f);
+    const float3 destination = ldrOutput[uint2(screenPixel)].rgb;
+    ldrOutput[uint2(screenPixel)] = float4(lerp(destination, overlay.rgb, outAlpha), 1.0f);
 }

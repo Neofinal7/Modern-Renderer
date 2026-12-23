@@ -43,7 +43,9 @@ struct alignas(16) VsmFrameConstantsData {
     uint32_t maxBvhQueue = 0;
     uint32_t maxCandidateGroups = 0;
     uint32_t maxDrawClusters = 0;
-    uint32_t pad[3]{};
+    uint32_t shadowCmpSamplerIndex = 0;
+    float twoTanSunRadius = 0.0093f;
+    uint32_t pad0 = 0;
 };
 static_assert((sizeof(VsmFrameConstantsData) % 16) == 0, "VsmFrameConstantsData must be 16-byte aligned.");
 
@@ -208,6 +210,7 @@ private:
     Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_physicalPoolAlloc;
     uint32_t m_physicalPoolSrvIndex = UINT32_MAX;
     uint32_t m_physicalPoolUavIndex = UINT32_MAX;
+    uint32_t m_shadowCmpSamplerIndex = 0;
     D3D12_BARRIER_LAYOUT m_physicalPoolLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
     D3D12_BARRIER_SYNC m_physicalPoolSync = D3D12_BARRIER_SYNC_NONE;
     D3D12_BARRIER_ACCESS m_physicalPoolAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;

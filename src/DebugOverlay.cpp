@@ -805,9 +805,10 @@ void DebugOverlay::Render(
 
     DrawUiToDib(data);
 
+    const uint32_t copyHeight = std::clamp(m_panelHeight, 1u, kHeight);
     const uint8_t* srcRows = static_cast<const uint8_t*>(m_dibBits);
     uint8_t* dstRows = m_uploadMapped[backBufferIndex];
-    for (uint32_t y = 0; y < kHeight; ++y) {
+    for (uint32_t y = 0; y < copyHeight; ++y) {
         std::memcpy(
             dstRows + static_cast<size_t>(y) * kRowPitch,
             srcRows + static_cast<size_t>(y) * kRowPitch,
@@ -860,58 +861,61 @@ void DebugOverlay::Render(
         .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         .SubresourceIndex = 0,
     };
-    commandList->CopyTextureRegion(&dstLocation, 0, 0, 0, &srcLocation, nullptr);
+    const D3D12_BOX copyBox{
+        .left = 0,
+        .top = 0,
+        .front = 0,
+        .right = kWidth,
+        .bottom = copyHeight,
+        .back = 1,
+    };
+    commandList->CopyTextureRegion(&dstLocation, 0, 0, 0, &srcLocation, &copyBox);
 
-    const D3D12_TEXTURE_BARRIER toSrvBarrier{
-        .SyncBefore = D3D12_BARRIER_SYNC_COPY,
-        .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-        .AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST,
-        .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-        .LayoutBefore = D3D12_BARRIER_LAYOUT_COPY_DEST,
-        .LayoutAfter = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
-        .pResource = m_textureAllocation->GetResource(),
-        .Subresources = {
-            .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            .NumMipLevels = 0,
-            .FirstArraySlice = 0,
-            .NumArraySlices = 0,
-            .FirstPlane = 0,
-            .NumPlanes = 0,
+    const D3D12_TEXTURE_BARRIER postCopyBarriers[2] = {
+        {
+            .SyncBefore = D3D12_BARRIER_SYNC_COPY,
+            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST,
+            .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            .LayoutBefore = D3D12_BARRIER_LAYOUT_COPY_DEST,
+            .LayoutAfter = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            .pResource = m_textureAllocation->GetResource(),
+            .Subresources = {
+                .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                .NumMipLevels = 0,
+                .FirstArraySlice = 0,
+                .NumArraySlices = 0,
+                .FirstPlane = 0,
+                .NumPlanes = 0,
+            },
+            .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
         },
-        .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        {
+            .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .LayoutBefore = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            .LayoutAfter = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            .pResource = ldrResource,
+            .Subresources = {
+                .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                .NumMipLevels = 0,
+                .FirstArraySlice = 0,
+                .NumArraySlices = 0,
+                .FirstPlane = 0,
+                .NumPlanes = 0,
+            },
+            .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        },
     };
-    const D3D12_BARRIER_GROUP toSrvGroup{
+    const D3D12_BARRIER_GROUP postCopyGroup{
         .Type = D3D12_BARRIER_TYPE_TEXTURE,
-        .NumBarriers = 1,
-        .pTextureBarriers = &toSrvBarrier,
+        .NumBarriers = 2,
+        .pTextureBarriers = postCopyBarriers,
     };
-    commandList->Barrier(1, &toSrvGroup);
+    commandList->Barrier(1, &postCopyGroup);
     m_layout = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
-
-    const D3D12_TEXTURE_BARRIER ldrUavBarrier{
-        .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-        .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-        .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        .LayoutBefore = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-        .LayoutAfter = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-        .pResource = ldrResource,
-        .Subresources = {
-            .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            .NumMipLevels = 0,
-            .FirstArraySlice = 0,
-            .NumArraySlices = 0,
-            .FirstPlane = 0,
-            .NumPlanes = 0,
-        },
-        .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
-    };
-    const D3D12_BARRIER_GROUP ldrUavGroup{
-        .Type = D3D12_BARRIER_TYPE_TEXTURE,
-        .NumBarriers = 1,
-        .pTextureBarriers = &ldrUavBarrier,
-    };
-    commandList->Barrier(1, &ldrUavGroup);
 
     const DebugOverlayRootConstants rootConstants{
         .ldrUavIndex = ldrUavIndex,
@@ -931,5 +935,5 @@ void DebugOverlay::Render(
     commandList->SetComputeRootSignature(rootSignature);
     commandList->SetPipelineState(m_pipelineState.Get());
     commandList->SetComputeRoot32BitConstants(0, 16, &rootConstants, 0);
-    commandList->Dispatch((screenWidth + 7u) / 8u, (screenHeight + 7u) / 8u, 1);
+    commandList->Dispatch((kWidth + 7u) / 8u, (copyHeight + 7u) / 8u, 1);
 }

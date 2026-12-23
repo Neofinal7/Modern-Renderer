@@ -250,6 +250,7 @@ private:
     D3D12_BARRIER_ACCESS m_exposureAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
     bool m_exposureReadbackHasCopied = false;
     bool m_exposureResetPending = true;
+    bool m_histogramClearedOnce = false;
     uint32_t m_pendingExposureCopySlot = UINT32_MAX;
     std::array<bool, kExposureReadbackSlots> m_exposureReadbackValid{};
     HdrExposureTelemetry m_lastExposureTelemetry{};

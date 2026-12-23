@@ -107,6 +107,105 @@ float3 ComputeWaveUniformSunTransmittance(SceneConstants scene, float3 lightDir)
     return WaveReadLaneFirst(sunTransmittance);
 }
 
+void ComputeWaveUniformSunData(
+    SceneConstants scene,
+    float3 lightDir,
+    out float3 outSunIlluminance,
+    out float outSunSin,
+    out float outSunCos)
+{
+    float3 sunIllum = float3(0.0f, 0.0f, 0.0f);
+    float sSin = 0.0f;
+    float sCos = 1.0f;
+    if (WaveIsFirstLane()) {
+        const float observerRadiusKm = GetAtmosphereObserverRadiusKm(scene.cameraPos.y);
+        const float3 sunTransmittance = EvaluateSunTransmittance(
+            scene.transmittanceLutSrvIndex,
+            scene.linearClampSamplerIndex,
+            observerRadiusKm,
+            lightDir.y,
+            scene.sun.sunAngularRadius);
+        sunIllum = scene.sun.sunIlluminanceLux * scene.sun.sunColor * sunTransmittance;
+        sincos(scene.sun.sunAngularRadius, sSin, sCos);
+    }
+    outSunIlluminance = WaveReadLaneFirst(sunIllum);
+    outSunSin = WaveReadLaneFirst(sSin);
+    outSunCos = WaveReadLaneFirst(sCos);
+}
+
+float3 EvaluateNanitePbrLitConverged(
+    SceneConstants scene,
+    float3 diffuseBase,
+    float3 f0,
+    float f90,
+    float roughness,
+    float3 shadedNormal,
+    float3 geoNormal,
+    float3 emissive,
+    float3 worldPos,
+    float2 screenPx,
+    float3 lightDir,
+    float3 sunIlluminance,
+    float sunSin,
+    float sunCos)
+{
+    const float ndotl = max(dot(shadedNormal, lightDir), 0.0f);
+    const float3 toCam = scene.cameraPos.xyz - worldPos;
+    const float toCamLenSq = dot(toCam, toCam);
+    const float3 viewDir = (toCamLenSq > 1e-12f) ? (toCam * rsqrt(toCamLenSq)) : float3(0.0f, 0.0f, -1.0f);
+    const float ndotv = max(dot(shadedNormal, viewDir), 1e-4f);
+    const float2 dfg = EnvBRDFApprox(roughness, ndotv);
+
+    // Exact zero-work early-out when back-lit (ndotl <= 0) or fully shadowed (sunShadow <= 0).
+    float3 directLight = float3(0.0f, 0.0f, 0.0f);
+    if (ndotl > 0.0f) {
+        const float sunShadow = EvaluateVsmSunShadow(scene, worldPos, geoNormal, screenPx);
+        if (sunShadow > 0.0f) {
+            const float3 reflDir = reflect(-viewDir, shadedNormal);
+            const float3 specLightDir = ClosestPointOnSunDiscPrecomp(reflDir, lightDir, sunCos, sunSin);
+            const float3 halfVecSum = viewDir + specLightDir;
+            const float halfVecLenSq = dot(halfVecSum, halfVecSum);
+            const float3 halfVec = (halfVecLenSq > 1e-12f) ? (halfVecSum * rsqrt(halfVecLenSq)) : float3(0.0f, 0.0f, 0.0f);
+
+            const float ndoth = saturate(dot(shadedNormal, halfVec));
+            const float hdotv = saturate(dot(halfVec, viewDir));
+
+            const float alpha = roughness * roughness;
+            const float alphaSun = 0.5f * sunSin;
+            const float alpha2 = alpha * alpha;
+            const float alphaSun2 = alphaSun * alphaSun;
+            const float alphaPrime = sqrt(alpha2 + alphaSun2);
+            const float specEnergyNorm = (alpha2 + alphaSun2) / max(alpha2 + 2.0f * alphaSun2, 1e-10f);
+
+            const float3 F = FresnelSchlick(hdotv, f0, f90);
+            const float NDF = DistributionGGX(ndoth, alphaPrime) * specEnergyNorm;
+            const float V = V_SmithGGXCorrelated(ndotv, ndotl, alpha);
+            const float singleScatterEnergy = max(dfg.x + dfg.y, 1e-4f);
+            const float3 energyCompensation = 1.0f + f0 * (1.0f / singleScatterEnergy - 1.0f);
+            const float3 specular = (NDF * V * F) * energyCompensation;
+
+            const float3 kD = saturate(1.0f - F);
+            const float3 diffuse = kD * EvaluateEonDiffuse(diffuseBase, roughness, ndotv, ndotl, dot(lightDir, viewDir));
+            directLight = (diffuse + specular) * sunIlluminance * ndotl * sunShadow;
+        }
+    }
+
+    const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f);
+    const float3 groundAmbientNits = float3(1600.0f, 1800.0f, 2000.0f) * sunHeightFactor;
+    const float3 skyAmbientNits = float3(3600.0f, 4500.0f, 6000.0f) * sunHeightFactor;
+    const float3 ambientEnv = lerp(groundAmbientNits, skyAmbientNits, shadedNormal.y * 0.5f + 0.5f);
+    const float3 FssEss = f0 * dfg.x + f90 * dfg.y;
+    const float Ems = saturate(1.0f - (dfg.x + dfg.y));
+    const float3 Favg = f0 + (f90 - f0) / 21.0f;
+    const float3 FmsEms = FssEss * Favg / max(1.0f - Favg * Ems, 1e-4f) * Ems;
+    const float3 kS_env = FssEss + FmsEms;
+    const float3 kD_env = saturate(1.0f - kS_env);
+    const float3 ambient = (kD_env * diffuseBase + kS_env) * ambientEnv;
+
+    const float3 litColor = (directLight + ambient + emissive) * scene.preExposure;
+    return min(max(litColor, 0.0f), kFp16SafeMax);
+}
+
 float4 EvaluateNanitePbrShading(
     SceneConstants scene,
     MaterialData mat,
@@ -388,6 +487,9 @@ float4 EvaluateNanitePbrSurface(
         return float4(lerp(float3(0.18f, 0.22f, 0.28f), float3(frac(uv0.x), frac(uv0.y), 0.85f), 0.7f + 0.3f * pat), 1.0f);
     }
 
+    const bool isMatLit = (mat.flags & MATERIAL_FLAG_UNLIT) == 0u;
+    const bool isLitMode = (viewMode == VIEW_MODE_LIT);
+
     float4 baseSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
     if ((mat.flags & MATERIAL_FLAG_HAS_ALBEDO_MAP) != 0u) {
         baseSample = SampleMaterialTextureUniform(
@@ -396,14 +498,14 @@ float4 EvaluateNanitePbrSurface(
             (mat.flags & MATERIAL_FLAG_ALBEDO_UV1) != 0u);
     }
     float2 normalSample = float2(0.5f, 0.5f);
-    if ((mat.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u) {
+    if ((!isLitMode || isMatLit) && (mat.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u) {
         normalSample = SampleMaterialTextureUniform(
             mat.normalTexIdx, mat.normalSamplerIdx,
             uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
             (mat.flags & MATERIAL_FLAG_NORMAL_UV1) != 0u).xy;
     }
     float4 roughMetalSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
-    if ((mat.flags & MATERIAL_FLAG_HAS_ROUGH_METAL) != 0u) {
+    if ((!isLitMode || isMatLit) && (mat.flags & MATERIAL_FLAG_HAS_ROUGH_METAL) != 0u) {
         roughMetalSample = SampleMaterialTextureUniform(
             mat.roughnessMetalTexIdx, mat.roughnessMetalSamplerIdx,
             uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
@@ -417,25 +519,51 @@ float4 EvaluateNanitePbrSurface(
             (mat.flags & MATERIAL_FLAG_EMISSIVE_UV1) != 0u).rgb;
     }
     float specWeightSample = 1.0f;
-    if ((mat.flags & MATERIAL_FLAG_HAS_SPECULAR_MAP) != 0u) {
+    if ((!isLitMode || isMatLit) && (mat.flags & MATERIAL_FLAG_HAS_SPECULAR_MAP) != 0u) {
         specWeightSample = SampleMaterialTextureUniform(
             mat.specularTexIdx, mat.specularSamplerIdx,
             uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
             (mat.flags & MATERIAL_FLAG_SPECULAR_UV1) != 0u).a;
     }
     float3 specColorSample = float3(1.0f, 1.0f, 1.0f);
-    if ((mat.flags & MATERIAL_FLAG_HAS_SPEC_COLOR_MAP) != 0u) {
+    if ((!isLitMode || isMatLit) && (mat.flags & MATERIAL_FLAG_HAS_SPEC_COLOR_MAP) != 0u) {
         specColorSample = SampleMaterialTextureUniform(
             mat.specularColorTexIdx, mat.specularColorSamplerIdx,
             uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
             (mat.flags & MATERIAL_FLAG_SPEC_COLOR_UV1) != 0u).rgb;
     }
 
-    const float3 lightDir = normalize(scene.sun.sunDirection);
+    const float3 lightDir = scene.sun.sunDirection;
     const float3 sunTransmittance = ComputeWaveUniformSunTransmittance(scene, lightDir);
 
     return EvaluateNanitePbrShading(
         scene, mat,
         baseSample, normalSample, roughMetalSample, emissiveSample, specWeightSample, specColorSample,
         worldPos, worldNormal, worldTangent, isFrontFace, clusterId, viewMode, screenPx, sunTransmittance);
+}
+
+// Fast wave-uniform path for AlphaBlendPS when every active lane shares the same material index.
+float4 EvaluateNanitePbrSurfaceWaveUniform(
+    SceneConstants scene,
+    MaterialData mat,
+    float3 worldPos,
+    float3 worldNormal,
+    float4 worldTangent,
+    float2 uv0,
+    float2 uv0Ddx,
+    float2 uv0Ddy,
+    float2 uv1,
+    float2 uv1Ddx,
+    float2 uv1Ddy,
+    bool isFrontFace,
+    uint clusterId,
+    uint viewMode,
+    float2 screenPx)
+{
+    const float3 lightDir = scene.sun.sunDirection;
+    const float3 sunTransmittance = ComputeWaveUniformSunTransmittance(scene, lightDir);
+    return EvaluateNanitePbrSurfaceScalar(
+        scene, mat, worldPos, worldNormal, worldTangent,
+        uv0, uv0Ddx, uv0Ddy, uv1, uv1Ddx, uv1Ddy,
+        isFrontFace, clusterId, viewMode, screenPx, sunTransmittance);
 }

@@ -170,6 +170,34 @@ bool SamplerManager::Initialize(ID3D12Device16* device) {
     };
     m_defaultLinearClampIndex = GetOrCreateSampler(linearClamp);
 
+    const D3D12_SAMPLER_DESC shadowCmpLinearClamp{
+        .Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT,
+        .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        .MipLODBias = 0.0f,
+        .MaxAnisotropy = 1,
+        .ComparisonFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+        .BorderColor = { 0.0f, 0.0f, 0.0f, 0.0f },
+        .MinLOD = 0.0f,
+        .MaxLOD = D3D12_FLOAT32_MAX,
+    };
+    m_defaultShadowCmpLinearClampIndex = GetOrCreateSampler(shadowCmpLinearClamp);
+
+    const D3D12_SAMPLER_DESC pointClamp{
+        .Filter = D3D12_FILTER_MIN_MAG_MIP_POINT,
+        .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        .MipLODBias = 0.0f,
+        .MaxAnisotropy = 1,
+        .ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER,
+        .BorderColor = { 0.0f, 0.0f, 0.0f, 0.0f },
+        .MinLOD = 0.0f,
+        .MaxLOD = D3D12_FLOAT32_MAX,
+    };
+    m_defaultPointClampIndex = GetOrCreateSampler(pointClamp);
+
     return true;
 }
 
@@ -181,6 +209,8 @@ void SamplerManager::Shutdown() {
     m_nextSlot = 0;
     m_defaultAnisoWrapIndex = 0;
     m_defaultLinearClampIndex = 0;
+    m_defaultShadowCmpLinearClampIndex = 0;
+    m_defaultPointClampIndex = 0;
     m_initialized = false;
 }
 

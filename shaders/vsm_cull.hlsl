@@ -34,7 +34,7 @@ bool VsmSphereOverlapsDirtyPages(
 
     const VsmClipmapLevel cl = vsm.clipmaps[level];
     const float4 clipPos = mul(float4(worldCenter, 1.0f), cl.viewProj);
-    const float2 ndc = clipPos.xy / max(abs(clipPos.w), 1e-6f);
+    const float2 ndc = clipPos.xy;
     const float rNdc = (worldRadius * 2.0f) / max(cl.worldExtent, 1e-6f);
 
     if (ndc.x + rNdc < -1.0f || ndc.x - rNdc > 1.0f ||

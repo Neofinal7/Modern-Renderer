@@ -939,7 +939,7 @@ bool NaniteScene::BuildNaniteSceneData(
     uint64_t alphaBlendClusterUpperBound = 0;
     for (const NaniteInstanceData& inst : outData.instances) {
         if ((inst.flags & kNaniteInstanceFlagAlphaBlend) != 0u) {
-            alphaBlendClusterUpperBound += outData.primInfos[inst.primitiveIndex].clusterCount;
+            alphaBlendClusterUpperBound += primResults[inst.primitiveIndex].lod0ClusterCount;
         }
     }
     outData.maxAlphaBlendClusters = static_cast<uint32_t>(
