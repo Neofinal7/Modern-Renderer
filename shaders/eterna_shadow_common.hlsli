@@ -118,7 +118,7 @@ struct EternaShadowFrameConstants {
     uint            localPhysPageBudget;
     uint            localMarkStridePx;
     uint            localDirtyViewIndicesSrvIndex;
-    uint            tierPad1;
+    uint            localPcssMinVirtualSize;
 };
 
 static const float2 kEternaShadowInvPhysicalPoolSize = float2(1.0f / 8192.0f, 1.0f / 7168.0f);

@@ -857,7 +857,8 @@ EternaShadowSceneBindings EternaShadowMap::BeginFrame(
     ShadowQuality localShadowQuality,
     uint32_t localShadowViewsSrvIndex,
     uint32_t activeLocalViewCount,
-    bool localInvalidateAll) {
+    bool localInvalidateAll,
+    bool enablePcss) {
     m_executedThisFrame = false;
     const bool sunEnabled = (sunShadowQuality != ShadowQuality::Off);
     const bool localEnabled = (localShadowQuality != ShadowQuality::Off && activeLocalViewCount > 0u);
@@ -965,17 +966,21 @@ EternaShadowSceneBindings EternaShadowMap::BeginFrame(
     fc.localInvalidateAll = invalidateLocal ? 1u : 0u;
     fc.localShadowErrorThresholdPx = localEnabled ? localTier.errorThresholdPx : 2.0f;
     fc.activeClipmapLevels = sunEnabled ? sunTier.activeClipmapLevels : 0u;
-    fc.sunFilterMode = sunTier.filterMode;
+    fc.sunFilterMode = (!enablePcss && sunTier.filterMode >= kShadowFilterPcssHigh)
+        ? kShadowFilterPcf8
+        : sunTier.filterMode;
     fc.sunPageMargin = static_cast<uint32_t>(std::max(0, sunTier.pageMarginTexels));
     fc.sunPhysPageBudget = sunTier.physicalPageBudget;
     fc.sunFadeStartRatio = sunTier.fadeStartRatio;
     fc.sunSearchMaxWorld = sunTier.searchMaxWorld;
-    fc.localFilterMode = localTier.filterMode;
+    fc.localFilterMode = (!enablePcss && localTier.filterMode >= kShadowFilterPcssHigh)
+        ? kShadowFilterPcf4
+        : localTier.filterMode;
     fc.localPageMargin = static_cast<uint32_t>(std::max(0, localTier.pageMarginTexels));
     fc.localPhysPageBudget = localTier.physicalPageBudget;
     fc.localMarkStridePx = std::max(1u, localTier.markStridePx);
     fc.localDirtyViewIndicesSrvIndex = m_localDirtyViewIndicesBuffer.srvIndex;
-    fc.tierPad1 = 0u;
+    fc.localPcssMinVirtualSize = enablePcss ? localTier.pcssMinVirtualSize : 0u;
     m_activeLocalViewCount = fc.activeLocalViewCount;
 
     std::memcpy(m_frameConstantsMapped[slot], &fc, sizeof(fc));

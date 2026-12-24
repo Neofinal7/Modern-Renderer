@@ -965,6 +965,7 @@ bool Dx12Context::RenderFrame(
         uiData.localShadowsOn = (eternaPolyOptions.localShadowQuality != ShadowQuality::Off);
         uiData.localLightsEnabled = eternaPolyOptions.enableLocalLights;
         uiData.flashlightEnabled = eternaPolyOptions.enableFlashlight;
+        uiData.pcssEnabled = debugOptions.enablePcss;
         uiData.swRasterSupported = isEternaPoly && m_eternaPolyPipeline.SupportsSwRaster();
         uiData.errorThresholdPx = eternaPolyOptions.errorThresholdPx;
         uiData.viewModeName = GetViewModeName(debugOptions.viewMode);
@@ -1057,7 +1058,7 @@ bool Dx12Context::RenderFrame(
         ? m_eternaPolyPipeline.BeginLightingAndShadowFrame(
               backBufferIndex, camera, sunSettings, m_width, m_height,
               debugOptions.sunShadowQuality, debugOptions.localShadowQuality,
-              debugOptions.enableLocalLights, debugOptions.enableFlashlight, debugOptions.deltaSeconds)
+              debugOptions.enableLocalLights, debugOptions.enableFlashlight, debugOptions.deltaSeconds, debugOptions.enablePcss)
         : EternaPolyPipeline::LightingAndShadowBindings{};
 
     m_sceneConstants.Update(

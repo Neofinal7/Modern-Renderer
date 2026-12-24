@@ -58,6 +58,7 @@ enum class OverlayButtonId : uint8_t {
     CycleLocalShadowQuality,
     ToggleLocalLights,
     ToggleFlashlight,
+    TogglePcss,
 };
 
 struct OverlayUiData {
@@ -75,6 +76,7 @@ struct OverlayUiData {
     std::string localShadowQualityName;
     bool localLightsEnabled = true;
     bool flashlightEnabled = false;
+    bool pcssEnabled = true;
     bool swRasterSupported = true;
     float errorThresholdPx = 1.0f;
     std::string viewModeName;

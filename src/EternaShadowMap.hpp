@@ -61,7 +61,7 @@ struct alignas(16) EternaShadowFrameConstantsData {
     uint32_t localPhysPageBudget = 768u;
     uint32_t localMarkStridePx = 2u;
     uint32_t localDirtyViewIndicesSrvIndex = UINT32_MAX;
-    uint32_t tierPad1 = 0u;
+    uint32_t localPcssMinVirtualSize = 0u;
 };
 static_assert((sizeof(EternaShadowFrameConstantsData) % 16) == 0, "EternaShadowFrameConstantsData must be 16-byte aligned.");
 
@@ -148,7 +148,8 @@ public:
         ShadowQuality localShadowQuality,
         uint32_t localShadowViewsSrvIndex = UINT32_MAX,
         uint32_t activeLocalViewCount = 0u,
-        bool localInvalidateAll = false);
+        bool localInvalidateAll = false,
+        bool enablePcss = true);
 
     // Records EternaShadow page marking, allocation, cache clearing, culling, and UAV-only rasterization.
     void Execute(

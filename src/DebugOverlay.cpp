@@ -501,6 +501,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     std::snprintf(locShBuf, sizeof(locShBuf), "LocSh: %s", data.localShadowQualityName.empty() ? "Off" : data.localShadowQualityName.c_str());
     const char* lightsText = data.localLightsEnabled ? "Lights: ON" : "Lights: OFF";
     const char* flashText = data.flashlightEnabled ? "Flash: ON" : "Flash: OFF";
+    const char* pcssText = data.pcssEnabled ? "PCSS: ON" : "PCSS: OFF";
 
     constexpr int32_t kBtnH = 26;
     constexpr int32_t kGap = 6;
@@ -541,7 +542,8 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     row4W += std::max(106, measureTextWidth(true, sunShBuf) + 18) + kGap;
     row4W += std::max(106, measureTextWidth(true, locShBuf) + 18) + kGap;
     row4W += std::max(96, measureTextWidth(true, lightsText) + 18) + kGap;
-    row4W += std::max(88, measureTextWidth(true, flashText) + 18) + 10;
+    row4W += std::max(88, measureTextWidth(true, flashText) + 18) + kGap;
+    row4W += std::max(82, measureTextWidth(true, pcssText) + 18) + 10;
     row4W += kPadX;
 
     panelW = std::clamp(std::max({ rowW, row2W, row3W, row4W }), kMinPanelW, static_cast<int32_t>(kWidth));
@@ -696,12 +698,18 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
             data.localLightsEnabled ? onBorder : offBorder,
             data.localLightsEnabled ? onText : offText,
             lightsText) + kGap;
-        drawButton(
+        ebx += drawButton(
             OverlayButtonId::ToggleFlashlight, ebx, y, 88, kBtnH,
             data.flashlightEnabled ? onFill : offFill,
             data.flashlightEnabled ? onBorder : offBorder,
             data.flashlightEnabled ? onText : offText,
-            flashText);
+            flashText) + kGap;
+        drawButton(
+            OverlayButtonId::TogglePcss, ebx, y, 82, kBtnH,
+            data.pcssEnabled ? onFill : offFill,
+            data.pcssEnabled ? onBorder : offBorder,
+            data.pcssEnabled ? onText : offText,
+            pcssText);
     }
 
     y += kBtnH + 8;

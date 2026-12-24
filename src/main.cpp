@@ -53,6 +53,7 @@ struct AppState {
     ShadowQuality localShadowQuality = ShadowQuality::High;
     bool enableLocalLights = true;
     bool enableFlashlight = false;
+    bool enablePcss = true;
     float errorThresholdPx = 1.0f;
     bool showStatsOverlay = true;
     HdrPostProcessSettings hdrSettings{};
@@ -88,6 +89,7 @@ struct CliOptions {
     ShadowQuality localShadowQuality = ShadowQuality::High;
     bool enableLocalLights = true;
     bool enableFlashlight = false;
+    bool enablePcss = true;
     TonemapOperator tonemapOperator = TonemapOperator::AgX;
     bool autoExposureEnabled = true;
     bool bloomEnabled = true;
@@ -349,6 +351,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 break;
             case OverlayButtonId::ToggleFlashlight:
                 app->enableFlashlight = !app->enableFlashlight;
+                break;
+            case OverlayButtonId::TogglePcss:
+                app->enablePcss = !app->enablePcss;
+                std::fprintf(stderr, "[ETERNASHADOW] PCSS: %s\n", app->enablePcss ? "On" : "Off");
                 break;
             case OverlayButtonId::None:
                 break;
@@ -826,6 +832,8 @@ bool ParseCliArgs(CliOptions& outOptions) {
             outOptions.enableLocalLights = false;
         } else if (arg == L"--flashlight") {
             outOptions.enableFlashlight = true;
+        } else if (arg == L"--no-pcss") {
+            outOptions.enablePcss = false;
         } else if (arg == L"--auto-exposure") {
             outOptions.autoExposureEnabled = true;
             outOptions.explicitAutoExposureCli = true;
@@ -1057,6 +1065,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     app.localShadowQuality = cli.localShadowQuality;
     app.enableLocalLights = cli.enableLocalLights;
     app.enableFlashlight = cli.enableFlashlight;
+    app.enablePcss = cli.enablePcss;
     app.errorThresholdPx = cli.errorThresholdPx;
     app.showStatsOverlay = cli.showStatsOverlay;
     app.hdrSettings.tonemapOperator = cli.tonemapOperator;
@@ -1232,6 +1241,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             .localShadowQuality = app.localShadowQuality,
             .enableLocalLights = app.enableLocalLights,
             .enableFlashlight = app.enableFlashlight,
+            .enablePcss = app.enablePcss,
             .deltaSeconds = deltaSeconds,
             .errorThresholdPx = app.errorThresholdPx,
             .showStatsOverlay = app.showStatsOverlay,

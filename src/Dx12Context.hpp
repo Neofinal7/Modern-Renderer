@@ -44,6 +44,7 @@ struct FrameDebugOptions {
     ShadowQuality localShadowQuality = ShadowQuality::High;
     bool enableLocalLights = true;
     bool enableFlashlight = false;
+    bool enablePcss = true;
     float deltaSeconds = 0.0f;
     float errorThresholdPx = 1.0f;
     bool showStatsOverlay = true;

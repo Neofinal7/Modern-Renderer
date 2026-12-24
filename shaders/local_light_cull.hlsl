@@ -204,7 +204,7 @@ void LocalLightCullCS(
                 const float vLenSq = dot(v, v);
                 if (vLenSq > boxRadius * boxRadius) {
                     const float proj = dot(v, spotDirVS);
-                    if (proj < -boxRadius) {
+                    if (proj < -boxRadius || (proj - boxRadius) > light.range) {
                         continue;
                     }
                     const float vLen = sqrt(vLenSq);

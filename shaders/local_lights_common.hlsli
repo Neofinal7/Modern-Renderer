@@ -403,17 +403,19 @@ float EvaluateLocalShadow(
     const float biasNdc = biasWorld * (view.depthB / max(zBiased * zBiased, 1e-4f));
     const float receiverDepth = saturate(ndc.z + biasNdc);
 
-    // Resolution- & contribution-adaptive filtering (never skips shadows -> zero light leaks!):
-    // full PCSS on bright 1024px/512px hero views, 4-tap PCF on medium/256px views,
-    // fast single hardware 2x2 PCF on AlphaBlend, dim lights, and 128px views.
+    // Quality-, resolution-, & contribution-adaptive filtering (never skips shadows -> zero light leaks!):
+    // pcssMinVirtualSize is driven by ShadowQuality (High: 1024, Ultra: 512, Eterna: 256, Low/Med/PCSS Off: 0).
     uint effFilter = filterMode;
 #if defined(ALPHA_BLEND_LIT_ONLY) || defined(ALPHA_BLEND)
     effFilter = ETERNA_SHADOW_FILTER_BILINEAR1;
 #else
     if (viewVirtualSize <= 128 || lightBrightness < 0.003f) {
         effFilter = ETERNA_SHADOW_FILTER_BILINEAR1;
-    } else if ((viewVirtualSize <= 256 || lightBrightness < 0.015f) && effFilter > ETERNA_SHADOW_FILTER_PCF4) {
-        effFilter = ETERNA_SHADOW_FILTER_PCF4;
+    } else if (effFilter > ETERNA_SHADOW_FILTER_PCF4) {
+        const uint pcssMinSize = eternaShadow.localPcssMinVirtualSize;
+        if (pcssMinSize == 0u || uint(viewVirtualSize) < pcssMinSize || lightBrightness < 0.015f) {
+            effFilter = ETERNA_SHADOW_FILTER_PCF4;
+        }
     }
 #endif
 

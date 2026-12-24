@@ -67,7 +67,8 @@ public:
         ShadowQuality localShadowQuality,
         bool enableLocalLights,
         bool enableFlashlight,
-        float deltaSeconds);
+        float deltaSeconds,
+        bool enablePcss = true);
 
     void RenderVisibilityAndShade(
         ID3D12GraphicsCommandList10* commandList,
