@@ -52,7 +52,7 @@ struct alignas(16) SceneConstantsData {
     float clusterZMin;
     float clusterZMax;
     float clusterInvLogZRange;
-    uint32_t clusterPad0;
+    uint32_t localLightBoundsSrvIndex;
 };
 static_assert(sizeof(SceneConstantsData) == 368, "SceneConstantsData must be 368 bytes.");
 static_assert((sizeof(SceneConstantsData) % 16) == 0, "SceneConstantsData must remain 16-byte aligned.");
@@ -81,7 +81,7 @@ static_assert(offsetof(SceneConstantsData, localLightFlags) == 348);
 static_assert(offsetof(SceneConstantsData, clusterZMin) == 352);
 static_assert(offsetof(SceneConstantsData, clusterZMax) == 356);
 static_assert(offsetof(SceneConstantsData, clusterInvLogZRange) == 360);
-static_assert(offsetof(SceneConstantsData, clusterPad0) == 364);
+static_assert(offsetof(SceneConstantsData, localLightBoundsSrvIndex) == 364);
 
 struct EternaShadowSceneBindings {
     uint32_t cbvIndex = UINT32_MAX;
@@ -94,6 +94,7 @@ struct LocalLightsSceneBindings {
     uint32_t localLightsSrvIndex = UINT32_MAX;
     uint32_t clusterLightMasksSrvIndex = UINT32_MAX;
     uint32_t localShadowViewsSrvIndex = UINT32_MAX;
+    uint32_t localLightBoundsSrvIndex = UINT32_MAX;
     uint32_t localLightCount = 0u;
     uint32_t tileCountX = 0u;
     uint32_t tileCountY = 0u;

@@ -158,7 +158,12 @@ void LocalLightCullCS(
             continue;
         }
 
+        const bool isSpot = (lType == LOCAL_LIGHT_TYPE_SPOT);
         const bool singleSidedArea = (lType == LOCAL_LIGHT_TYPE_AREA) && ((light.typeAndFlags & LOCAL_LIGHT_FLAG_TWO_SIDED) == 0u);
+        const float3 spotPosVS = isSpot ? mul(float4(light.position, 1.0f), cb.view).xyz : float3(0.0f, 0.0f, 0.0f);
+        const float3 spotDirVS = isSpot ? mul(float4(light.direction, 0.0f), cb.view).xyz : float3(0.0f, 0.0f, -1.0f);
+        const float spotCosOuter = isSpot ? clamp(light.spotCosOuter, -1.0f, 1.0f) : -1.0f;
+        const float spotSinOuter = isSpot ? sqrt(max(0.0f, 1.0f - spotCosOuter * spotCosOuter)) : 0.0f;
         const float3 areaPosVS = singleSidedArea ? mul(float4(light.position, 1.0f), cb.view).xyz : float3(0.0f, 0.0f, 0.0f);
         const float3 areaDirVS = singleSidedArea ? mul(float4(light.direction, 0.0f), cb.view).xyz : float3(0.0f, 0.0f, -1.0f);
 
@@ -188,8 +193,26 @@ void LocalLightCullCS(
             if (!SphereIntersectsAabb(centerVS, radius, bMin, bMax)) {
                 continue;
             }
+            if (isSpot && spotCosOuter > 0.0f) {
+                const float3 boxCenter = (bMin + bMax) * 0.5f;
+                const float boxRadius = length(bMax - boxCenter);
+                const float3 v = boxCenter - spotPosVS;
+                const float vLenSq = dot(v, v);
+                if (vLenSq > boxRadius * boxRadius) {
+                    const float proj = dot(v, spotDirVS);
+                    if (proj < -boxRadius) {
+                        continue;
+                    }
+                    const float vLen = sqrt(vLenSq);
+                    const float sinBox = boxRadius / vLen;
+                    const float cosBox = sqrt(max(0.0f, 1.0f - sinBox * sinBox));
+                    const float cosV = proj / vLen;
+                    if (cosV < spotCosOuter * cosBox - spotSinOuter * sinBox) {
+                        continue;
+                    }
+                }
+            }
             if (singleSidedArea) {
-                // Reject slice AABB if all 8 corners lie strictly behind the single-sided area emitter plane.
                 const float3 pMax = float3(
                     (areaDirVS.x >= 0.0f) ? bMax.x : bMin.x,
                     (areaDirVS.y >= 0.0f) ? bMax.y : bMin.y,

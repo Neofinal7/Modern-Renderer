@@ -263,6 +263,7 @@ void EternaPolyPipeline::RenderVisibilityAndShade(
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterEternaShadow);
 
     // Wave-scalarized Visibility Buffer shading with analytical barycentric gradients
+    const bool localShadowsEnabled = options.enableLocalLights && (options.localShadowQuality != ShadowQuality::Off);
     m_visibility.ShadeVisibilityBuffer(
         commandList,
         rootSignature,
@@ -271,7 +272,8 @@ void EternaPolyPipeline::RenderVisibilityAndShade(
         m_culling,
         sceneCbvIndex,
         options.enableSwRaster,
-        options.viewMode);
+        options.viewMode,
+        localShadowsEnabled);
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterOpaque);
 }
 

@@ -86,7 +86,8 @@ public:
         const EternaPolyCulling& culling,
         uint32_t sceneCbvIndex,
         bool enableSwRaster,
-        uint32_t viewMode);
+        uint32_t viewMode,
+        bool localShadowsEnabled = true);
 
     // CLOD-culled forward AlphaBlend mesh shader pass over HdrTarget + DepthBuffer.
     void RenderAlphaBlend(
@@ -144,6 +145,25 @@ private:
     D3D12_BARRIER_SYNC m_swVisSync = D3D12_BARRIER_SYNC_NONE;
     D3D12_BARRIER_ACCESS m_swVisAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
 
+    struct GbufferTarget {
+        Microsoft::WRL::ComPtr<D3D12MA::Allocation> allocation;
+        uint32_t srvIndex = UINT32_MAX;
+        uint32_t uavIndex = UINT32_MAX;
+        D3D12_BARRIER_LAYOUT layout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+        D3D12_BARRIER_SYNC sync = D3D12_BARRIER_SYNC_NONE;
+        D3D12_BARRIER_ACCESS access = D3D12_BARRIER_ACCESS_NO_ACCESS;
+    };
+
+    void TransitionGbuffer(
+        ID3D12GraphicsCommandList10* commandList,
+        D3D12_BARRIER_LAYOUT layoutAfter,
+        D3D12_BARRIER_SYNC syncAfter,
+        D3D12_BARRIER_ACCESS accessAfter);
+
+    GbufferTarget m_gbufA;
+    GbufferTarget m_gbufB;
+    GbufferTarget m_gbufC;
+
     uint32_t m_depthSrvIndex = UINT32_MAX;
 
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_clearVisPso;
@@ -155,6 +175,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_swDepthToDsvPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_visShadePso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_visShadeLitPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_visShadeLitNoShadowPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_visGbufferPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_deferredLightPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_deferredLightNoShadowPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_alphaBlendPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_alphaBlendLitPso;
 

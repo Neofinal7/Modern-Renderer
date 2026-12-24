@@ -172,6 +172,13 @@ EternaPolyVisibility::~EternaPolyVisibility() {
     m_swDepthToDsvPso.Reset();
     m_visShadePso.Reset();
     m_visShadeLitPso.Reset();
+    m_visShadeLitNoShadowPso.Reset();
+    m_visGbufferPso.Reset();
+    m_deferredLightPso.Reset();
+    m_deferredLightNoShadowPso.Reset();
+    m_gbufA.allocation.Reset();
+    m_gbufB.allocation.Reset();
+    m_gbufC.allocation.Reset();
     m_alphaBlendPso.Reset();
     m_alphaBlendLitPso.Reset();
     m_hwVisRtvHeap.Reset();
@@ -238,6 +245,13 @@ void EternaPolyVisibility::Shutdown(Dx12Context& dx12) {
     m_swDepthToDsvPso.Reset();
     m_visShadePso.Reset();
     m_visShadeLitPso.Reset();
+    m_visShadeLitNoShadowPso.Reset();
+    m_visGbufferPso.Reset();
+    m_deferredLightPso.Reset();
+    m_deferredLightNoShadowPso.Reset();
+    m_gbufA.allocation.Reset();
+    m_gbufB.allocation.Reset();
+    m_gbufC.allocation.Reset();
     m_alphaBlendPso.Reset();
     m_alphaBlendLitPso.Reset();
     m_hwVisRtvHeap.Reset();
@@ -259,6 +273,18 @@ void EternaPolyVisibility::ReleaseTargets(Dx12Context& dx12) {
     freeSlot(m_swVisSrvIndex);
     freeSlot(m_swVisUavIndex);
     freeSlot(m_depthSrvIndex);
+
+    auto releaseGbuf = [&](GbufferTarget& g) {
+        freeSlot(g.srvIndex);
+        freeSlot(g.uavIndex);
+        g.allocation.Reset();
+        g.layout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+        g.sync = D3D12_BARRIER_SYNC_NONE;
+        g.access = D3D12_BARRIER_ACCESS_NO_ACCESS;
+    };
+    releaseGbuf(m_gbufA);
+    releaseGbuf(m_gbufB);
+    releaseGbuf(m_gbufC);
 
     m_hwVisAllocation.Reset();
     m_swVisAllocation.Reset();
@@ -397,6 +423,60 @@ bool EternaPolyVisibility::CreateTargets(
         device->CreateUnorderedAccessView(m_swVisAllocation->GetResource(), nullptr, &swUavDesc, dx12.GetBindlessCpuHandle(m_swVisUavIndex));
     }
 
+    auto createGbuf = [&](GbufferTarget& g, DXGI_FORMAT fmt, const wchar_t* name) -> bool {
+        const D3D12_RESOURCE_DESC1 desc{
+            .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            .Alignment = 0,
+            .Width = width,
+            .Height = height,
+            .DepthOrArraySize = 1,
+            .MipLevels = 1,
+            .Format = fmt,
+            .SampleDesc = { 1, 0 },
+            .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            .SamplerFeedbackMipRegion = { 0, 0, 0 },
+        };
+        if (FAILED(allocator->CreateResource3(
+                &allocDesc, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
+                &g.allocation, IID_NULL, nullptr))) {
+            std::fprintf(stderr, "[ETERNAPOLY ERROR] CreateResource3(%ls) failed.\n", name);
+            return false;
+        }
+        g.allocation->SetName(name);
+        g.allocation->GetResource()->SetName(name);
+        g.srvIndex = dx12.AllocateBindlessSlot();
+        g.uavIndex = dx12.AllocateBindlessSlot();
+        if (g.srvIndex == Dx12Context::kInvalidDescriptorIndex ||
+            g.uavIndex == Dx12Context::kInvalidDescriptorIndex) {
+            return false;
+        }
+        const D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{
+            .Format = fmt,
+            .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            .Texture2D = { .MostDetailedMip = 0, .MipLevels = 1, .PlaneSlice = 0, .ResourceMinLODClamp = 0.0f },
+        };
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{
+            .Format = fmt,
+            .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D,
+            .Texture2D = { .MipSlice = 0, .PlaneSlice = 0 },
+        };
+        device->CreateShaderResourceView(g.allocation->GetResource(), &srvDesc, dx12.GetBindlessCpuHandle(g.srvIndex));
+        device->CreateUnorderedAccessView(g.allocation->GetResource(), nullptr, &uavDesc, dx12.GetBindlessCpuHandle(g.uavIndex));
+        g.layout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+        g.sync = D3D12_BARRIER_SYNC_NONE;
+        g.access = D3D12_BARRIER_ACCESS_NO_ACCESS;
+        return true;
+    };
+
+    if (!createGbuf(m_gbufA, DXGI_FORMAT_R8G8B8A8_UNORM, L"EternaPolyGBufferA") ||
+        !createGbuf(m_gbufB, DXGI_FORMAT_R8G8B8A8_UNORM, L"EternaPolyGBufferB") ||
+        !createGbuf(m_gbufC, DXGI_FORMAT_R32G32_UINT, L"EternaPolyGBufferC")) {
+        ReleaseTargets(dx12);
+        return false;
+    }
+
     m_hwVisLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
     m_hwVisSync = D3D12_BARRIER_SYNC_NONE;
     m_hwVisAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
@@ -430,7 +510,11 @@ bool EternaPolyVisibility::CreatePipelines(Dx12Context& dx12) {
         !CreateComputePso(dx12, shaderDir / L"eterna_poly_resolve_vis.cs.dxil", L"EternaPolyResolveVisPSO", m_resolveVisPso) ||
         !CreateComputePso(dx12, shaderDir / L"eterna_poly_resolve_and_hzb.cs.dxil", L"EternaPolyResolveAndHzbPSO", m_resolveAndHzbPso) ||
         !CreateComputePso(dx12, shaderDir / L"eterna_poly_vis_shade.cs.dxil", L"EternaPolyVisShadePSO", m_visShadePso) ||
-        !CreateComputePso(dx12, shaderDir / L"eterna_poly_vis_shade_lit.cs.dxil", L"EternaPolyVisShadeLitPSO", m_visShadeLitPso)) {
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_vis_shade_lit.cs.dxil", L"EternaPolyVisShadeLitPSO", m_visShadeLitPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_vis_shade_lit_noshadow.cs.dxil", L"EternaPolyVisShadeLitNoShadowPSO", m_visShadeLitNoShadowPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_vis_gbuffer.cs.dxil", L"EternaPolyVisGbufferPSO", m_visGbufferPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_deferred_light.cs.dxil", L"EternaPolyDeferredLightPSO", m_deferredLightPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_deferred_light_noshadow.cs.dxil", L"EternaPolyDeferredLightNoShadowPSO", m_deferredLightNoShadowPso)) {
         return false;
     }
 
@@ -895,6 +979,53 @@ void EternaPolyVisibility::SyncSwDepthToDsv(
     commandList->DispatchMesh(1, 1, 1);
 }
 
+void EternaPolyVisibility::TransitionGbuffer(
+    ID3D12GraphicsCommandList10* commandList,
+    D3D12_BARRIER_LAYOUT layoutAfter,
+    D3D12_BARRIER_SYNC syncAfter,
+    D3D12_BARRIER_ACCESS accessAfter) {
+    GbufferTarget* targets[3] = { &m_gbufA, &m_gbufB, &m_gbufC };
+    D3D12_TEXTURE_BARRIER barriers[3]{};
+    UINT count = 0;
+    for (GbufferTarget* g : targets) {
+        if (!g->allocation) {
+            continue;
+        }
+        if (g->layout == layoutAfter && g->sync == syncAfter && g->access == accessAfter) {
+            continue;
+        }
+        barriers[count++] = D3D12_TEXTURE_BARRIER{
+            .SyncBefore = g->sync,
+            .SyncAfter = syncAfter,
+            .AccessBefore = g->access,
+            .AccessAfter = accessAfter,
+            .LayoutBefore = g->layout,
+            .LayoutAfter = layoutAfter,
+            .pResource = g->allocation->GetResource(),
+            .Subresources = {
+                .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                .NumMipLevels = 0,
+                .FirstArraySlice = 0,
+                .NumArraySlices = 0,
+                .FirstPlane = 0,
+                .NumPlanes = 0,
+            },
+            .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        g->layout = layoutAfter;
+        g->sync = syncAfter;
+        g->access = accessAfter;
+    }
+    if (count > 0) {
+        const D3D12_BARRIER_GROUP group{
+            .Type = D3D12_BARRIER_TYPE_TEXTURE,
+            .NumBarriers = count,
+            .pTextureBarriers = barriers,
+        };
+        commandList->Barrier(1, &group);
+    }
+}
+
 void EternaPolyVisibility::ShadeVisibilityBuffer(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,
@@ -903,7 +1034,8 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
     const EternaPolyCulling& culling,
     uint32_t sceneCbvIndex,
     bool enableSwRaster,
-    uint32_t viewMode) {
+    uint32_t viewMode,
+    bool localShadowsEnabled) {
     if (!m_initialized) {
         return;
     }
@@ -914,6 +1046,86 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
         D3D12_BARRIER_SYNC_COMPUTE_SHADING,
         D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
     hdrPipeline.TransitionHdrToUav(commandList);
+
+    commandList->SetComputeRootSignature(rootSignature);
+
+    if (viewMode == 0u && m_visGbufferPso && m_deferredLightPso) {
+        TransitionGbuffer(
+            commandList,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+
+        const EternaPolyVisShadeRootConstants gbRc{
+            .sceneCbvIndex = sceneCbvIndex,
+            .eternaPolyCbvIndex = culling.GetEternaPolyCbvIndex(),
+            .pagePoolSrvIndex = scene.GetPagePoolSrvIndex(),
+            .pageTableSrvIndex = scene.GetPageTableSrvIndex(),
+            .clustersSrvIndex = scene.GetClustersSrvIndex(),
+            .groupsSrvIndex = scene.GetGroupsSrvIndex(),
+            .instancesSrvIndex = scene.GetInstancesSrvIndex(),
+            .visibleClustersSrvIndex = culling.GetVisibleClustersSrvIndex(),
+            .materialsSrvIndex = scene.GetMaterialsSrvIndex(),
+            .visIdSrvIndex = m_hwVisSrvIndex,
+            .depthSrvIndex = culling.GetCurrHzbMip0SrvIndex(),
+            .hdrUavIndex = hdrPipeline.GetHdrUavIndex(),
+            .swVisSrvIndex = m_gbufA.uavIndex,
+            .hwVisSrvIndex = m_gbufB.uavIndex,
+            .viewMode = m_gbufC.uavIndex,
+            .pageResidencySrvIndex = 0u,
+        };
+        commandList->SetPipelineState(m_visGbufferPso.Get());
+        commandList->SetComputeRoot32BitConstants(0, 16, &gbRc, 0);
+        commandList->Dispatch(ComputeGroups8(m_width), ComputeGroups8(m_height), 1);
+
+        TransitionGbuffer(
+            commandList,
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+        const D3D12_TEXTURE_BARRIER hdrUavBarrier{
+            .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .LayoutBefore = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            .LayoutAfter = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            .pResource = hdrPipeline.GetHdrResource(),
+            .Subresources = {
+                .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                .NumMipLevels = 0,
+                .FirstArraySlice = 0,
+                .NumArraySlices = 0,
+                .FirstPlane = 0,
+                .NumPlanes = 0,
+            },
+            .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        const D3D12_BARRIER_GROUP hdrGroup{
+            .Type = D3D12_BARRIER_TYPE_TEXTURE,
+            .NumBarriers = 1,
+            .pTextureBarriers = &hdrUavBarrier,
+        };
+        commandList->Barrier(1, &hdrGroup);
+
+        const uint32_t lightRc[16]{
+            sceneCbvIndex,
+            culling.GetEternaPolyCbvIndex(),
+            culling.GetCurrHzbMip0SrvIndex(),
+            hdrPipeline.GetHdrUavIndex(),
+            m_gbufA.srvIndex,
+            m_gbufB.srvIndex,
+            m_gbufC.srvIndex,
+            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        };
+        ID3D12PipelineState* lightPso = (!localShadowsEnabled && m_deferredLightNoShadowPso)
+            ? m_deferredLightNoShadowPso.Get()
+            : m_deferredLightPso.Get();
+        commandList->SetPipelineState(lightPso);
+        commandList->SetComputeRoot32BitConstants(0, 16, lightRc, 0);
+        commandList->Dispatch(ComputeGroups8(m_width), ComputeGroups8(m_height), 1);
+        return;
+    }
 
     const EternaPolyVisShadeRootConstants rc{
         .sceneCbvIndex = sceneCbvIndex,
@@ -934,8 +1146,15 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
         .pageResidencySrvIndex = scene.GetGroupResidencySrvIndex(),
     };
 
-    commandList->SetComputeRootSignature(rootSignature);
-    commandList->SetPipelineState((viewMode == 0u && m_visShadeLitPso) ? m_visShadeLitPso.Get() : m_visShadePso.Get());
+    ID3D12PipelineState* shadePso = m_visShadePso.Get();
+    if (viewMode == 0u) {
+        if (!localShadowsEnabled && m_visShadeLitNoShadowPso) {
+            shadePso = m_visShadeLitNoShadowPso.Get();
+        } else if (m_visShadeLitPso) {
+            shadePso = m_visShadeLitPso.Get();
+        }
+    }
+    commandList->SetPipelineState(shadePso);
     commandList->SetComputeRoot32BitConstants(0, 16, &rc, 0);
     commandList->Dispatch(ComputeGroups8(m_width), ComputeGroups8(m_height), 1);
 }

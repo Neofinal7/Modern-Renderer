@@ -191,7 +191,7 @@ void SceneConstants::Update(
     data.clusterZMin = localLightBindings.clusterZMin;
     data.clusterZMax = localLightBindings.clusterZMax;
     data.clusterInvLogZRange = localLightBindings.clusterInvLogZRange;
-    data.clusterPad0 = 0u;
+    data.localLightBoundsSrvIndex = localLightBindings.localLightBoundsSrvIndex;
 
     std::memcpy(m_buffers[idx].mapped, &data, sizeof(data));
 }

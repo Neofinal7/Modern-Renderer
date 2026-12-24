@@ -100,7 +100,7 @@ public:
     static constexpr uint32_t kMaskWordsPerCluster = kMaxLocalLights / 32u; // 8 uint32 words = 256 bits
     static constexpr uint32_t kMaxLocalShadowViews = 576u;
     static constexpr uint32_t kLocalVirtualPages = 16384u;
-    static constexpr uint32_t kTileSize = 32u;
+    static constexpr uint32_t kTileSize = 16u;
     static constexpr uint32_t kClusterSlices = 24u;
     static constexpr float kClusterZMin = 0.25f;
     static constexpr float kClusterZMax = 200.0f;
@@ -605,6 +605,13 @@ private:
     uint32_t m_lightsGpuSrvIndex = UINT32_MAX;
     D3D12_BARRIER_SYNC m_lightsGpuSync = D3D12_BARRIER_SYNC_NONE;
     D3D12_BARRIER_ACCESS m_lightsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
+
+    std::array<Microsoft::WRL::ComPtr<D3D12MA::Allocation>, kFrameCount> m_lightBoundsAlloc{};
+    std::array<uint8_t*, kFrameCount> m_lightBoundsMapped{};
+    Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_lightBoundsGpuAlloc;
+    uint32_t m_lightBoundsGpuSrvIndex = UINT32_MAX;
+    D3D12_BARRIER_SYNC m_lightBoundsGpuSync = D3D12_BARRIER_SYNC_NONE;
+    D3D12_BARRIER_ACCESS m_lightBoundsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
 
     std::array<Microsoft::WRL::ComPtr<D3D12MA::Allocation>, kFrameCount> m_shadowViewsAlloc{};
     std::array<uint8_t*, kFrameCount> m_shadowViewsMapped{};

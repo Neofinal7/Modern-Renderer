@@ -18,7 +18,7 @@ static const uint LOCAL_LIGHTS_SCENE_SHADOWS_ENABLED = 1u << 1u;
 static const uint LOCAL_LIGHT_MAX_LIGHTS     = 256u;
 static const uint LOCAL_LIGHT_MASK_WORDS     = 8u;   // 256 bits
 static const uint LOCAL_LIGHT_MASK_UINT4S    = 2u;   // 2 x uint4 = 256 bits
-static const uint LOCAL_LIGHT_TILE_SIZE      = 32u;
+static const uint LOCAL_LIGHT_TILE_SIZE      = 16u;
 static const uint LOCAL_LIGHT_CLUSTER_SLICES = 24u;
 
 struct LocalLight {
@@ -290,6 +290,9 @@ float EvaluateLocalShadow(
     float sinTheta,
     float2 screenPx)
 {
+#if defined(LOCAL_SHADOWS_ENABLED) && (LOCAL_SHADOWS_ENABLED == 0)
+    return 1.0f;
+#else
     const float strength = saturate(light.shadowStrength);
     if (strength <= 0.001f ||
         (light.typeAndFlags & LOCAL_LIGHT_FLAG_CAST_SHADOWS) == 0u ||
@@ -510,6 +513,7 @@ float EvaluateLocalShadow(
     }
 
     return lerp(1.0f, rawShadow, strength * edgeFade);
+#endif
 }
 
 float LocalDistributionGGX(float ndoth, float alpha) {
@@ -785,8 +789,8 @@ bool EvaluateRectAreaUnshadowed(
 float3 EvaluateLocalLightWord(
     SceneConstants scene,
     StructuredBuffer<LocalLight> lights,
+    StructuredBuffer<float4> lightBounds,
     uint myWord,
-    bool uniformCluster,
     uint baseLightIdx,
     float3 diffuseBase,
     float3 f0,
@@ -800,32 +804,51 @@ float3 EvaluateLocalLightWord(
     float2 dfg,
     float2 screenPx)
 {
-    uint waveWord = uniformCluster ? myWord : WaveActiveBitOr(myWord);
+    uint activeWord = myWord;
+    uint areaWord = 0u;
     float3 sum = float3(0.0f, 0.0f, 0.0f);
-    // Single EvaluateLocalShadow call site inside this helper keeps VisShadeCS DXIL compact & I-cache friendly!
-    while (waveWord != 0u) {
-        const uint bitIdx = firstbitlow(waveWord);
+
+    // Pass 1: Point & Spot lights ONLY (keeps area-light registers out of the hot loop).
+    while (activeWord != 0u) {
+        const uint bitIdx = firstbitlow(activeWord);
         const uint bitMask = 1u << bitIdx;
-        waveWord &= (waveWord - 1u);
-        if ((myWord & bitMask) == 0u) {
+        activeWord &= (activeWord - 1u);
+        const uint li = baseLightIdx + bitIdx;
+
+        const float4 posRangeSq = lightBounds[li];
+        const float3 delta = posRangeSq.xyz - worldPos;
+        if (dot(delta, delta) >= posRangeSq.w) {
             continue;
         }
-        const uint li = baseLightIdx + bitIdx;
+
         const LocalLight light = lights[li];
         const uint lType = light.typeAndFlags & LOCAL_LIGHT_TYPE_MASK;
+        if (lType == LOCAL_LIGHT_TYPE_AREA) {
+            areaWord |= bitMask;
+            continue;
+        }
         float3 unshadowed;
         float sinTheta;
-        bool active = false;
-        if (lType == LOCAL_LIGHT_TYPE_AREA) {
-            active = EvaluateRectAreaUnshadowed(scene, light, diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, unshadowed, sinTheta);
-        } else {
-            active = EvaluatePointOrSpotUnshadowed(scene, light, diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, unshadowed, sinTheta);
-        }
-        if (active) {
+        if (EvaluatePointOrSpotUnshadowed(scene, light, diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, unshadowed, sinTheta)) {
             const float shadow = EvaluateLocalShadow(scene, light, worldPos, geoNormal, sinTheta, screenPx);
             sum += unshadowed * shadow;
         }
     }
+
+    // Pass 2: Rect Area lights (skipped completely when no area lights overlap this pixel).
+    while (areaWord != 0u) {
+        const uint bitIdx = firstbitlow(areaWord);
+        areaWord &= (areaWord - 1u);
+        const uint li = baseLightIdx + bitIdx;
+        const LocalLight light = lights[li];
+        float3 unshadowed;
+        float sinTheta;
+        if (EvaluateRectAreaUnshadowed(scene, light, diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, unshadowed, sinTheta)) {
+            const float shadow = EvaluateLocalShadow(scene, light, worldPos, geoNormal, sinTheta, screenPx);
+            sum += unshadowed * shadow;
+        }
+    }
+
     return sum;
 }
 
@@ -846,6 +869,7 @@ float3 EvaluateAllLocalLights(
     if ((scene.localLightFlags & LOCAL_LIGHTS_SCENE_ENABLED) == 0u ||
         scene.localLightCount == 0u ||
         scene.localLightsSrvIndex == 0xFFFFFFFFu ||
+        scene.localLightBoundsSrvIndex == 0xFFFFFFFFu ||
         scene.clusterLightMasksSrvIndex == 0xFFFFFFFFu) {
         return float3(0.0f, 0.0f, 0.0f);
     }
@@ -857,6 +881,7 @@ float3 EvaluateAllLocalLights(
 
     StructuredBuffer<uint4> clusterMasks = ResourceDescriptorHeap[scene.clusterLightMasksSrvIndex];
     StructuredBuffer<LocalLight> lights = ResourceDescriptorHeap[scene.localLightsSrvIndex];
+    StructuredBuffer<float4> lightBounds = ResourceDescriptorHeap[scene.localLightBoundsSrvIndex];
 
     const bool uniformCluster = WaveActiveAllEqual(clusterIdx);
     uint4 m0 = uint4(0u, 0u, 0u, 0u);
@@ -879,7 +904,6 @@ float3 EvaluateAllLocalLights(
 
     const uint maxWords = (min(scene.localLightCount, LOCAL_LIGHT_MAX_LIGHTS) + 31u) >> 5u;
     float3 sum = float3(0.0f, 0.0f, 0.0f);
-    // Select word via ternary chain -> 0 stack allocas AND only ONE call site for EvaluateLocalShadow!
     [loop]
     for (uint w = 0u; w < maxWords; ++w) {
         uint myWord = 0u;
@@ -892,7 +916,7 @@ float3 EvaluateAllLocalLights(
             continue;
         }
         sum += EvaluateLocalLightWord(
-            scene, lights, myWord, uniformCluster, w << 5u,
+            scene, lights, lightBounds, myWord, w << 5u,
             diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, screenPx);
     }
     return sum;

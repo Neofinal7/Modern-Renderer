@@ -147,6 +147,10 @@ LocalLightSystem::~LocalLightSystem() {
             m_lightsAlloc[i]->GetResource()->Unmap(0, nullptr);
             m_lightsMapped[i] = nullptr;
         }
+        if (m_lightBoundsAlloc[i] && m_lightBoundsMapped[i]) {
+            m_lightBoundsAlloc[i]->GetResource()->Unmap(0, nullptr);
+            m_lightBoundsMapped[i] = nullptr;
+        }
         if (m_shadowViewsAlloc[i] && m_shadowViewsMapped[i]) {
             m_shadowViewsAlloc[i]->GetResource()->Unmap(0, nullptr);
             m_shadowViewsMapped[i] = nullptr;
@@ -156,6 +160,7 @@ LocalLightSystem::~LocalLightSystem() {
             m_cullCbMapped[i] = nullptr;
         }
         m_lightsAlloc[i].Reset();
+        m_lightBoundsAlloc[i].Reset();
         m_shadowViewsAlloc[i].Reset();
         m_cullCbAlloc[i].Reset();
     }
@@ -166,6 +171,7 @@ bool LocalLightSystem::Initialize(Dx12Context& dx12, uint32_t screenWidth, uint3
         return true;
     }
     m_lightsGpuSrvIndex = Dx12Context::kInvalidDescriptorIndex;
+    m_lightBoundsGpuSrvIndex = Dx12Context::kInvalidDescriptorIndex;
     m_shadowViewsGpuSrvIndex = Dx12Context::kInvalidDescriptorIndex;
     m_cullCbvIndices.fill(Dx12Context::kInvalidDescriptorIndex);
     m_slotUsed.assign(kMaxLocalShadowViews, 0u);
@@ -204,6 +210,14 @@ void LocalLightSystem::Shutdown(Dx12Context& dx12) {
     m_lightsGpuSync = D3D12_BARRIER_SYNC_NONE;
     m_lightsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
 
+    if (m_lightBoundsGpuSrvIndex != Dx12Context::kInvalidDescriptorIndex) {
+        dx12.FreeBindlessSlot(m_lightBoundsGpuSrvIndex);
+        m_lightBoundsGpuSrvIndex = Dx12Context::kInvalidDescriptorIndex;
+    }
+    m_lightBoundsGpuAlloc.Reset();
+    m_lightBoundsGpuSync = D3D12_BARRIER_SYNC_NONE;
+    m_lightBoundsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
+
     if (m_shadowViewsGpuSrvIndex != Dx12Context::kInvalidDescriptorIndex) {
         dx12.FreeBindlessSlot(m_shadowViewsGpuSrvIndex);
         m_shadowViewsGpuSrvIndex = Dx12Context::kInvalidDescriptorIndex;
@@ -218,6 +232,12 @@ void LocalLightSystem::Shutdown(Dx12Context& dx12) {
             m_lightsMapped[i] = nullptr;
         }
         m_lightsAlloc[i].Reset();
+
+        if (m_lightBoundsAlloc[i] && m_lightBoundsMapped[i]) {
+            m_lightBoundsAlloc[i]->GetResource()->Unmap(0, nullptr);
+            m_lightBoundsMapped[i] = nullptr;
+        }
+        m_lightBoundsAlloc[i].Reset();
 
         if (m_shadowViewsAlloc[i] && m_shadowViewsMapped[i]) {
             m_shadowViewsAlloc[i]->GetResource()->Unmap(0, nullptr);
@@ -334,6 +354,40 @@ bool LocalLightSystem::CreateStaticResources(Dx12Context& dx12) {
     m_lightsGpuSync = D3D12_BARRIER_SYNC_NONE;
     m_lightsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
 
+    const D3D12_RESOURCE_DESC1 boundsDesc{
+        .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+        .Alignment = 0,
+        .Width = static_cast<uint64_t>(kMaxLocalLights) * sizeof(DirectX::XMFLOAT4),
+        .Height = 1,
+        .DepthOrArraySize = 1,
+        .MipLevels = 1,
+        .Format = DXGI_FORMAT_UNKNOWN,
+        .SampleDesc = { 1, 0 },
+        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        .Flags = D3D12_RESOURCE_FLAG_NONE,
+        .SamplerFeedbackMipRegion = { 0, 0, 0 },
+    };
+    if (FAILED(allocator->CreateResource3(
+            &defaultAllocDesc, &boundsDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
+            &m_lightBoundsGpuAlloc, IID_NULL, nullptr))) {
+        return false;
+    }
+    m_lightBoundsGpuAlloc->SetName(L"LocalLightBoundsGpuBuffer");
+    m_lightBoundsGpuAlloc->GetResource()->SetName(L"LocalLightBoundsGpuBuffer");
+    m_lightBoundsGpuSrvIndex = dx12.AllocateBindlessSlot();
+    if (m_lightBoundsGpuSrvIndex == Dx12Context::kInvalidDescriptorIndex) {
+        return false;
+    }
+    const D3D12_SHADER_RESOURCE_VIEW_DESC bGpuSrv{
+        .Format = DXGI_FORMAT_UNKNOWN,
+        .ViewDimension = D3D12_SRV_DIMENSION_BUFFER,
+        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        .Buffer = { .FirstElement = 0, .NumElements = kMaxLocalLights, .StructureByteStride = sizeof(DirectX::XMFLOAT4), .Flags = D3D12_BUFFER_SRV_FLAG_NONE },
+    };
+    device->CreateShaderResourceView(m_lightBoundsGpuAlloc->GetResource(), &bGpuSrv, dx12.GetBindlessCpuHandle(m_lightBoundsGpuSrvIndex));
+    m_lightBoundsGpuSync = D3D12_BARRIER_SYNC_NONE;
+    m_lightBoundsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
+
     if (FAILED(allocator->CreateResource3(
             &defaultAllocDesc, &viewsDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
             &m_shadowViewsGpuAlloc, IID_NULL, nullptr))) {
@@ -368,6 +422,18 @@ bool LocalLightSystem::CreateStaticResources(Dx12Context& dx12) {
         m_lightsAlloc[i]->SetName(name);
         m_lightsAlloc[i]->GetResource()->SetName(name);
         if (FAILED(m_lightsAlloc[i]->GetResource()->Map(0, &noRead, reinterpret_cast<void**>(&m_lightsMapped[i])))) {
+            return false;
+        }
+
+        if (FAILED(allocator->CreateResource3(
+                &allocDesc, &boundsDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
+                &m_lightBoundsAlloc[i], IID_NULL, nullptr))) {
+            return false;
+        }
+        swprintf_s(name, L"LocalLightBoundsStaging_%u", i);
+        m_lightBoundsAlloc[i]->SetName(name);
+        m_lightBoundsAlloc[i]->GetResource()->SetName(name);
+        if (FAILED(m_lightBoundsAlloc[i]->GetResource()->Map(0, &noRead, reinterpret_cast<void**>(&m_lightBoundsMapped[i])))) {
             return false;
         }
 
@@ -663,6 +729,7 @@ LocalLightsSceneBindings LocalLightSystem::BeginFrame(
 
     m_activeLightCount = static_cast<uint32_t>(frameLights.size());
     std::array<GpuLocalLight, kMaxLocalLights> gpuLights{};
+    std::array<DirectX::XMFLOAT4, kMaxLocalLights> gpuLightBounds{};
     std::array<EternaLocalShadowView, kMaxLocalShadowViews> gpuViews{};
 
     for (uint32_t i = 0; i < m_activeLightCount; ++i) {
@@ -689,9 +756,19 @@ LocalLightsSceneBindings LocalLightSystem::BeginFrame(
         }
         const float hw = (l.type == LocalLightType::Area) ? std::max(0.05f, l.halfWidth) : 0.0f;
         const float hh = (l.type == LocalLightType::Area) ? std::max(0.05f, l.halfHeight) : 0.0f;
+        const float safeRange = std::max(0.25f, l.range);
+        const float maxCullDist = (l.type == LocalLightType::Area)
+            ? (safeRange + std::sqrt(hw * hw + hh * hh))
+            : safeRange;
+        gpuLightBounds[i] = DirectX::XMFLOAT4{
+            l.position.x,
+            l.position.y,
+            l.position.z,
+            maxCullDist * maxCullDist,
+        };
         gpuLights[i] = GpuLocalLight{
             .position = l.position,
-            .range = std::max(0.25f, l.range),
+            .range = safeRange,
             .color = l.color,
             .intensity = std::max(0.0f, l.intensity),
             .direction = Normalize3(l.direction, DirectX::XMFLOAT3{ 0.0f, -1.0f, 0.0f }),
@@ -1050,6 +1127,7 @@ LocalLightsSceneBindings LocalLightSystem::BeginFrame(
     }
 
     std::memcpy(m_lightsMapped[slot], gpuLights.data(), sizeof(GpuLocalLight) * std::max(1u, m_activeLightCount));
+    std::memcpy(m_lightBoundsMapped[slot], gpuLightBounds.data(), sizeof(DirectX::XMFLOAT4) * std::max(1u, m_activeLightCount));
     std::memcpy(m_shadowViewsMapped[slot], gpuViews.data(), sizeof(EternaLocalShadowView) * kMaxLocalShadowViews);
 
     DirectX::XMFLOAT4X4 viewMat{}, projMat{};
@@ -1089,6 +1167,7 @@ LocalLightsSceneBindings LocalLightSystem::BeginFrame(
         .localLightsSrvIndex = m_lightsGpuSrvIndex,
         .clusterLightMasksSrvIndex = m_clusterMasksSrvIndex,
         .localShadowViewsSrvIndex = m_shadowViewsGpuSrvIndex,
+        .localLightBoundsSrvIndex = m_lightBoundsGpuSrvIndex,
         .localLightCount = m_activeLightCount,
         .tileCountX = m_tileCountX,
         .tileCountY = m_tileCountY,
@@ -1121,13 +1200,22 @@ void LocalLightSystem::ExecuteClusterCull(
     }
 
     // Copy per-frame UPLOAD staging buffers into DEFAULT-heap VRAM buffers (zero PCIe reads on non-ReBAR GPUs!).
-    const D3D12_BUFFER_BARRIER preCopyBarriers[3]{
+    const D3D12_BUFFER_BARRIER preCopyBarriers[4]{
         {
             .SyncBefore = m_lightsGpuSync,
             .SyncAfter = D3D12_BARRIER_SYNC_COPY,
             .AccessBefore = m_lightsGpuAccess,
             .AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST,
             .pResource = m_lightsGpuAlloc->GetResource(),
+            .Offset = 0,
+            .Size = UINT64_MAX,
+        },
+        {
+            .SyncBefore = m_lightBoundsGpuSync,
+            .SyncAfter = D3D12_BARRIER_SYNC_COPY,
+            .AccessBefore = m_lightBoundsGpuAccess,
+            .AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST,
+            .pResource = m_lightBoundsGpuAlloc->GetResource(),
             .Offset = 0,
             .Size = UINT64_MAX,
         },
@@ -1152,7 +1240,7 @@ void LocalLightSystem::ExecuteClusterCull(
     };
     const D3D12_BARRIER_GROUP preCopyGroup{
         .Type = D3D12_BARRIER_TYPE_BUFFER,
-        .NumBarriers = 3,
+        .NumBarriers = 4,
         .pBufferBarriers = preCopyBarriers,
     };
     commandList->Barrier(1, &preCopyGroup);
@@ -1162,6 +1250,10 @@ void LocalLightSystem::ExecuteClusterCull(
             m_lightsGpuAlloc->GetResource(), 0,
             m_lightsAlloc[m_currentFrameSlot]->GetResource(), 0,
             static_cast<UINT64>(m_activeLightCount) * sizeof(GpuLocalLight));
+        commandList->CopyBufferRegion(
+            m_lightBoundsGpuAlloc->GetResource(), 0,
+            m_lightBoundsAlloc[m_currentFrameSlot]->GetResource(), 0,
+            static_cast<UINT64>(m_activeLightCount) * sizeof(DirectX::XMFLOAT4));
     }
     if (m_activeViewCount > 0u) {
         commandList->CopyBufferRegion(
@@ -1170,13 +1262,22 @@ void LocalLightSystem::ExecuteClusterCull(
             static_cast<UINT64>(m_activeViewCount) * sizeof(EternaLocalShadowView));
     }
 
-    const D3D12_BUFFER_BARRIER postCopyBarriers[2]{
+    const D3D12_BUFFER_BARRIER postCopyBarriers[3]{
         {
             .SyncBefore = D3D12_BARRIER_SYNC_COPY,
             .SyncAfter = D3D12_BARRIER_SYNC_ALL_SHADING,
             .AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST,
             .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             .pResource = m_lightsGpuAlloc->GetResource(),
+            .Offset = 0,
+            .Size = UINT64_MAX,
+        },
+        {
+            .SyncBefore = D3D12_BARRIER_SYNC_COPY,
+            .SyncAfter = D3D12_BARRIER_SYNC_ALL_SHADING,
+            .AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST,
+            .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            .pResource = m_lightBoundsGpuAlloc->GetResource(),
             .Offset = 0,
             .Size = UINT64_MAX,
         },
@@ -1192,12 +1293,14 @@ void LocalLightSystem::ExecuteClusterCull(
     };
     const D3D12_BARRIER_GROUP postCopyGroup{
         .Type = D3D12_BARRIER_TYPE_BUFFER,
-        .NumBarriers = 2,
+        .NumBarriers = 3,
         .pBufferBarriers = postCopyBarriers,
     };
     commandList->Barrier(1, &postCopyGroup);
     m_lightsGpuSync = D3D12_BARRIER_SYNC_ALL_SHADING;
     m_lightsGpuAccess = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+    m_lightBoundsGpuSync = D3D12_BARRIER_SYNC_ALL_SHADING;
+    m_lightBoundsGpuAccess = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
     m_shadowViewsGpuSync = D3D12_BARRIER_SYNC_ALL_SHADING;
     m_shadowViewsGpuAccess = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
 

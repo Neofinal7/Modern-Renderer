@@ -40,5 +40,5 @@ struct SceneConstants {
     float              clusterZMin;
     float              clusterZMax;
     float              clusterInvLogZRange;
-    uint               clusterPad0;
+    uint               localLightBoundsSrvIndex;
 };
