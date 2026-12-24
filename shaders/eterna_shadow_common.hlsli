@@ -7,15 +7,15 @@ static const uint ETERNA_SHADOW_PAGE_SIZE_SHIFT       = 7u;
 static const uint ETERNA_SHADOW_PAGES_PER_AXIS        = 32u;
 static const uint ETERNA_SHADOW_PAGES_PER_LEVEL       = 1024u;
 static const uint ETERNA_SHADOW_VIRTUAL_SIZE          = 4096u; // 32 * 128
-static const uint ETERNA_SHADOW_CLIPMAP_LEVELS        = 8u;
-static const uint ETERNA_SHADOW_SUN_VIRTUAL_PAGES     = 8192u; // 8 * 1024
+static const uint ETERNA_SHADOW_CLIPMAP_LEVELS        = 12u;
+static const uint ETERNA_SHADOW_SUN_VIRTUAL_PAGES     = 12288u; // 12 * 1024
 static const uint ETERNA_SHADOW_MAX_LOCAL_VIEWS       = 576u;
 static const uint ETERNA_SHADOW_LOCAL_PAGES_PER_AXIS  = 8u;
 static const uint ETERNA_SHADOW_LOCAL_PAGES_PER_VIEW  = 64u;   // max (1024px)
 static const uint ETERNA_SHADOW_LOCAL_VIRTUAL_SIZE    = 1024u; // 8 * 128
 static const uint ETERNA_SHADOW_LOCAL_PAGE_OFFSET     = ETERNA_SHADOW_SUN_VIRTUAL_PAGES;
 static const uint ETERNA_SHADOW_LOCAL_VIRTUAL_PAGES   = 16384u; // compact variable-size table (1/4/16/64 per view)
-static const uint ETERNA_SHADOW_TOTAL_VIRTUAL_PAGES   = ETERNA_SHADOW_SUN_VIRTUAL_PAGES + ETERNA_SHADOW_LOCAL_VIRTUAL_PAGES; // 24576
+static const uint ETERNA_SHADOW_TOTAL_VIRTUAL_PAGES   = ETERNA_SHADOW_SUN_VIRTUAL_PAGES + ETERNA_SHADOW_LOCAL_VIRTUAL_PAGES; // 28672
 
 // Partitioned physical page pool: 8192x7168 R32_UINT (64x56 = 3584 pages = 224 MB).
 // Sun owns [0 .. 2047] (128 MB); Local owns [2048 .. 3583] (96 MB). Zero cross-starvation!
@@ -725,7 +725,7 @@ float3 EvaluateEternaShadowDebugColor(SceneConstants scene, float3 worldPos) {
         return float3(0.18f, 0.04f, 0.04f);
     }
 
-    static const float3 kLevelColors[8] = {
+    static const float3 kLevelColors[12] = {
         float3(1.00f, 0.25f, 0.25f), // L0 red (highest detail)
         float3(1.00f, 0.62f, 0.15f), // L1 orange
         float3(0.95f, 0.95f, 0.20f), // L2 yellow
@@ -734,6 +734,10 @@ float3 EvaluateEternaShadowDebugColor(SceneConstants scene, float3 worldPos) {
         float3(0.25f, 0.55f, 1.00f), // L5 blue
         float3(0.65f, 0.30f, 1.00f), // L6 violet
         float3(1.00f, 0.30f, 0.80f), // L7 magenta
+        float3(1.00f, 0.55f, 0.55f), // L8 salmon
+        float3(0.75f, 1.00f, 0.45f), // L9 lime
+        float3(0.55f, 0.80f, 1.00f), // L10 sky
+        float3(0.95f, 0.75f, 1.00f), // L11 lavender (farthest)
     };
 
     const float2 uv = EternaShadowNdcToUv(clipNdc.xy);

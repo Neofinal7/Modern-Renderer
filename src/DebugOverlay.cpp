@@ -811,7 +811,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     // 5. Footer Hint
     drawTextAt(
         kPadX, y, kColMuted, false,
-        "[G/Shift+G] Sun/Loc Sh [L] Lights [F] Flash [T] TM [X] Auto [M] View [V] Hide");
+        "[Ctrl+L] Sun [G/Shift+G] Sh [L] Lights [F] Flash [T] TM [X] Auto [M] View [V] Hide");
     y += 20;
 
     m_panelWidth = static_cast<uint32_t>(panelW);

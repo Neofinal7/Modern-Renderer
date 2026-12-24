@@ -38,6 +38,10 @@ struct AppState {
     PhysicalCameraExposure cameraExposure{};
     uint8_t sunLowerHeldMask = 0;
     uint8_t sunRaiseHeldMask = 0;
+    bool sunCtrlHeld = false;
+    bool sunLHeld = false;
+    bool hasLastSunMousePos = false;
+    POINT lastSunMousePos{};
     bool rightMouseDragging = false;
     bool cursorHidden = false;
     POINT savedCursorPos{};
@@ -145,6 +149,20 @@ void UpdateKeyInput(AppState& app, WPARAM key, bool isDown) noexcept {
     case 'E': app.input.moveUp = isDown; break;
     case 'Q': app.input.moveDown = isDown; break;
     case VK_SHIFT: app.input.boost = isDown; break;
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+        app.sunCtrlHeld = isDown;
+        if (!isDown) {
+            app.hasLastSunMousePos = false;
+        }
+        break;
+    case 'L':
+        app.sunLHeld = isDown;
+        if (!isDown) {
+            app.hasLastSunMousePos = false;
+        }
+        break;
     case VK_OEM_4: // '['
         if (isDown) { app.sunLowerHeldMask |= 0x01u; } else { app.sunLowerHeldMask &= ~0x01u; }
         break;
@@ -360,6 +378,30 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_MOUSEMOVE: {
         if (app) {
+            const bool ctrlLActive = app->sunCtrlHeld && app->sunLHeld &&
+                ((GetKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                ((GetKeyState('L') & 0x8000) != 0);
+            if (ctrlLActive) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                if (app->hasLastSunMousePos) {
+                    const int dx = pt.x - app->lastSunMousePos.x;
+                    const int dy = pt.y - app->lastSunMousePos.y;
+                    if (dx != 0 || dy != 0) {
+                        constexpr float kSunMouseSensitivity = 0.0045f;
+                        app->sunSettings.azimuthRadians += static_cast<float>(dx) * kSunMouseSensitivity;
+                        app->sunSettings.elevationRadians = std::clamp(
+                            app->sunSettings.elevationRadians - static_cast<float>(dy) * kSunMouseSensitivity,
+                            SunLightSettings::kMinElevationRadians,
+                            SunLightSettings::kMaxElevationRadians);
+                    }
+                }
+                app->lastSunMousePos = pt;
+                app->hasLastSunMousePos = true;
+            } else {
+                app->hasLastSunMousePos = false;
+            }
+
             if (app->rightMouseDragging) {
                 POINT pt{};
                 GetCursorPos(&pt);
@@ -400,6 +442,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->input = {};
             app->sunLowerHeldMask = 0;
             app->sunRaiseHeldMask = 0;
+            app->sunCtrlHeld = false;
+            app->sunLHeld = false;
+            app->hasLastSunMousePos = false;
         }
         return 0;
     }
@@ -454,7 +499,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     std::fprintf(stderr, "[ETERNASHADOW] Sun Shadow Quality: %s\n", GetShadowQualityName(app->sunShadowQuality));
                 }
             }
-            if (wParam == 'L' && (lParam & (1LL << 30)) == 0) {
+            if (wParam == 'L' && (lParam & (1LL << 30)) == 0 && (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
                 app->enableLocalLights = !app->enableLocalLights;
                 std::fprintf(stderr, "[LOCAL LIGHTS] Local Lights: %s\n", app->enableLocalLights ? "On" : "Off");
             }

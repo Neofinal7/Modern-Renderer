@@ -83,17 +83,17 @@ struct LocalShadowTierConfig {
 [[nodiscard]] inline constexpr SunShadowTierConfig GetSunShadowTierConfig(ShadowQuality quality) noexcept {
     constexpr std::array<SunShadowTierConfig, static_cast<size_t>(ShadowQuality::Count)> kTiers{{
         // Off
-        { 0u,  0.0f, 0.0f,  0,    0u, kShadowFilterOff,        0.0f,  0.0f  },
-        // Low: 4 clipmaps (~128m total / ~64m half), 1-tap hw 2x2 PCF, coarse shadow LOD
-        { 4u, 16.0f, 4.5f,  2,  256u, kShadowFilterBilinear1,  0.76f, 0.0f  },
-        // Medium: 5 clipmaps (~192m total / ~96m half), 4-tap rotated Vogel PCF
-        { 5u, 12.0f, 3.0f,  4,  512u, kShadowFilterPcf4,       0.80f, 0.0f  },
-        // High: 6 clipmaps (~320m total / ~160m half), 8-tap rotated Vogel PCF
-        { 6u, 10.0f, 2.0f,  6, 1024u, kShadowFilterPcf8,       0.82f, 0.0f  },
-        // Ultra: 7 clipmaps (~512m total / ~256m half), contact-hardening PCSS (8 blocker / 12 PCF)
-        { 7u,  8.0f, 1.35f, 8, 1536u, kShadowFilterPcssHigh,   0.85f, 0.22f },
-        // Eterna: 8 clipmaps (~1024m total / ~512m half), full PCSS (12 blocker / 16 PCF)
-        { 8u,  8.0f, 1.0f, 12, 2048u, kShadowFilterPcssEterna, 0.88f, 0.30f },
+        {  0u,  0.0f, 0.0f,  0,    0u, kShadowFilterOff,        0.0f,  0.0f  },
+        // Low: 8 clipmaps (~2048m total / ~1024m half), 1-tap hw 2x2 PCF, safe 512-page budget & margin
+        {  8u, 16.0f, 3.25f, 3,  512u, kShadowFilterBilinear1,  0.84f, 0.0f  },
+        // Medium: 9 clipmaps (~3072m total / ~1536m half), 4-tap rotated Vogel PCF
+        {  9u, 12.0f, 2.75f, 4,  768u, kShadowFilterPcf4,       0.86f, 0.0f  },
+        // High: 10 clipmaps (~5120m total / ~2560m half), 8-tap rotated Vogel PCF
+        { 10u, 10.0f, 2.0f,  6, 1024u, kShadowFilterPcf8,       0.88f, 0.0f  },
+        // Ultra: 11 clipmaps (~8192m total / ~4096m half), contact-hardening PCSS (8 blocker / 12 PCF)
+        { 11u,  8.0f, 1.35f, 8, 1536u, kShadowFilterPcssHigh,   0.90f, 0.22f },
+        // Eterna: 12 clipmaps (~16384m total / ~8192m half), full PCSS (12 blocker / 16 PCF)
+        { 12u,  8.0f, 1.0f, 12, 2048u, kShadowFilterPcssEterna, 0.92f, 0.30f },
     }};
     const uint32_t idx = std::min(static_cast<uint32_t>(quality), static_cast<uint32_t>(ShadowQuality::Count) - 1u);
     return kTiers[idx];

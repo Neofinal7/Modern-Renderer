@@ -834,7 +834,7 @@ void EternaShadowBuildLocalDirtyMaskCS(uint3 dtid : SV_DispatchThreadID) {
 // -----------------------------------------------------------------------------
 // 8. Build compact dirty-page bitmask per sun row/level for GPU culling
 // -----------------------------------------------------------------------------
-[numthreads(32, 8, 1)]
+[numthreads(32, 12, 1)]
 void EternaShadowBuildDirtyMaskCS(uint3 gtid : SV_GroupThreadID) {
     const uint vy = gtid.x;
     const uint level = gtid.y;

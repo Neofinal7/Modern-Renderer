@@ -26,7 +26,7 @@ struct alignas(16) EternaShadowClipmapLevel {
 static_assert(sizeof(EternaShadowClipmapLevel) == 80, "EternaShadowClipmapLevel must be 80 bytes.");
 
 struct alignas(16) EternaShadowFrameConstantsData {
-    std::array<EternaShadowClipmapLevel, 8> clipmaps{};
+    std::array<EternaShadowClipmapLevel, 12> clipmaps{};
     DirectX::XMFLOAT4 lightRight{ 1.0f, 0.0f, 0.0f, 0.0f };
     DirectX::XMFLOAT4 lightUp{ 0.0f, 1.0f, 0.0f, 0.0f };
     DirectX::XMFLOAT4 lightForward{ 0.0f, 0.0f, 1.0f, 0.0f };
@@ -101,14 +101,14 @@ public:
     static constexpr uint32_t kPagesPerAxis = 32u;
     static constexpr uint32_t kPagesPerLevel = 1024u;
     static constexpr uint32_t kVirtualSize = kPagesPerAxis * kPageSize; // 4096
-    static constexpr uint32_t kClipmapLevels = 8u;
-    static constexpr uint32_t kSunVirtualPages = kClipmapLevels * kPagesPerLevel; // 8192
+    static constexpr uint32_t kClipmapLevels = 12u;
+    static constexpr uint32_t kSunVirtualPages = kClipmapLevels * kPagesPerLevel; // 12288
     static constexpr uint32_t kMaxLocalShadowViews = 576u;
     static constexpr uint32_t kLocalPagesPerAxis = 8u;
     static constexpr uint32_t kLocalPagesPerView = 64u;
     static constexpr uint32_t kLocalVirtualSize = kLocalPagesPerAxis * kPageSize; // 1024
     static constexpr uint32_t kLocalVirtualPages = 16384u; // compact variable-size table (1/4/16/64 pages per view)
-    static constexpr uint32_t kTotalVirtualPages = kSunVirtualPages + kLocalVirtualPages; // 24576
+    static constexpr uint32_t kTotalVirtualPages = kSunVirtualPages + kLocalVirtualPages; // 28672
     static constexpr uint32_t kPhysPagesX = 64u;
     static constexpr uint32_t kPhysPagesY = 56u;
     static constexpr uint32_t kSunMaxPhysicalPages = 2048u; // [0..2047]

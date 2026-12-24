@@ -470,7 +470,7 @@ void TestSceneConstantsAndEv100() {
     static_assert(sizeof(EternaLocalShadowView) == 256);
     static_assert(EternaShadowMap::kMaxLocalShadowViews == 576u);
     static_assert(EternaShadowMap::kLocalVirtualPages == 16384u);
-    static_assert(EternaShadowMap::kTotalVirtualPages == 24576u);
+    static_assert(EternaShadowMap::kTotalVirtualPages == 28672u);
     static_assert(EternaShadowMap::kVirtualSize == EternaShadowMap::kPagesPerAxis * EternaShadowMap::kPageSize);
     static_assert(EternaShadowMap::kSunVirtualPages == EternaShadowMap::kClipmapLevels * EternaShadowMap::kPagesPerLevel);
     static_assert(EternaShadowMap::kTotalVirtualPages == EternaShadowMap::kSunVirtualPages + EternaShadowMap::kLocalVirtualPages);
