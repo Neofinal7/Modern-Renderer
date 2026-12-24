@@ -178,10 +178,14 @@ void LocalLightCullCS(
 
         const uint word = li >> 5u;
         const uint bit = 1u << (li & 31u);
+        const float sliceRatio = exp(invLogStep);
+        float zSliceBase = zMinBase * exp(float(sMin) * invLogStep);
 
         for (uint s = sMin; s <= sMax; ++s) {
-            const float sliceZ0 = (s == 0u) ? cb.zNear : (zMinBase * exp(float(s) * invLogStep));
-            const float sliceZ1 = min(tileMaxZ, zMinBase * exp(float(s + 1u) * invLogStep));
+            const float sliceZ0 = (s == 0u) ? cb.zNear : zSliceBase;
+            const float nextZ = zSliceBase * sliceRatio;
+            const float sliceZ1 = min(tileMaxZ, nextZ);
+            zSliceBase = nextZ;
             const float3 bMin = float3(
                 min(minRx * sliceZ0, minRx * sliceZ1),
                 min(minRy * sliceZ0, minRy * sliceZ1),

@@ -102,17 +102,17 @@ struct LocalShadowTierConfig {
 [[nodiscard]] inline constexpr LocalShadowTierConfig GetLocalShadowTierConfig(ShadowQuality quality) noexcept {
     constexpr std::array<LocalShadowTierConfig, static_cast<size_t>(ShadowQuality::Count)> kTiers{{
         // Off
-        {   0u,   0.0f, 0.0f,  0.0f, 0,    0u, kShadowFilterOff,        4u,  0.0f,  0.0f,  0.0f,  0u,  0u,   0u },
-        // Low: up to 96 views (~16 point lights), 256->128 virtual res, 1-tap hw 2x2 PCF, 45m reach
-        {  96u,  45.0f, 0.72f, 5.0f, 2,  384u, kShadowFilterBilinear1,  2u,  0.0f,  0.0f, 12.0f,  0u,  0u,  24u },
-        // Medium: up to 168 views (~28 point lights), 512->256->128, 4-tap rotated Vogel PCF, 70m reach
-        { 168u,  70.0f, 0.75f, 3.5f, 3,  640u, kShadowFilterPcf4,       2u,  0.0f, 14.0f, 26.0f,  0u, 18u,  48u },
-        // High: up to 288 views (~48 point lights), 1024/512/256/128, 8-tap rotated Vogel PCF, 100m reach
-        { 288u, 100.0f, 0.78f, 2.25f, 4, 1024u, kShadowFilterPcf8,      2u, 10.0f, 22.0f, 38.0f, 12u, 24u,  72u },
-        // Ultra: up to 432 views (~72 point lights), 1024/512/256/128, PCSS (6 blocker / 8 PCF), 140m reach
-        { 432u, 140.0f, 0.80f, 1.5f, 5, 1280u, kShadowFilterPcssHigh,   2u, 14.0f, 28.0f, 46.0f, 18u, 36u,  96u },
-        // Eterna: up to 576 views (all 96 Bistro point lights!), 1024/512/256/128, full PCSS, 220m reach, 0 alloc fails
-        { 576u, 220.0f, 0.82f, 1.15f, 6, 1536u, kShadowFilterPcssEterna, 2u, 18.0f, 36.0f, 56.0f, 24u, 48u, 120u },
+        {   0u,    0.0f, 0.0f,  0.0f, 0,    0u, kShadowFilterOff,        4u,  0.0f,  0.0f,  0.0f,  0u,  0u,   0u },
+        // Low: up to 192 views (~32 point lights), 256->128 virtual res, 1-tap hw 2x2 PCF, 200m reach
+        { 192u,  200.0f, 0.84f, 4.0f, 2,  512u, kShadowFilterBilinear1,  2u,  0.0f,  0.0f, 16.0f,  0u,  0u,  32u },
+        // Medium: up to 288 views (~48 point lights), 512->256->128, 4-tap rotated Vogel PCF, 320m reach
+        { 288u,  320.0f, 0.86f, 3.0f, 3,  768u, kShadowFilterPcf4,       2u,  0.0f, 18.0f, 36.0f,  0u, 18u,  54u },
+        // High: up to 432 views (~72 point lights), 1024/512/256/128, 8-tap rotated Vogel PCF, 480m reach
+        { 432u,  480.0f, 0.88f, 2.25f, 4, 1152u, kShadowFilterPcf8,      2u, 12.0f, 28.0f, 52.0f, 12u, 24u,  72u },
+        // Ultra: up to 528 views (~88 point lights), 1024/512/256/128, PCSS (6 blocker / 8 PCF), 700m reach
+        { 528u,  700.0f, 0.90f, 1.5f, 5, 1344u, kShadowFilterPcssHigh,   2u, 16.0f, 34.0f, 64.0f, 18u, 36u,  96u },
+        // Eterna: up to 576 views (all 96 Bistro point lights!), 1024/512/256/128, full PCSS, 1024m reach
+        { 576u, 1024.0f, 0.92f, 1.15f, 6, 1536u, kShadowFilterPcssEterna, 2u, 20.0f, 42.0f, 76.0f, 24u, 48u, 120u },
     }};
     const uint32_t idx = std::min(static_cast<uint32_t>(quality), static_cast<uint32_t>(ShadowQuality::Count) - 1u);
     return kTiers[idx];

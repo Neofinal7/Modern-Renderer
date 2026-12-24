@@ -539,29 +539,26 @@ float3 LocalFresnelSchlick(float cosTheta, float3 f0, float f90) {
 bool EvaluatePointOrSpotUnshadowed(
     SceneConstants scene,
     LocalLight light,
-    float3 diffuseBase,
+    float3 deltaToLight,
+    float distSq,
+    float3 diffuseBaseInvPi,
     float3 f0,
     float f90,
     float roughness,
+    float alpha,
+    float3 energyCompensation,
     float3 shadedNormal,
     float3 geoNormal,
-    float3 worldPos,
     float3 viewDir,
     float ndotv,
-    float2 dfg,
     out float3 outUnshadowed,
     out float outSinTheta)
 {
     outUnshadowed = float3(0.0f, 0.0f, 0.0f);
     outSinTheta = 0.0f;
 
-    const float3 toLight = light.position - worldPos;
-    const float distSq = dot(toLight, toLight);
-    if (distSq >= light.range * light.range) {
-        return false;
-    }
     const float invDist = rsqrt(max(distSq, 1e-6f));
-    const float3 L = toLight * invDist;
+    const float3 L = deltaToLight * invDist;
     const float ndotl = max(dot(shadedNormal, L), 0.0f);
     if (ndotl <= 0.0f) {
         return false;
@@ -585,16 +582,15 @@ bool EvaluatePointOrSpotUnshadowed(
     }
 
     // Physical bulb specular via Karis 2013 closest-point-on-sphere representative light vector,
-    // alpha broadening, and multi-scattering GGX energy compensation (matching the sun BRDF).
+    // alpha broadening, and hoisted multi-scattering GGX energy compensation.
     const float dist = distSq * invDist;
     const float3 R = reflect(-viewDir, shadedNormal);
-    const float3 centerToRay = dot(toLight, R) * R - toLight;
+    const float3 centerToRay = dot(deltaToLight, R) * R - deltaToLight;
     const float c2rLenSq = dot(centerToRay, centerToRay);
-    const float3 closestPt = toLight + centerToRay * saturate(light.sourceRadius * rsqrt(max(c2rLenSq, 1e-8f)));
+    const float3 closestPt = deltaToLight + centerToRay * saturate(light.sourceRadius * rsqrt(max(c2rLenSq, 1e-8f)));
     const float3 Ls = normalize(closestPt);
     const float3 H = normalize(viewDir + Ls);
 
-    const float alpha = roughness * roughness;
     const float alphaPrime = saturate(alpha + light.sourceRadius / max(2.0f * dist, 1e-3f));
     const float specNorm = alpha / max(alphaPrime, 1e-4f);
     const float ndoth = saturate(dot(shadedNormal, H));
@@ -603,10 +599,8 @@ bool EvaluatePointOrSpotUnshadowed(
     const float3 F = LocalFresnelSchlick(hdotv, f0, f90);
     const float NDF = LocalDistributionGGX(ndoth, alphaPrime) * (specNorm * specNorm);
     const float V = LocalVSmithGGX(ndotv, max(dot(shadedNormal, Ls), 1e-4f), alpha);
-    const float singleScatterEnergy = max(dfg.x + dfg.y, 1e-4f);
-    const float3 energyCompensation = 1.0f + f0 * (1.0f / singleScatterEnergy - 1.0f);
     const float3 specular = (NDF * V * F) * energyCompensation;
-    const float3 diffuse = saturate(1.0f - F) * (diffuseBase * (1.0f / PI));
+    const float3 diffuse = saturate(1.0f - F) * diffuseBaseInvPi;
     outUnshadowed = (diffuse + specular) * (light.color * radiance);
 
     const float unshadowedPeak = max(outUnshadowed.r, max(outUnshadowed.g, outUnshadowed.b));
@@ -614,8 +608,10 @@ bool EvaluatePointOrSpotUnshadowed(
         return false;
     }
 
+#if !defined(LOCAL_SHADOWS_ENABLED) || (LOCAL_SHADOWS_ENABLED != 0)
     const float geoCosTheta = saturate(dot(geoNormal, L));
     outSinTheta = sqrt(saturate(1.0f - geoCosTheta * geoCosTheta));
+#endif
     return true;
 }
 
@@ -670,16 +666,16 @@ void ClipAndAccumulateEdge(
 bool EvaluateRectAreaUnshadowed(
     SceneConstants scene,
     LocalLight light,
-    float3 diffuseBase,
+    float3 kDAreaDiffuse,
     float3 f0,
     float f90,
-    float roughness,
+    float alpha,
+    float3 energyCompensation,
     float3 shadedNormal,
     float3 geoNormal,
     float3 worldPos,
     float3 viewDir,
     float ndotv,
-    float2 dfg,
     out float3 outUnshadowed,
     out float outSinTheta)
 {
@@ -693,7 +689,8 @@ bool EvaluateRectAreaUnshadowed(
     const float3 toLight = light.position - worldPos;
     const float distSq = dot(toLight, toLight);
     const float maxDist = light.range + length(halfDims);
-    if (distSq >= maxDist * maxDist) {
+    const float maxDistSq = maxDist * maxDist;
+    if (distSq >= maxDistSq) {
         return false;
     }
 
@@ -732,7 +729,7 @@ bool EvaluateRectAreaUnshadowed(
     phi += IntegrateAreaEdge(prevV, firstV);
     const float diffFactor = saturate(0.5f * abs(dot(phi, shadedNormal)) / PI);
 
-    const float invR2 = 1.0f / max(maxDist * maxDist, 1e-4f);
+    const float invR2 = rcp(max(maxDistSq, 1e-4f));
     const float rf = distSq * invR2;
     const float rangeFade = saturate(1.0f - rf * rf);
     const float atten = rangeFade * rangeFade;
@@ -758,21 +755,16 @@ bool EvaluateRectAreaUnshadowed(
     const float ndotlSpec = max(dot(shadedNormal, Ls), 0.0f);
 
     const float3 H = normalize(viewDir + Ls);
-    const float alpha = roughness * roughness;
     const float rectArea = 4.0f * hw * hh;
     const float areaRadius = sqrt(rectArea * (1.0f / PI));
     const float alphaPrime = saturate(alpha + areaRadius / max(2.0f * mrpDist, 1e-2f));
     const float3 F = LocalFresnelSchlick(saturate(dot(H, viewDir)), f0, f90);
     const float NDF = LocalDistributionGGX(saturate(dot(shadedNormal, H)), alphaPrime);
     const float V = LocalVSmithGGX(ndotv, max(ndotlSpec, 1e-4f), alpha);
-    const float singleScatterEnergy = max(dfg.x + dfg.y, 1e-4f);
-    const float3 energyCompensation = 1.0f + f0 * (1.0f / singleScatterEnergy - 1.0f);
     const float specSolidAngle = (rectArea * emitterCos) / max(mrpDist * mrpDist + rectArea * (1.0f / PI), 1e-4f);
-    // light.intensity is radiance (cd/m^2); NDF already carries 1/PI, so L_o = (D*V*F) * L_e * Omega * (N.L).
     const float3 specular = (NDF * V * F) * energyCompensation * (specSolidAngle * ndotlSpec);
 
-    const float3 kS = saturate(f0 * dfg.x + f90 * dfg.y);
-    const float3 diffuse = saturate(1.0f - kS) * diffuseBase * diffFactor;
+    const float3 diffuse = kDAreaDiffuse * diffFactor;
     outUnshadowed = (diffuse + specular) * (light.color * light.intensity * atten);
 
     const float unshadowedPeak = max(outUnshadowed.r, max(outUnshadowed.g, outUnshadowed.b));
@@ -780,9 +772,11 @@ bool EvaluateRectAreaUnshadowed(
         return false;
     }
 
+#if !defined(LOCAL_SHADOWS_ENABLED) || (LOCAL_SHADOWS_ENABLED != 0)
     const float3 lDir = toLight * rsqrt(max(distSq, 1e-6f));
     const float geoCosTheta = saturate(dot(geoNormal, lDir));
     outSinTheta = sqrt(saturate(1.0f - geoCosTheta * geoCosTheta));
+#endif
     return true;
 }
 
@@ -792,16 +786,18 @@ float3 EvaluateLocalLightWord(
     StructuredBuffer<float4> lightBounds,
     uint myWord,
     uint baseLightIdx,
-    float3 diffuseBase,
+    float3 diffuseBaseInvPi,
+    float3 kDAreaDiffuse,
     float3 f0,
     float f90,
     float roughness,
+    float alpha,
+    float3 energyCompensation,
     float3 shadedNormal,
     float3 geoNormal,
     float3 worldPos,
     float3 viewDir,
     float ndotv,
-    float2 dfg,
     float2 screenPx)
 {
     uint activeWord = myWord;
@@ -817,7 +813,8 @@ float3 EvaluateLocalLightWord(
 
         const float4 posRangeSq = lightBounds[li];
         const float3 delta = posRangeSq.xyz - worldPos;
-        if (dot(delta, delta) >= posRangeSq.w) {
+        const float distSq = dot(delta, delta);
+        if (distSq >= posRangeSq.w) {
             continue;
         }
 
@@ -829,7 +826,9 @@ float3 EvaluateLocalLightWord(
         }
         float3 unshadowed;
         float sinTheta;
-        if (EvaluatePointOrSpotUnshadowed(scene, light, diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, unshadowed, sinTheta)) {
+        if (EvaluatePointOrSpotUnshadowed(
+                scene, light, delta, distSq, diffuseBaseInvPi, f0, f90, roughness, alpha,
+                energyCompensation, shadedNormal, geoNormal, viewDir, ndotv, unshadowed, sinTheta)) {
             const float shadow = EvaluateLocalShadow(scene, light, worldPos, geoNormal, sinTheta, screenPx);
             sum += unshadowed * shadow;
         }
@@ -843,7 +842,9 @@ float3 EvaluateLocalLightWord(
         const LocalLight light = lights[li];
         float3 unshadowed;
         float sinTheta;
-        if (EvaluateRectAreaUnshadowed(scene, light, diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, unshadowed, sinTheta)) {
+        if (EvaluateRectAreaUnshadowed(
+                scene, light, kDAreaDiffuse, f0, f90, alpha,
+                energyCompensation, shadedNormal, geoNormal, worldPos, viewDir, ndotv, unshadowed, sinTheta)) {
             const float shadow = EvaluateLocalShadow(scene, light, worldPos, geoNormal, sinTheta, screenPx);
             sum += unshadowed * shadow;
         }
@@ -902,6 +903,14 @@ float3 EvaluateAllLocalLights(
         return float3(0.0f, 0.0f, 0.0f);
     }
 
+    // Hoist per-pixel PBR constants ONCE out of the light loop.
+    const float alpha = roughness * roughness;
+    const float singleScatterEnergy = max(dfg.x + dfg.y, 1e-4f);
+    const float3 energyCompensation = 1.0f + f0 * (rcp(singleScatterEnergy) - 1.0f);
+    const float3 diffuseBaseInvPi = diffuseBase * (1.0f / PI);
+    const float3 kSArea = saturate(f0 * dfg.x + f90 * dfg.y);
+    const float3 kDAreaDiffuse = saturate(1.0f - kSArea) * diffuseBase;
+
     const uint maxWords = (min(scene.localLightCount, LOCAL_LIGHT_MAX_LIGHTS) + 31u) >> 5u;
     float3 sum = float3(0.0f, 0.0f, 0.0f);
     [loop]
@@ -917,7 +926,8 @@ float3 EvaluateAllLocalLights(
         }
         sum += EvaluateLocalLightWord(
             scene, lights, lightBounds, myWord, w << 5u,
-            diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, screenPx);
+            diffuseBaseInvPi, kDAreaDiffuse, f0, f90, roughness, alpha, energyCompensation,
+            shadedNormal, geoNormal, worldPos, viewDir, ndotv, screenPx);
     }
     return sum;
 }
