@@ -661,37 +661,37 @@ float EvaluateEternaShadowSunShadow(SceneConstants scene, float3 worldPos, float
         sincos(phi, sinPhi, cosPhi);
     }
 
+    // Single-call-site 2-pass loop (primary level + optional blend/fallback to level+1)
+    // eliminates 4x inlining of EvaluateEternaShadowLevel* inside DXIL while remaining bit-exact.
     bool valid0 = false;
-    float filterWorld0 = continuousTexel * 1.5f;
-    const float s0 = EvaluateEternaShadowLevelShadow(
-        eternaShadow, pageTable, physPool, cmpSamp, level, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
-        filterMode, valid0, filterWorld0);
-
+    float s0 = 1.0f;
     float shadow = 1.0f;
-    if (blendToNext > 0.001f && level + 1u < activeLevels) {
-        if (valid0) {
-            bool valid1 = false;
-            const float s1 = EvaluateEternaShadowLevelPcf(
-                eternaShadow, pageTable, physPool, cmpSamp, level + 1u, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
-                filterWorld0, filterMode, valid1);
-            shadow = valid1 ? lerp(s0, s1, blendToNext) : s0;
-        } else {
-            bool valid1 = false;
-            float filterWorld1 = 0.0f;
-            const float s1 = EvaluateEternaShadowLevelShadow(
-                eternaShadow, pageTable, physPool, cmpSamp, level + 1u, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
-                filterMode, valid1, filterWorld1);
-            shadow = valid1 ? s1 : 1.0f;
+    float filterWorld0 = continuousTexel * 1.5f;
+    const bool hasNext = (level + 1u < activeLevels);
+    const bool wantBlend = (blendToNext > 0.001f) && hasNext;
+
+    [loop]
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        if (pass == 1u && !wantBlend && (valid0 || !hasNext)) {
+            break;
         }
-    } else if (!valid0 && level + 1u < activeLevels) {
-        bool valid1 = false;
-        float filterWorld1 = 0.0f;
-        const float s1 = EvaluateEternaShadowLevelShadow(
-            eternaShadow, pageTable, physPool, cmpSamp, level + 1u, worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
-            filterMode, valid1, filterWorld1);
-        shadow = valid1 ? s1 : 1.0f;
-    } else {
-        shadow = valid0 ? s0 : 1.0f;
+        const uint evalLevel = level + pass;
+        bool valid = false;
+        float filterWorldOut = filterWorld0;
+        const float s = EvaluateEternaShadowLevelShadow(
+            eternaShadow, pageTable, physPool, cmpSamp, evalLevel,
+            worldPos, worldNormal, sinTheta, sinPhi, cosPhi, continuousTexel,
+            filterMode, valid, filterWorldOut);
+        if (pass == 0u) {
+            s0 = s;
+            valid0 = valid;
+            filterWorld0 = filterWorldOut;
+            shadow = valid ? s : 1.0f;
+        } else if (wantBlend) {
+            shadow = valid0 ? (valid ? lerp(s0, s, blendToNext) : s0) : (valid ? s : 1.0f);
+        } else {
+            shadow = valid ? s : 1.0f;
+        }
     }
 
     if (level == activeLevels - 1u) {

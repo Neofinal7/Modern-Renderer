@@ -633,6 +633,9 @@ float4 AlphaBlendPS(AlphaBlendVertOut input, bool isFrontFace : SV_IsFrontFace) 
 
     if (WaveActiveAllEqual(input.matIdx)) {
         const MaterialData mat = materials[WaveReadLaneFirst(input.matIdx)];
+        if (mat.baseColorFactor.a <= 1e-4f) {
+            discard;
+        }
         return EvaluateEternaPolyPbrSurfaceWaveUniform(
             scene,
             mat,

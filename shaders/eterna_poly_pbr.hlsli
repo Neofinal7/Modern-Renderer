@@ -134,6 +134,82 @@ void ComputeWaveUniformSunData(
     outSunCos = WaveReadLaneFirst(sCos);
 }
 
+float3 EvaluateEternaPolyPbrLitWithSunShadow(
+    SceneConstants scene,
+    float3 diffuseBase,
+    float3 f0,
+    float f90,
+    float roughness,
+    float3 shadedNormal,
+    float3 geoNormal,
+    float3 emissive,
+    float3 worldPos,
+    float2 screenPx,
+    float3 lightDir,
+    float3 sunIlluminance,
+    float sunSin,
+    float sunCos,
+    float sunShadow)
+{
+    const float ndotl = max(dot(shadedNormal, lightDir), 0.0f);
+    const float3 toCam = scene.cameraPos.xyz - worldPos;
+    const float toCamLenSq = dot(toCam, toCam);
+    const float3 viewDir = (toCamLenSq > 1e-12f) ? (toCam * rsqrt(toCamLenSq)) : float3(0.0f, 0.0f, -1.0f);
+    const float ndotv = max(dot(shadedNormal, viewDir), 1e-4f);
+    const float2 dfg = EnvBRDFApprox(roughness, ndotv);
+
+    // Exact zero-work early-out when back-lit (ndotl <= 0) or fully shadowed (sunShadow <= 0).
+    float3 directLight = float3(0.0f, 0.0f, 0.0f);
+    if (ndotl > 0.0f && sunShadow > 0.0f) {
+        const float3 reflDir = reflect(-viewDir, shadedNormal);
+        const float3 specLightDir = ClosestPointOnSunDiscPrecomp(reflDir, lightDir, sunCos, sunSin);
+        const float3 halfVecSum = viewDir + specLightDir;
+        const float halfVecLenSq = dot(halfVecSum, halfVecSum);
+        const float3 halfVec = (halfVecLenSq > 1e-12f) ? (halfVecSum * rsqrt(halfVecLenSq)) : float3(0.0f, 0.0f, 0.0f);
+
+        const float ndoth = saturate(dot(shadedNormal, halfVec));
+        const float hdotv = saturate(dot(halfVec, viewDir));
+
+        const float alpha = roughness * roughness;
+        const float alphaSun = 0.5f * sunSin;
+        const float alpha2 = alpha * alpha;
+        const float alphaSun2 = alphaSun * alphaSun;
+        const float alphaPrime = sqrt(alpha2 + alphaSun2);
+        const float specEnergyNorm = (alpha2 + alphaSun2) / max(alpha2 + 2.0f * alphaSun2, 1e-10f);
+
+        const float3 F = FresnelSchlick(hdotv, f0, f90);
+        const float NDF = DistributionGGX(ndoth, alphaPrime) * specEnergyNorm;
+        const float V = V_SmithGGXCorrelated(ndotv, ndotl, alpha);
+        const float singleScatterEnergy = max(dfg.x + dfg.y, 1e-4f);
+        const float3 energyCompensation = 1.0f + f0 * (1.0f / singleScatterEnergy - 1.0f);
+        const float3 specular = (NDF * V * F) * energyCompensation;
+
+        const float3 kD = saturate(1.0f - F);
+        const float3 diffuse = kD * EvaluateEonDiffuse(diffuseBase, roughness, ndotv, ndotl, dot(lightDir, viewDir));
+        directLight = (diffuse + specular) * sunIlluminance * ndotl * sunShadow;
+    }
+
+    // Add tiled local lights (Point, Spot, Rect Area) with unified EternaShadow VSM shadows.
+    directLight += EvaluateAllLocalLights(
+        scene, diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, screenPx);
+
+    const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f);
+    const float3 groundAmbientNits = float3(1600.0f, 1800.0f, 2000.0f) * sunHeightFactor;
+    const float3 skyAmbientNits = float3(3600.0f, 4500.0f, 6000.0f) * sunHeightFactor;
+    const float3 ambientEnv = lerp(groundAmbientNits, skyAmbientNits, shadedNormal.y * 0.5f + 0.5f);
+
+    const float3 FssEss = f0 * dfg.x + f90 * dfg.y;
+    const float Ems = saturate(1.0f - (dfg.x + dfg.y));
+    const float3 Favg = f0 + (f90 - f0) / 21.0f;
+    const float3 FmsEms = FssEss * Favg / max(1.0f - Favg * Ems, 1e-4f) * Ems;
+    const float3 kS_env = FssEss + FmsEms;
+    const float3 kD_env = saturate(1.0f - kS_env);
+    const float3 ambient = (kD_env * diffuseBase + kS_env) * ambientEnv;
+
+    const float3 litColor = (directLight + ambient + emissive) * scene.preExposure;
+    return min(max(litColor, 0.0f), kFp16SafeMax);
+}
+
 float3 EvaluateEternaPolyPbrLitConverged(
     SceneConstants scene,
     float3 diffuseBase,

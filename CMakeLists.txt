@@ -207,6 +207,7 @@ add_executable(ModernRenderer WIN32
     shaders/eterna_poly_vis_raster.hlsl
     shaders/eterna_poly_vis_shade.hlsl
     shaders/eterna_poly_vis_gbuffer.hlsl
+    shaders/eterna_poly_sun_shadow_mask.hlsl
     shaders/eterna_poly_deferred_light.hlsl
     shaders/sky_sun.hlsl
     shaders/tonemap.hlsl
@@ -272,6 +273,7 @@ set_source_files_properties(shaders/eterna_poly_radix_sort.hlsl PROPERTIES VS_TO
 set_source_files_properties(shaders/eterna_poly_vis_raster.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/eterna_poly_vis_shade.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/eterna_poly_vis_gbuffer.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/eterna_poly_sun_shadow_mask.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/eterna_poly_deferred_light.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/sky_sun.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/tonemap.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
@@ -298,6 +300,7 @@ set(ETERNA_POLY_RADIX_SORT_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/et
 set(ETERNA_POLY_VIS_RASTER_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_vis_raster.hlsl")
 set(ETERNA_POLY_VIS_SHADE_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_vis_shade.hlsl")
 set(ETERNA_POLY_VIS_GBUFFER_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_vis_gbuffer.hlsl")
+set(ETERNA_POLY_SUN_SHADOW_MASK_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_sun_shadow_mask.hlsl")
 set(ETERNA_POLY_DEFERRED_LIGHT_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_deferred_light.hlsl")
 set(SKY_SUN_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sky_sun.hlsl")
 set(TONEMAP_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/tonemap.hlsl")
@@ -347,6 +350,7 @@ set(ETERNA_POLY_VIS_SHADE_DXIL "${SHADER_STAGE_DIR}/eterna_poly_vis_shade.cs.dxi
 set(ETERNA_POLY_VIS_SHADE_LIT_DXIL "${SHADER_STAGE_DIR}/eterna_poly_vis_shade_lit.cs.dxil")
 set(ETERNA_POLY_VIS_SHADE_LIT_NOSHADOW_DXIL "${SHADER_STAGE_DIR}/eterna_poly_vis_shade_lit_noshadow.cs.dxil")
 set(ETERNA_POLY_VIS_GBUFFER_DXIL "${SHADER_STAGE_DIR}/eterna_poly_vis_gbuffer.cs.dxil")
+set(ETERNA_POLY_SUN_SHADOW_MASK_DXIL "${SHADER_STAGE_DIR}/eterna_poly_sun_shadow_mask.cs.dxil")
 set(ETERNA_POLY_DEFERRED_LIGHT_DXIL "${SHADER_STAGE_DIR}/eterna_poly_deferred_light.cs.dxil")
 set(ETERNA_POLY_DEFERRED_LIGHT_NOSHADOW_DXIL "${SHADER_STAGE_DIR}/eterna_poly_deferred_light_noshadow.cs.dxil")
 set(SKY_VIEW_LUT_CS_DXIL "${SHADER_STAGE_DIR}/sky_view_lut.cs.dxil")
@@ -589,6 +593,7 @@ add_eterna_poly_shader(ETERNA_POLY_VIS_SHADE_DXIL          cs_6_9 VisShadeCS    
 add_eterna_poly_shader(ETERNA_POLY_VIS_SHADE_LIT_DXIL      cs_6_9 VisShadeCS            "${ETERNA_POLY_VIS_SHADE_SHADER_SOURCE}" -DVIS_SHADE_LIT_ONLY=1)
 add_eterna_poly_shader(ETERNA_POLY_VIS_SHADE_LIT_NOSHADOW_DXIL cs_6_9 VisShadeCS        "${ETERNA_POLY_VIS_SHADE_SHADER_SOURCE}" -DVIS_SHADE_LIT_ONLY=1 -DLOCAL_SHADOWS_ENABLED=0)
 add_eterna_poly_shader(ETERNA_POLY_VIS_GBUFFER_DXIL        cs_6_9 VisGbufferCS          "${ETERNA_POLY_VIS_GBUFFER_SHADER_SOURCE}")
+add_eterna_poly_shader(ETERNA_POLY_SUN_SHADOW_MASK_DXIL    cs_6_9 SunShadowMaskCS       "${ETERNA_POLY_SUN_SHADOW_MASK_SHADER_SOURCE}")
 add_eterna_poly_shader(ETERNA_POLY_DEFERRED_LIGHT_DXIL     cs_6_9 DeferredLightCS       "${ETERNA_POLY_DEFERRED_LIGHT_SHADER_SOURCE}")
 add_eterna_poly_shader(ETERNA_POLY_DEFERRED_LIGHT_NOSHADOW_DXIL cs_6_9 DeferredLightCS  "${ETERNA_POLY_DEFERRED_LIGHT_SHADER_SOURCE}" -DLOCAL_SHADOWS_ENABLED=0)
 add_eterna_poly_shader(ETERNA_SHADOW_CLEAR_COUNTERS_DXIL      cs_6_9 EternaShadowClearCountersCS    "${ETERNA_SHADOW_PAGES_SHADER_SOURCE}")
@@ -662,6 +667,7 @@ add_custom_target(CompileShaders ALL
         "${ETERNA_POLY_VIS_SHADE_LIT_DXIL}"
         "${ETERNA_POLY_VIS_SHADE_LIT_NOSHADOW_DXIL}"
         "${ETERNA_POLY_VIS_GBUFFER_DXIL}"
+        "${ETERNA_POLY_SUN_SHADOW_MASK_DXIL}"
         "${ETERNA_POLY_DEFERRED_LIGHT_DXIL}"
         "${ETERNA_POLY_DEFERRED_LIGHT_NOSHADOW_DXIL}"
         "${SKY_VIEW_LUT_CS_DXIL}"
@@ -713,7 +719,7 @@ add_custom_target(CompileShaders ALL
         "${ETERNA_POLY_RADIX_SCAN_BUCKETS_DXIL}" "${ETERNA_POLY_RADIX_SCATTER_DXIL}" "${ETERNA_POLY_RADIX_WRITE_BACK_DXIL}"
         "${ETERNA_POLY_CLEAR_VIS_DXIL}" "${ETERNA_POLY_HW_VIS_MS_DXIL}" "${ETERNA_POLY_HW_VIS_PS_DXIL}" "${ETERNA_POLY_HW_VIS_MASK_MS_DXIL}" "${ETERNA_POLY_HW_VIS_MASK_PS_DXIL}"
         "${ETERNA_POLY_SW_RASTER_DXIL}" "${ETERNA_POLY_RESOLVE_VIS_DXIL}" "${ETERNA_POLY_SW_DSV_MS_DXIL}" "${ETERNA_POLY_SW_DSV_PS_DXIL}"
-        "${ETERNA_POLY_ALPHA_BLEND_MS_DXIL}" "${ETERNA_POLY_ALPHA_BLEND_PS_DXIL}" "${ETERNA_POLY_ALPHA_BLEND_LIT_PS_DXIL}" "${ETERNA_POLY_VIS_SHADE_DXIL}" "${ETERNA_POLY_VIS_SHADE_LIT_DXIL}" "${ETERNA_POLY_VIS_SHADE_LIT_NOSHADOW_DXIL}" "${ETERNA_POLY_VIS_GBUFFER_DXIL}" "${ETERNA_POLY_DEFERRED_LIGHT_DXIL}" "${ETERNA_POLY_DEFERRED_LIGHT_NOSHADOW_DXIL}"
+        "${ETERNA_POLY_ALPHA_BLEND_MS_DXIL}" "${ETERNA_POLY_ALPHA_BLEND_PS_DXIL}" "${ETERNA_POLY_ALPHA_BLEND_LIT_PS_DXIL}" "${ETERNA_POLY_VIS_SHADE_DXIL}" "${ETERNA_POLY_VIS_SHADE_LIT_DXIL}" "${ETERNA_POLY_VIS_SHADE_LIT_NOSHADOW_DXIL}" "${ETERNA_POLY_VIS_GBUFFER_DXIL}" "${ETERNA_POLY_SUN_SHADOW_MASK_DXIL}" "${ETERNA_POLY_DEFERRED_LIGHT_DXIL}" "${ETERNA_POLY_DEFERRED_LIGHT_NOSHADOW_DXIL}"
         "${SKY_VIEW_LUT_CS_DXIL}" "${SKY_SUN_MS_DXIL}" "${SKY_SUN_PS_DXIL}" "${TONEMAP_CS_DXIL}"
         "${HDR_HISTOGRAM_CLEAR_CS_DXIL}" "${HDR_EXPOSURE_HISTOGRAM_CS_DXIL}" "${HDR_EXPOSURE_ADAPT_CS_DXIL}"
         "${HDR_BLOOM_DOWNSAMPLE_CS_DXIL}" "${HDR_BLOOM_UPSAMPLE_CS_DXIL}"

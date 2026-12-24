@@ -8,7 +8,8 @@ cbuffer RootConstants : register(b0) {
     uint gbufASrvIndex;
     uint gbufBSrvIndex;
     uint gbufCSrvIndex;
-    uint reserved[9];
+    uint sunShadowSrvIndex;
+    uint reserved[8];
 };
 
 float3 UnpackOctNormal32(uint packed) {
@@ -45,11 +46,13 @@ void DeferredLightCS(uint3 dtid : SV_DispatchThreadID) {
 
     Texture2D<float4> gbufB = ResourceDescriptorHeap[gbufBSrvIndex];
     Texture2D<uint2>  gbufC = ResourceDescriptorHeap[gbufCSrvIndex];
+    Texture2D<float>  sunShadowTex = ResourceDescriptorHeap[sunShadowSrvIndex];
     RWTexture2D<float4> hdrOut = ResourceDescriptorHeap[hdrUavIndex];
     ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
 
     const float4 gb = gbufB.Load(int3(int2(px), 0));
     const uint2  gc = gbufC.Load(int3(int2(px), 0));
+    const float  sunShadow = sunShadowTex.Load(int3(int2(px), 0));
     const float3 emissive = hdrOut[px].rgb;
 
     const float3 diffuseBase = ga.rgb;
@@ -69,7 +72,7 @@ void DeferredLightCS(uint3 dtid : SV_DispatchThreadID) {
     float sunSin, sunCos;
     ComputeWaveUniformSunData(scene, lightDir, sunIlluminance, sunSin, sunCos);
 
-    const float3 litRgb = EvaluateEternaPolyPbrLitConverged(
+    const float3 litRgb = EvaluateEternaPolyPbrLitWithSunShadow(
         scene,
         diffuseBase,
         f0,
@@ -83,6 +86,7 @@ void DeferredLightCS(uint3 dtid : SV_DispatchThreadID) {
         lightDir,
         sunIlluminance,
         sunSin,
-        sunCos);
+        sunCos,
+        sunShadow);
     hdrOut[px] = float4(litRgb, 1.0f);
 }

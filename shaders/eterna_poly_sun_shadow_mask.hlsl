@@ -1,0 +1,69 @@
+#include "eterna_shadow_common.hlsli"
+#include "eterna_poly_common.hlsli"
+
+cbuffer RootConstants : register(b0) {
+    uint sceneCbvIndex;
+    uint eternaPolyCbvIndex;
+    uint depthSrvIndex;
+    uint gbufASrvIndex;
+    uint gbufCSrvIndex;
+    uint sunShadowUavIndex;
+    uint reserved[10];
+};
+
+float3 UnpackOctNormal32(uint packed) {
+    int2 q;
+    q.x = int(packed << 16u) >> 16;
+    q.y = int(packed) >> 16;
+    float2 f = clamp(float2(q) * (1.0f / 32767.0f), -1.0f, 1.0f);
+    float3 n = float3(f.x, f.y, 1.0f - abs(f.x) - abs(f.y));
+    const float t = saturate(-n.z);
+    n.x += (n.x >= 0.0f) ? -t : t;
+    n.y += (n.y >= 0.0f) ? -t : t;
+    return normalize(n);
+}
+
+// -----------------------------------------------------------------------------
+// Isolated Sun Shadow Mask Pass (R8_UNORM, 1 byte/px).
+// Keeps all sun shadow DXIL, page-table loads, and PCF/PCSS registers completely
+// out of DeferredLightCS so the local-light loop runs at peak occupancy.
+// -----------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void SunShadowMaskCS(uint3 dtid : SV_DispatchThreadID) {
+    ConstantBuffer<EternaPolyFrameConstants> fc = ResourceDescriptorHeap[eternaPolyCbvIndex];
+    if (dtid.x >= fc.screenWidth || dtid.y >= fc.screenHeight) {
+        return;
+    }
+
+    const uint2 px = dtid.xy;
+    Texture2D<float> depthTex = ResourceDescriptorHeap[depthSrvIndex];
+    const float depth = depthTex.Load(int3(int2(px), 0));
+    if (WaveActiveAllTrue(depth <= 0.0f) || depth <= 0.0f) {
+        return;
+    }
+
+    Texture2D<float4> gbufA = ResourceDescriptorHeap[gbufASrvIndex];
+    const float roughness = gbufA.Load(int3(int2(px), 0)).a;
+    if (WaveActiveAllTrue(roughness <= 0.0f) || roughness <= 0.0f) {
+        return;
+    }
+
+    ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
+    Texture2D<uint2> gbufC = ResourceDescriptorHeap[gbufCSrvIndex];
+    RWTexture2D<float> outMask = ResourceDescriptorHeap[sunShadowUavIndex];
+
+    const uint2 gc = gbufC.Load(int3(int2(px), 0));
+    const float3 shadedNormal = UnpackOctNormal32(gc.x);
+    if (dot(shadedNormal, scene.sun.sunDirection) <= 0.0f) {
+        outMask[px] = 0.0f;
+        return;
+    }
+
+    const float3 geoNormal = UnpackOctNormal32(gc.y);
+    const float2 uv = (float2(px) + 0.5f) / float2(fc.screenWidth, fc.screenHeight);
+    const float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+    const float4 worldH = mul(float4(ndc, depth, 1.0f), scene.invViewProj);
+    const float3 worldPos = worldH.xyz / max(abs(worldH.w), 1e-6f);
+
+    outMask[px] = EvaluateEternaShadowSunShadow(scene, worldPos, geoNormal, float2(px));
+}

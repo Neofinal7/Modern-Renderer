@@ -163,6 +163,7 @@ private:
     GbufferTarget m_gbufA;
     GbufferTarget m_gbufB;
     GbufferTarget m_gbufC;
+    GbufferTarget m_sunShadowMask; // R8_UNORM: precomputed sun shadow factor [0..1]
 
     uint32_t m_depthSrvIndex = UINT32_MAX;
 
@@ -177,6 +178,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_visShadeLitPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_visShadeLitNoShadowPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_visGbufferPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_sunShadowMaskPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_deferredLightPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_deferredLightNoShadowPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_alphaBlendPso;

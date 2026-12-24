@@ -174,11 +174,13 @@ EternaPolyVisibility::~EternaPolyVisibility() {
     m_visShadeLitPso.Reset();
     m_visShadeLitNoShadowPso.Reset();
     m_visGbufferPso.Reset();
+    m_sunShadowMaskPso.Reset();
     m_deferredLightPso.Reset();
     m_deferredLightNoShadowPso.Reset();
     m_gbufA.allocation.Reset();
     m_gbufB.allocation.Reset();
     m_gbufC.allocation.Reset();
+    m_sunShadowMask.allocation.Reset();
     m_alphaBlendPso.Reset();
     m_alphaBlendLitPso.Reset();
     m_hwVisRtvHeap.Reset();
@@ -247,11 +249,13 @@ void EternaPolyVisibility::Shutdown(Dx12Context& dx12) {
     m_visShadeLitPso.Reset();
     m_visShadeLitNoShadowPso.Reset();
     m_visGbufferPso.Reset();
+    m_sunShadowMaskPso.Reset();
     m_deferredLightPso.Reset();
     m_deferredLightNoShadowPso.Reset();
     m_gbufA.allocation.Reset();
     m_gbufB.allocation.Reset();
     m_gbufC.allocation.Reset();
+    m_sunShadowMask.allocation.Reset();
     m_alphaBlendPso.Reset();
     m_alphaBlendLitPso.Reset();
     m_hwVisRtvHeap.Reset();
@@ -285,6 +289,7 @@ void EternaPolyVisibility::ReleaseTargets(Dx12Context& dx12) {
     releaseGbuf(m_gbufA);
     releaseGbuf(m_gbufB);
     releaseGbuf(m_gbufC);
+    releaseGbuf(m_sunShadowMask);
 
     m_hwVisAllocation.Reset();
     m_swVisAllocation.Reset();
@@ -472,7 +477,8 @@ bool EternaPolyVisibility::CreateTargets(
 
     if (!createGbuf(m_gbufA, DXGI_FORMAT_R8G8B8A8_UNORM, L"EternaPolyGBufferA") ||
         !createGbuf(m_gbufB, DXGI_FORMAT_R8G8B8A8_UNORM, L"EternaPolyGBufferB") ||
-        !createGbuf(m_gbufC, DXGI_FORMAT_R32G32_UINT, L"EternaPolyGBufferC")) {
+        !createGbuf(m_gbufC, DXGI_FORMAT_R32G32_UINT, L"EternaPolyGBufferC") ||
+        !createGbuf(m_sunShadowMask, DXGI_FORMAT_R8_UNORM, L"EternaPolySunShadowMask")) {
         ReleaseTargets(dx12);
         return false;
     }
@@ -513,6 +519,7 @@ bool EternaPolyVisibility::CreatePipelines(Dx12Context& dx12) {
         !CreateComputePso(dx12, shaderDir / L"eterna_poly_vis_shade_lit.cs.dxil", L"EternaPolyVisShadeLitPSO", m_visShadeLitPso) ||
         !CreateComputePso(dx12, shaderDir / L"eterna_poly_vis_shade_lit_noshadow.cs.dxil", L"EternaPolyVisShadeLitNoShadowPSO", m_visShadeLitNoShadowPso) ||
         !CreateComputePso(dx12, shaderDir / L"eterna_poly_vis_gbuffer.cs.dxil", L"EternaPolyVisGbufferPSO", m_visGbufferPso) ||
+        !CreateComputePso(dx12, shaderDir / L"eterna_poly_sun_shadow_mask.cs.dxil", L"EternaPolySunShadowMaskPSO", m_sunShadowMaskPso) ||
         !CreateComputePso(dx12, shaderDir / L"eterna_poly_deferred_light.cs.dxil", L"EternaPolyDeferredLightPSO", m_deferredLightPso) ||
         !CreateComputePso(dx12, shaderDir / L"eterna_poly_deferred_light_noshadow.cs.dxil", L"EternaPolyDeferredLightNoShadowPSO", m_deferredLightNoShadowPso)) {
         return false;
@@ -984,8 +991,8 @@ void EternaPolyVisibility::TransitionGbuffer(
     D3D12_BARRIER_LAYOUT layoutAfter,
     D3D12_BARRIER_SYNC syncAfter,
     D3D12_BARRIER_ACCESS accessAfter) {
-    GbufferTarget* targets[3] = { &m_gbufA, &m_gbufB, &m_gbufC };
-    D3D12_TEXTURE_BARRIER barriers[3]{};
+    GbufferTarget* targets[4] = { &m_gbufA, &m_gbufB, &m_gbufC, &m_sunShadowMask };
+    D3D12_TEXTURE_BARRIER barriers[4]{};
     UINT count = 0;
     for (GbufferTarget* g : targets) {
         if (!g->allocation) {
@@ -1049,7 +1056,7 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
 
     commandList->SetComputeRootSignature(rootSignature);
 
-    if (viewMode == 0u && m_visGbufferPso && m_deferredLightPso) {
+    if (viewMode == 0u && m_visGbufferPso && m_sunShadowMaskPso && m_deferredLightPso) {
         TransitionGbuffer(
             commandList,
             D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
@@ -1083,14 +1090,15 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
             D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
-        const D3D12_TEXTURE_BARRIER hdrUavBarrier{
-            .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        // Transition SunShadowMask back to UAV for the isolated sun shadow mask pass.
+        const D3D12_TEXTURE_BARRIER maskToUav{
+            .SyncBefore = m_sunShadowMask.sync,
             .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .AccessBefore = m_sunShadowMask.access,
             .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            .LayoutBefore = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            .LayoutBefore = m_sunShadowMask.layout,
             .LayoutAfter = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-            .pResource = hdrPipeline.GetHdrResource(),
+            .pResource = m_sunShadowMask.allocation->GetResource(),
             .Subresources = {
                 .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 .NumMipLevels = 0,
@@ -1101,12 +1109,76 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
             },
             .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
         };
-        const D3D12_BARRIER_GROUP hdrGroup{
+        const D3D12_BARRIER_GROUP maskUavGroup{
             .Type = D3D12_BARRIER_TYPE_TEXTURE,
             .NumBarriers = 1,
-            .pTextureBarriers = &hdrUavBarrier,
+            .pTextureBarriers = &maskToUav,
         };
-        commandList->Barrier(1, &hdrGroup);
+        commandList->Barrier(1, &maskUavGroup);
+        m_sunShadowMask.layout = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
+        m_sunShadowMask.sync = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        m_sunShadowMask.access = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+
+        const uint32_t sunMaskRc[16]{
+            sceneCbvIndex,
+            culling.GetEternaPolyCbvIndex(),
+            culling.GetCurrHzbMip0SrvIndex(),
+            m_gbufA.srvIndex,
+            m_gbufC.srvIndex,
+            m_sunShadowMask.uavIndex,
+            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        };
+        commandList->SetPipelineState(m_sunShadowMaskPso.Get());
+        commandList->SetComputeRoot32BitConstants(0, 16, sunMaskRc, 0);
+        commandList->Dispatch(ComputeGroups8(m_width), ComputeGroups8(m_height), 1);
+
+        const D3D12_TEXTURE_BARRIER postMaskBarriers[2]{
+            {
+                .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                .LayoutBefore = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                .LayoutAfter = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                .pResource = m_sunShadowMask.allocation->GetResource(),
+                .Subresources = {
+                    .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    .NumMipLevels = 0,
+                    .FirstArraySlice = 0,
+                    .NumArraySlices = 0,
+                    .FirstPlane = 0,
+                    .NumPlanes = 0,
+                },
+                .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            },
+            {
+                .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                .LayoutBefore = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                .LayoutAfter = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                .pResource = hdrPipeline.GetHdrResource(),
+                .Subresources = {
+                    .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    .NumMipLevels = 0,
+                    .FirstArraySlice = 0,
+                    .NumArraySlices = 0,
+                    .FirstPlane = 0,
+                    .NumPlanes = 0,
+                },
+                .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            },
+        };
+        const D3D12_BARRIER_GROUP postMaskGroup{
+            .Type = D3D12_BARRIER_TYPE_TEXTURE,
+            .NumBarriers = 2,
+            .pTextureBarriers = postMaskBarriers,
+        };
+        commandList->Barrier(1, &postMaskGroup);
+        m_sunShadowMask.layout = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+        m_sunShadowMask.sync = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        m_sunShadowMask.access = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
 
         const uint32_t lightRc[16]{
             sceneCbvIndex,
@@ -1116,7 +1188,8 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
             m_gbufA.srvIndex,
             m_gbufB.srvIndex,
             m_gbufC.srvIndex,
-            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+            m_sunShadowMask.srvIndex,
+            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
         };
         ID3D12PipelineState* lightPso = (!localShadowsEnabled && m_deferredLightNoShadowPso)
             ? m_deferredLightNoShadowPso.Get()
