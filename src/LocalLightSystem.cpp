@@ -48,6 +48,53 @@ struct LocalLightCullRootConstants {
 };
 static_assert(sizeof(LocalLightCullRootConstants) == 16 * sizeof(uint32_t));
 
+struct alignas(16) LocalShadowAssignConstants {
+    std::array<DirectX::XMFLOAT4, 6> frustumPlanes{};
+    DirectX::XMFLOAT3 camPos{};
+    float deltaSeconds = 0.0f;
+    DirectX::XMFLOAT3 camFwd{};
+    uint32_t localLightCount = 0u;
+    uint32_t enableShadows = 0u;
+    uint32_t invalidateAll = 0u;
+    uint32_t maxShadowViews = 0u;
+    uint32_t max1024Views = 0u;
+    uint32_t max512Views = 0u;
+    uint32_t max256Views = 0u;
+    float maxShadowDistance = 0.0f;
+    float fadeStartRatio = 0.0f;
+    float tier1024Dist = 0.0f;
+    float tier512Dist = 0.0f;
+    float tier256Dist = 0.0f;
+    uint32_t frameIndex = 0u;
+    uint32_t lruCooldownFrames = 30u;
+    float frustumPadScale = 1.45f;
+    float frustumPadAdd = 5.0f;
+    uint32_t pad0 = 0u;
+};
+static_assert((sizeof(LocalShadowAssignConstants) % 16) == 0);
+
+constexpr uint32_t kAlignedAssignCbSize =
+    (sizeof(LocalShadowAssignConstants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1u) &
+    ~(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1u);
+
+struct GpuShadowCacheEntry {
+    uint32_t viewOffset = UINT32_MAX;
+    uint32_t viewCount = 0u;
+    uint32_t pageTableOffset = UINT32_MAX;
+    uint32_t pageTableCount = 0u;
+    uint32_t virtualSize = 0u;
+    float shadowWeight = 0.0f;
+    uint32_t lastSeenFrame = 0u;
+    uint32_t flags = 0u;
+    DirectX::XMFLOAT3 prevPos{};
+    float prevRange = 0.0f;
+    DirectX::XMFLOAT3 prevDir{};
+    uint32_t pad0 = 0u;
+};
+static_assert(sizeof(GpuShadowCacheEntry) == 64);
+
+constexpr uint32_t kAssignStatsUintCount = 8u;
+
 std::filesystem::path GetExecutableDir() {
     std::wstring pathBuffer(MAX_PATH, L'\0');
     for (;;) {
@@ -206,6 +253,10 @@ void LocalLightSystem::Shutdown(Dx12Context& dx12) {
         dx12.FreeBindlessSlot(m_lightsGpuSrvIndex);
         m_lightsGpuSrvIndex = Dx12Context::kInvalidDescriptorIndex;
     }
+    if (m_lightsGpuUavIndex != Dx12Context::kInvalidDescriptorIndex) {
+        dx12.FreeBindlessSlot(m_lightsGpuUavIndex);
+        m_lightsGpuUavIndex = Dx12Context::kInvalidDescriptorIndex;
+    }
     m_lightsGpuAlloc.Reset();
     m_lightsGpuSync = D3D12_BARRIER_SYNC_NONE;
     m_lightsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
@@ -222,11 +273,48 @@ void LocalLightSystem::Shutdown(Dx12Context& dx12) {
         dx12.FreeBindlessSlot(m_shadowViewsGpuSrvIndex);
         m_shadowViewsGpuSrvIndex = Dx12Context::kInvalidDescriptorIndex;
     }
+    if (m_shadowViewsGpuUavIndex != Dx12Context::kInvalidDescriptorIndex) {
+        dx12.FreeBindlessSlot(m_shadowViewsGpuUavIndex);
+        m_shadowViewsGpuUavIndex = Dx12Context::kInvalidDescriptorIndex;
+    }
     m_shadowViewsGpuAlloc.Reset();
     m_shadowViewsGpuSync = D3D12_BARRIER_SYNC_NONE;
     m_shadowViewsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
 
+    if (m_shadowCacheGpuUavIndex != Dx12Context::kInvalidDescriptorIndex) {
+        dx12.FreeBindlessSlot(m_shadowCacheGpuUavIndex);
+        m_shadowCacheGpuUavIndex = Dx12Context::kInvalidDescriptorIndex;
+    }
+    m_shadowCacheGpuAlloc.Reset();
+    m_shadowCacheGpuSync = D3D12_BARRIER_SYNC_NONE;
+    m_shadowCacheGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
+
+    if (m_assignStatsGpuUavIndex != Dx12Context::kInvalidDescriptorIndex) {
+        dx12.FreeBindlessSlot(m_assignStatsGpuUavIndex);
+        m_assignStatsGpuUavIndex = Dx12Context::kInvalidDescriptorIndex;
+    }
+    m_assignStatsGpuAlloc.Reset();
+    m_assignStatsGpuSync = D3D12_BARRIER_SYNC_NONE;
+    m_assignStatsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
+
+    if (m_assignStatsReadbackAlloc && m_assignStatsReadbackMapped) {
+        const D3D12_RANGE zeroRange{ 0, 0 };
+        m_assignStatsReadbackAlloc->GetResource()->Unmap(0, &zeroRange);
+        m_assignStatsReadbackMapped = nullptr;
+    }
+    m_assignStatsReadbackAlloc.Reset();
+    m_assignStatsValid.fill(false);
+
     for (uint32_t i = 0; i < kFrameCount; ++i) {
+        if (m_assignCbvIndices[i] != Dx12Context::kInvalidDescriptorIndex) {
+            dx12.FreeBindlessSlot(m_assignCbvIndices[i]);
+            m_assignCbvIndices[i] = Dx12Context::kInvalidDescriptorIndex;
+        }
+        if (m_assignCbAlloc[i] && m_assignCbMapped[i]) {
+            m_assignCbAlloc[i]->GetResource()->Unmap(0, nullptr);
+            m_assignCbMapped[i] = nullptr;
+        }
+        m_assignCbAlloc[i].Reset();
         if (m_lightsAlloc[i] && m_lightsMapped[i]) {
             m_lightsAlloc[i]->GetResource()->Unmap(0, nullptr);
             m_lightsMapped[i] = nullptr;
@@ -257,6 +345,7 @@ void LocalLightSystem::Shutdown(Dx12Context& dx12) {
     }
 
     m_clusterCullPso.Reset();
+    m_shadowAssignPso.Reset();
     m_cachedSlots.clear();
     m_slotUsed.clear();
     m_pageTableUsed.clear();
@@ -333,15 +422,19 @@ bool LocalLightSystem::CreateStaticResources(Dx12Context& dx12) {
         .CustomPool = nullptr,
         .pPrivateData = nullptr,
     };
+    D3D12_RESOURCE_DESC1 lightsGpuDesc = lightsDesc;
+    lightsGpuDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (FAILED(allocator->CreateResource3(
-            &defaultAllocDesc, &lightsDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
+            &defaultAllocDesc, &lightsGpuDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
             &m_lightsGpuAlloc, IID_NULL, nullptr))) {
         return false;
     }
     m_lightsGpuAlloc->SetName(L"LocalLightsGpuBuffer");
     m_lightsGpuAlloc->GetResource()->SetName(L"LocalLightsGpuBuffer");
     m_lightsGpuSrvIndex = dx12.AllocateBindlessSlot();
-    if (m_lightsGpuSrvIndex == Dx12Context::kInvalidDescriptorIndex) {
+    m_lightsGpuUavIndex = dx12.AllocateBindlessSlot();
+    if (m_lightsGpuSrvIndex == Dx12Context::kInvalidDescriptorIndex ||
+        m_lightsGpuUavIndex == Dx12Context::kInvalidDescriptorIndex) {
         return false;
     }
     const D3D12_SHADER_RESOURCE_VIEW_DESC lGpuSrv{
@@ -350,7 +443,13 @@ bool LocalLightSystem::CreateStaticResources(Dx12Context& dx12) {
         .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         .Buffer = { .FirstElement = 0, .NumElements = kMaxLocalLights, .StructureByteStride = sizeof(GpuLocalLight), .Flags = D3D12_BUFFER_SRV_FLAG_NONE },
     };
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC lGpuUav{
+        .Format = DXGI_FORMAT_UNKNOWN,
+        .ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
+        .Buffer = { .FirstElement = 0, .NumElements = kMaxLocalLights, .StructureByteStride = sizeof(GpuLocalLight), .CounterOffsetInBytes = 0, .Flags = D3D12_BUFFER_UAV_FLAG_NONE },
+    };
     device->CreateShaderResourceView(m_lightsGpuAlloc->GetResource(), &lGpuSrv, dx12.GetBindlessCpuHandle(m_lightsGpuSrvIndex));
+    device->CreateUnorderedAccessView(m_lightsGpuAlloc->GetResource(), nullptr, &lGpuUav, dx12.GetBindlessCpuHandle(m_lightsGpuUavIndex));
     m_lightsGpuSync = D3D12_BARRIER_SYNC_NONE;
     m_lightsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
 
@@ -388,15 +487,19 @@ bool LocalLightSystem::CreateStaticResources(Dx12Context& dx12) {
     m_lightBoundsGpuSync = D3D12_BARRIER_SYNC_NONE;
     m_lightBoundsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
 
+    D3D12_RESOURCE_DESC1 viewsGpuDesc = viewsDesc;
+    viewsGpuDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (FAILED(allocator->CreateResource3(
-            &defaultAllocDesc, &viewsDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
+            &defaultAllocDesc, &viewsGpuDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
             &m_shadowViewsGpuAlloc, IID_NULL, nullptr))) {
         return false;
     }
     m_shadowViewsGpuAlloc->SetName(L"LocalShadowViewsGpuBuffer");
     m_shadowViewsGpuAlloc->GetResource()->SetName(L"LocalShadowViewsGpuBuffer");
     m_shadowViewsGpuSrvIndex = dx12.AllocateBindlessSlot();
-    if (m_shadowViewsGpuSrvIndex == Dx12Context::kInvalidDescriptorIndex) {
+    m_shadowViewsGpuUavIndex = dx12.AllocateBindlessSlot();
+    if (m_shadowViewsGpuSrvIndex == Dx12Context::kInvalidDescriptorIndex ||
+        m_shadowViewsGpuUavIndex == Dx12Context::kInvalidDescriptorIndex) {
         return false;
     }
     const D3D12_SHADER_RESOURCE_VIEW_DESC vGpuSrv{
@@ -405,9 +508,112 @@ bool LocalLightSystem::CreateStaticResources(Dx12Context& dx12) {
         .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         .Buffer = { .FirstElement = 0, .NumElements = kMaxLocalShadowViews, .StructureByteStride = sizeof(EternaLocalShadowView), .Flags = D3D12_BUFFER_SRV_FLAG_NONE },
     };
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC vGpuUav{
+        .Format = DXGI_FORMAT_UNKNOWN,
+        .ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
+        .Buffer = { .FirstElement = 0, .NumElements = kMaxLocalShadowViews, .StructureByteStride = sizeof(EternaLocalShadowView), .CounterOffsetInBytes = 0, .Flags = D3D12_BUFFER_UAV_FLAG_NONE },
+    };
     device->CreateShaderResourceView(m_shadowViewsGpuAlloc->GetResource(), &vGpuSrv, dx12.GetBindlessCpuHandle(m_shadowViewsGpuSrvIndex));
+    device->CreateUnorderedAccessView(m_shadowViewsGpuAlloc->GetResource(), nullptr, &vGpuUav, dx12.GetBindlessCpuHandle(m_shadowViewsGpuUavIndex));
     m_shadowViewsGpuSync = D3D12_BARRIER_SYNC_NONE;
     m_shadowViewsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
+
+    // Persistent GPU shadow cache (1 entry per local light, 64 bytes each).
+    const D3D12_RESOURCE_DESC1 cacheDesc = CD3DX12_RESOURCE_DESC1::Buffer(
+        static_cast<uint64_t>(kMaxLocalLights) * sizeof(GpuShadowCacheEntry),
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (FAILED(allocator->CreateResource3(
+            &defaultAllocDesc, &cacheDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
+            &m_shadowCacheGpuAlloc, IID_NULL, nullptr))) {
+        return false;
+    }
+    m_shadowCacheGpuAlloc->SetName(L"LocalShadowCacheGpuBuffer");
+    m_shadowCacheGpuAlloc->GetResource()->SetName(L"LocalShadowCacheGpuBuffer");
+    m_shadowCacheGpuUavIndex = dx12.AllocateBindlessSlot();
+    if (m_shadowCacheGpuUavIndex == Dx12Context::kInvalidDescriptorIndex) {
+        return false;
+    }
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC cacheUav{
+        .Format = DXGI_FORMAT_UNKNOWN,
+        .ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
+        .Buffer = { .FirstElement = 0, .NumElements = kMaxLocalLights, .StructureByteStride = sizeof(GpuShadowCacheEntry), .CounterOffsetInBytes = 0, .Flags = D3D12_BUFFER_UAV_FLAG_NONE },
+    };
+    device->CreateUnorderedAccessView(m_shadowCacheGpuAlloc->GetResource(), nullptr, &cacheUav, dx12.GetBindlessCpuHandle(m_shadowCacheGpuUavIndex));
+    m_shadowCacheGpuSync = D3D12_BARRIER_SYNC_NONE;
+    m_shadowCacheGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
+
+    // GPU assign stats + 1-frame-delayed READBACK buffer for overlay telemetry.
+    const D3D12_RESOURCE_DESC1 statsGpuDesc = CD3DX12_RESOURCE_DESC1::Buffer(
+        kAssignStatsUintCount * sizeof(uint32_t),
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (FAILED(allocator->CreateResource3(
+            &defaultAllocDesc, &statsGpuDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
+            &m_assignStatsGpuAlloc, IID_NULL, nullptr))) {
+        return false;
+    }
+    m_assignStatsGpuAlloc->SetName(L"LocalShadowAssignStatsGpu");
+    m_assignStatsGpuAlloc->GetResource()->SetName(L"LocalShadowAssignStatsGpu");
+    m_assignStatsGpuUavIndex = dx12.AllocateBindlessSlot();
+    if (m_assignStatsGpuUavIndex == Dx12Context::kInvalidDescriptorIndex) {
+        return false;
+    }
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC statsUav{
+        .Format = DXGI_FORMAT_UNKNOWN,
+        .ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
+        .Buffer = { .FirstElement = 0, .NumElements = kAssignStatsUintCount, .StructureByteStride = sizeof(uint32_t), .CounterOffsetInBytes = 0, .Flags = D3D12_BUFFER_UAV_FLAG_NONE },
+    };
+    device->CreateUnorderedAccessView(m_assignStatsGpuAlloc->GetResource(), nullptr, &statsUav, dx12.GetBindlessCpuHandle(m_assignStatsGpuUavIndex));
+    m_assignStatsGpuSync = D3D12_BARRIER_SYNC_NONE;
+    m_assignStatsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
+
+    const D3D12MA::ALLOCATION_DESC rbAllocDesc{
+        .Flags = D3D12MA::ALLOCATION_FLAG_NONE,
+        .HeapType = D3D12_HEAP_TYPE_READBACK,
+        .ExtraHeapFlags = D3D12_HEAP_FLAG_NONE,
+        .CustomPool = nullptr,
+        .pPrivateData = nullptr,
+    };
+    const uint64_t statsRbBytes = kFrameCount * kAssignStatsUintCount * sizeof(uint32_t);
+    const D3D12_RESOURCE_DESC1 statsRbDesc = CD3DX12_RESOURCE_DESC1::Buffer(statsRbBytes);
+    if (FAILED(allocator->CreateResource3(
+            &rbAllocDesc, &statsRbDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
+            &m_assignStatsReadbackAlloc, IID_NULL, nullptr))) {
+        return false;
+    }
+    m_assignStatsReadbackAlloc->SetName(L"LocalShadowAssignStatsReadback");
+    m_assignStatsReadbackAlloc->GetResource()->SetName(L"LocalShadowAssignStatsReadback");
+    const D3D12_RANGE rbRange{ 0, static_cast<SIZE_T>(statsRbBytes) };
+    if (FAILED(m_assignStatsReadbackAlloc->GetResource()->Map(0, &rbRange, reinterpret_cast<void**>(&m_assignStatsReadbackMapped))) ||
+        !m_assignStatsReadbackMapped) {
+        return false;
+    }
+    m_assignStatsValid.fill(false);
+
+    const D3D12_RESOURCE_DESC1 assignCbDesc = CD3DX12_RESOURCE_DESC1::Buffer(kAlignedAssignCbSize);
+    for (uint32_t i = 0; i < kFrameCount; ++i) {
+        if (FAILED(allocator->CreateResource3(
+                &allocDesc, &assignCbDesc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
+                &m_assignCbAlloc[i], IID_NULL, nullptr))) {
+            return false;
+        }
+        wchar_t aName[64];
+        swprintf_s(aName, L"LocalShadowAssignCB_%u", i);
+        m_assignCbAlloc[i]->GetResource()->SetName(aName);
+        const D3D12_RANGE nr{ 0, 0 };
+        if (FAILED(m_assignCbAlloc[i]->GetResource()->Map(0, &nr, reinterpret_cast<void**>(&m_assignCbMapped[i]))) ||
+            !m_assignCbMapped[i]) {
+            return false;
+        }
+        m_assignCbvIndices[i] = dx12.AllocateBindlessSlot();
+        if (m_assignCbvIndices[i] == Dx12Context::kInvalidDescriptorIndex) {
+            return false;
+        }
+        const D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc{
+            .BufferLocation = m_assignCbAlloc[i]->GetResource()->GetGPUVirtualAddress(),
+            .SizeInBytes = kAlignedAssignCbSize,
+        };
+        device->CreateConstantBufferView(&cbvDesc, dx12.GetBindlessCpuHandle(m_assignCbvIndices[i]));
+    }
 
     const D3D12_RANGE noRead{ 0, 0 };
 
@@ -563,28 +769,33 @@ void LocalLightSystem::ReleaseClusterBuffers(Dx12Context& dx12) {
 }
 
 bool LocalLightSystem::CreatePipeline(Dx12Context& dx12) {
-    const std::filesystem::path path = GetExecutableDir() / L"shaders" / L"local_light_cull.cs.dxil";
-    std::vector<uint8_t> bytecode;
-    if (!ReadShaderBytecode(path, bytecode)) {
-        return false;
-    }
-    struct alignas(void*) Stream {
-        CD3DX12_PIPELINE_STATE_STREAM_ROOT_SIGNATURE pRootSignature;
-        CD3DX12_PIPELINE_STATE_STREAM_CS CS;
-    } stream{
-        .pRootSignature = dx12.GetUniversalRootSignature(),
-        .CS = D3D12_SHADER_BYTECODE{ bytecode.data(), bytecode.size() },
+    auto createCsPso = [&](const std::filesystem::path& path, const wchar_t* name, Microsoft::WRL::ComPtr<ID3D12PipelineState>& outPso) -> bool {
+        std::vector<uint8_t> bytecode;
+        if (!ReadShaderBytecode(path, bytecode)) {
+            return false;
+        }
+        struct alignas(void*) Stream {
+            CD3DX12_PIPELINE_STATE_STREAM_ROOT_SIGNATURE pRootSignature;
+            CD3DX12_PIPELINE_STATE_STREAM_CS CS;
+        } stream{
+            .pRootSignature = dx12.GetUniversalRootSignature(),
+            .CS = D3D12_SHADER_BYTECODE{ bytecode.data(), bytecode.size() },
+        };
+        const D3D12_PIPELINE_STATE_STREAM_DESC desc{
+            .SizeInBytes = sizeof(stream),
+            .pPipelineStateSubobjectStream = &stream,
+        };
+        if (FAILED(dx12.GetDevice()->CreatePipelineState(&desc, IID_PPV_ARGS(&outPso)))) {
+            std::fprintf(stderr, "[LOCAL LIGHTS ERROR] CreatePipelineState(%ls) failed.\n", name);
+            return false;
+        }
+        outPso->SetName(name);
+        return true;
     };
-    const D3D12_PIPELINE_STATE_STREAM_DESC desc{
-        .SizeInBytes = sizeof(stream),
-        .pPipelineStateSubobjectStream = &stream,
-    };
-    if (FAILED(dx12.GetDevice()->CreatePipelineState(&desc, IID_PPV_ARGS(&m_clusterCullPso)))) {
-        std::fprintf(stderr, "[LOCAL LIGHTS ERROR] CreatePipelineState(LocalLightClusterCullPSO) failed.\n");
-        return false;
-    }
-    m_clusterCullPso->SetName(L"LocalLightClusterCullPSO");
-    return true;
+
+    const std::filesystem::path shaderDir = GetExecutableDir() / L"shaders";
+    return createCsPso(shaderDir / L"local_light_cull.cs.dxil", L"LocalLightClusterCullPSO", m_clusterCullPso) &&
+        createCsPso(shaderDir / L"local_shadow_assign.cs.dxil", L"LocalShadowAssignPSO", m_shadowAssignPso);
 }
 
 uint32_t LocalLightSystem::AllocateContiguousViewSlots(uint32_t count, uint32_t maxViews) {
@@ -687,7 +898,20 @@ LocalLightsSceneBindings LocalLightSystem::BeginFrame(
     m_prevShadowQuality = localShadowQuality;
     m_hasPrevQuality = true;
 
+    // Read 1-frame-delayed GPU shadow assign stats for overlay telemetry (zero CPU stalls).
     const uint32_t slot = backBufferIndex % kFrameCount;
+    if (m_assignStatsValid[slot] && m_assignStatsReadbackMapped) {
+        const uint32_t* statsPtr = reinterpret_cast<const uint32_t*>(
+            m_assignStatsReadbackMapped + static_cast<size_t>(slot) * kAssignStatsUintCount * sizeof(uint32_t));
+        m_stats.activeShadowLights = statsPtr[0];
+        m_stats.activeShadowViews = statsPtr[1];
+        m_stats.views1024 = statsPtr[2];
+        m_stats.views512 = statsPtr[3];
+        m_stats.views256 = statsPtr[4];
+        m_stats.views128 = statsPtr[5];
+        m_assignStatsValid[slot] = false;
+    }
+
     m_currentFrameSlot = slot;
     ++m_frameCounter;
 
@@ -748,6 +972,9 @@ LocalLightsSceneBindings LocalLightSystem::BeginFrame(
             ComputeSpotAngleParams(l.innerConeAngle, l.outerConeAngle, cosOuter, invDeltaCos);
         }
         uint32_t flags = static_cast<uint32_t>(l.type) & kLightTypeMask;
+        if (l.castShadows && l.intensity > 0.0f) {
+            flags |= kLightFlagCastShadows;
+        }
         if (l.twoSided) {
             flags |= kLightFlagTwoSided;
         }
@@ -789,346 +1016,39 @@ LocalLightsSceneBindings LocalLightSystem::BeginFrame(
     }
     m_stats.totalLights = m_activeLightCount;
 
-    if (enableShadows && m_activeLightCount > 0u) {
-        std::array<DirectX::XMFLOAT4, 6> camPlanes{};
-        camera.ExtractFrustumPlanes(camPlanes);
+    // 100% GPU-driven shadow view selection, priority sort, look-ahead frustum padding,
+    // LRU cooldown caching, and EternaLocalShadowView construction run in LocalShadowAssignCS.
+    const uint32_t maxViews = enableShadows ? std::min(localTier.maxShadowViews, kMaxLocalShadowViews) : 0u;
+    m_activeViewCount = maxViews;
 
-        auto findCached = [&](uint64_t id) -> int32_t {
-            for (size_t ci = 0; ci < m_cachedSlots.size(); ++ci) {
-                if (m_cachedSlots[ci].stableId == id) {
-                    return static_cast<int32_t>(ci);
-                }
-            }
-            return -1;
-        };
+    std::array<DirectX::XMFLOAT4, 6> camPlanes{};
+    camera.ExtractFrustumPlanes(camPlanes);
 
-        struct ShadowCandidate {
-            uint32_t lightIdx;
-            uint32_t viewCount;
-            float camDist;
-            float distFade;
-            float score;
-            int32_t cachedIdx;
-        };
-        std::vector<ShadowCandidate> candidates;
-        candidates.reserve(m_activeLightCount);
-        std::vector<int32_t> lightToCandidate(m_activeLightCount, -1);
-
-        for (uint32_t i = 0; i < m_activeLightCount; ++i) {
-            const CpuLocalLight& l = frameLights[i];
-            if (!l.castShadows || l.intensity <= 0.0f) {
-                continue;
-            }
-            const float cullRadius = (l.type == LocalLightType::Area)
-                ? (l.range + std::sqrt(l.halfWidth * l.halfWidth + l.halfHeight * l.halfHeight))
-                : l.range;
-            if (!IsSphereInCameraFrustum(camPlanes, l.position, cullRadius)) {
-                continue;
-            }
-            const float dx = l.position.x - camPos.x;
-            const float dy = l.position.y - camPos.y;
-            const float dz = l.position.z - camPos.z;
-            const float distSq = dx * dx + dy * dy + dz * dz;
-            const float camDist = std::sqrt(distSq);
-            const float surfaceDist = std::max(0.0f, camDist - cullRadius * 0.5f);
-            const float distFade = l.dynamic ? 1.0f : ComputeLocalShadowDistanceFade(localTier, surfaceDist);
-            if (distFade <= 0.001f) {
-                continue;
-            }
-
-            const float invDist = (camDist > 1e-4f) ? (1.0f / camDist) : 0.0f;
-            const float align = (dx * camFwd.x + dy * camFwd.y + dz * camFwd.z) * invDist;
-            const float forwardWeight = 0.55f + 0.45f * std::max(0.0f, align);
-            const int32_t cachedIdx = findCached(l.stableId);
-            const float flux = ComputeLightFluxApprox(l);
-            const float hysteresis = (cachedIdx >= 0) ? 1.35f : 1.0f;
-            const float dynamicBonus = l.dynamic ? 100.0f : 1.0f;
-            const float typeBonus = (l.type == LocalLightType::Spot || l.type == LocalLightType::Area) ? 2.0f : 1.0f;
-            const float score = (flux * hysteresis * dynamicBonus * typeBonus * forwardWeight * distFade) / std::max(distSq, 1.0f);
-            const uint32_t vc = (l.type == LocalLightType::Point) ? 6u : 1u;
-            lightToCandidate[i] = static_cast<int32_t>(candidates.size());
-            candidates.push_back(ShadowCandidate{ i, vc, camDist, distFade, score, cachedIdx });
-        }
-
-        std::sort(candidates.begin(), candidates.end(), [](const ShadowCandidate& a, const ShadowCandidate& b) {
-            return a.score > b.score;
-        });
-
-        const uint32_t maxViews = std::min(localTier.maxShadowViews, kMaxLocalShadowViews);
-        const float rampStep = (deltaSeconds > 0.0f) ? std::clamp(deltaSeconds * 4.0f, 0.02f, 1.0f) : 1.0f;
-
-        // Select top shadow casters that fit within tier.maxShadowViews
-        std::vector<uint8_t> keepCached(m_cachedSlots.size(), 0u);
-        std::vector<uint8_t> cachedSelectedActive(m_cachedSlots.size(), 0u);
-        struct SelectedCaster {
-            uint32_t lightIdx;
-            uint32_t viewCount;
-            float camDist;
-            float distFade;
-            int32_t cachedIdx;
-            bool fadingOut;
-        };
-        std::vector<SelectedCaster> selected;
-        selected.reserve(candidates.size() + m_cachedSlots.size());
-        uint32_t reservedViews = 0u;
-        for (const ShadowCandidate& c : candidates) {
-            if (reservedViews + c.viewCount > maxViews) {
-                continue;
-            }
-            selected.push_back(SelectedCaster{ c.lightIdx, c.viewCount, c.camDist, c.distFade, c.cachedIdx, false });
-            reservedViews += c.viewCount;
-            if (c.cachedIdx >= 0 && m_cachedSlots[static_cast<size_t>(c.cachedIdx)].viewCount == c.viewCount) {
-                keepCached[static_cast<size_t>(c.cachedIdx)] = 1u;
-                cachedSelectedActive[static_cast<size_t>(c.cachedIdx)] = 1u;
-            }
-        }
-
-        // Smooth fade-out: keep recently dropped cached casters alive while ramping shadowWeight -> 0
-        // (eliminates instant 1-frame pops when crossing budget or distance thresholds).
-        for (size_t ci = 0; ci < m_cachedSlots.size(); ++ci) {
-            if (keepCached[ci]) {
-                continue;
-            }
-            const CachedShadowSlot& prev = m_cachedSlots[ci];
-            const float nextWeight = prev.shadowWeight - rampStep;
-            if (isInitialShadowFrame || nextWeight <= 0.001f || reservedViews + prev.viewCount > maxViews) {
-                continue;
-            }
-            uint32_t matchedLightIdx = UINT32_MAX;
-            for (uint32_t li = 0; li < m_activeLightCount; ++li) {
-                if (frameLights[li].stableId == prev.stableId && frameLights[li].castShadows && frameLights[li].intensity > 0.0f) {
-                    matchedLightIdx = li;
-                    break;
-                }
-            }
-            if (matchedLightIdx == UINT32_MAX) {
-                continue;
-            }
-            const CpuLocalLight& l = frameLights[matchedLightIdx];
-            const float dx = l.position.x - camPos.x;
-            const float dy = l.position.y - camPos.y;
-            const float dz = l.position.z - camPos.z;
-            const float camDist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            const float cullRadius = (l.type == LocalLightType::Area)
-                ? (l.range + std::sqrt(l.halfWidth * l.halfWidth + l.halfHeight * l.halfHeight))
-                : l.range;
-            const float surfaceDist = std::max(0.0f, camDist - cullRadius * 0.5f);
-            const float distFade = l.dynamic ? 1.0f : std::max(ComputeLocalShadowDistanceFade(localTier, surfaceDist), 0.25f);
-            keepCached[ci] = 1u;
-            reservedViews += prev.viewCount;
-            selected.push_back(SelectedCaster{ matchedLightIdx, prev.viewCount, camDist, distFade, static_cast<int32_t>(ci), true });
-        }
-
-        // Release dropped cached slots before allocating newly promoted casters
-        std::vector<CachedShadowSlot> nextCached;
-        nextCached.reserve(selected.size());
-        for (size_t ci = 0; ci < m_cachedSlots.size(); ++ci) {
-            if (!keepCached[ci]) {
-                FreeViewSlots(m_cachedSlots[ci].viewOffset, m_cachedSlots[ci].viewCount);
-                FreePageTableSlots(m_cachedSlots[ci].pageTableOffset, m_cachedSlots[ci].pageTableCount);
-            }
-        }
-
-        uint32_t highestUsedView = 0u;
-
-        // Assign budget-safe virtual resolution with hysteresis on BOTH distance thresholds AND budget caps
-        // so equal-distance lights never ping-pong 1024 <-> 512 every frame and thrash the page pool.
-        std::vector<uint32_t> targetVirtualSizes(selected.size(), 128u);
-        uint32_t used1024Views = 0u;
-        uint32_t used512Views = 0u;
-        uint32_t used256Views = 0u;
-
-        // Pass A: keep retained lights at their previous virtualSize when hysteresis and tier caps allow it.
-        for (size_t si = 0; si < selected.size(); ++si) {
-            const SelectedCaster& s = selected[si];
-            if (s.fadingOut) {
-                targetVirtualSizes[si] = m_cachedSlots[static_cast<size_t>(s.cachedIdx)].virtualSize;
-                if (targetVirtualSizes[si] >= 1024u) used1024Views += s.viewCount;
-                else if (targetVirtualSizes[si] == 512u) used512Views += s.viewCount;
-                else if (targetVirtualSizes[si] == 256u) used256Views += s.viewCount;
-                continue;
-            }
-            const bool isRetained = (s.cachedIdx >= 0 && keepCached[static_cast<size_t>(s.cachedIdx)]);
-            if (!isRetained) {
-                continue;
-            }
-            const CpuLocalLight& l = frameLights[s.lightIdx];
-            const uint32_t prevSize = m_cachedSlots[static_cast<size_t>(s.cachedIdx)].virtualSize;
-            uint32_t desired = l.dynamic
-                ? std::min(1024u, (localTier.tier1024Dist > 0.0f) ? 1024u : ((localTier.tier512Dist > 0.0f) ? 512u : 256u))
-                : SelectLocalShadowVirtualSize(localTier, s.camDist, l.range, prevSize);
-            if (desired >= 1024u && prevSize >= 1024u && used1024Views + s.viewCount <= localTier.max1024Views) {
-                used1024Views += s.viewCount;
-                targetVirtualSizes[si] = 1024u;
-            } else if (desired >= 512u && prevSize >= 512u && used512Views + s.viewCount <= localTier.max512Views) {
-                used512Views += s.viewCount;
-                targetVirtualSizes[si] = 512u;
-            } else if (desired >= 256u && prevSize >= 256u && used256Views + s.viewCount <= localTier.max256Views) {
-                used256Views += s.viewCount;
-                targetVirtualSizes[si] = 256u;
-            } else {
-                targetVirtualSizes[si] = 128u;
-            }
-        }
-
-        // Pass B: promote new or upgraded lights into any remaining 1024 / 512 / 256 headroom.
-        for (size_t si = 0; si < selected.size(); ++si) {
-            const SelectedCaster& s = selected[si];
-            if (s.fadingOut) {
-                continue;
-            }
-            const bool isRetained = (s.cachedIdx >= 0 && keepCached[static_cast<size_t>(s.cachedIdx)]);
-            const CpuLocalLight& l = frameLights[s.lightIdx];
-            const uint32_t prevSize = isRetained ? m_cachedSlots[static_cast<size_t>(s.cachedIdx)].virtualSize : 0u;
-            uint32_t desired = l.dynamic
-                ? std::min(1024u, (localTier.tier1024Dist > 0.0f) ? 1024u : ((localTier.tier512Dist > 0.0f) ? 512u : 256u))
-                : SelectLocalShadowVirtualSize(localTier, s.camDist, l.range, prevSize);
-            if (isRetained && targetVirtualSizes[si] >= desired) {
-                continue;
-            }
-            if (desired >= 1024u) {
-                if (used1024Views + s.viewCount <= localTier.max1024Views) {
-                    used1024Views += s.viewCount;
-                } else {
-                    desired = 512u;
-                }
-            }
-            if (desired == 512u && (!isRetained || targetVirtualSizes[si] < 512u)) {
-                if (used512Views + s.viewCount <= localTier.max512Views) {
-                    used512Views += s.viewCount;
-                } else {
-                    desired = 256u;
-                }
-            }
-            if (desired == 256u && (!isRetained || targetVirtualSizes[si] < 256u)) {
-                if (used256Views + s.viewCount <= localTier.max256Views) {
-                    used256Views += s.viewCount;
-                } else {
-                    desired = 128u;
-                }
-            }
-            targetVirtualSizes[si] = std::max(targetVirtualSizes[si], desired);
-        }
-
-        // Pass 0: retained cached casters (keep slot & pageTableOffset stable when virtualSize unchanged)
-        // Pass 1: newly promoted casters (allocate free view slot + compact pageTable slice)
-        for (int pass = 0; pass < 2; ++pass) {
-            for (size_t si = 0; si < selected.size(); ++si) {
-                const SelectedCaster& s = selected[si];
-                const bool isRetained = (s.cachedIdx >= 0 && keepCached[static_cast<size_t>(s.cachedIdx)]);
-                if ((pass == 0 && !isRetained) || (pass == 1 && isRetained)) {
-                    continue;
-                }
-                const CpuLocalLight& l = frameLights[s.lightIdx];
-                uint32_t viewOffset = UINT32_MAX;
-                uint32_t pageTableOffset = UINT32_MAX;
-                uint32_t prevVirtualSize = 0u;
-                float shadowWeight = (isInitialShadowFrame || l.dynamic) ? 1.0f : rampStep;
-                bool needsInvalidate = true;
-                uint32_t virtualSize = targetVirtualSizes[si];
-                uint32_t pageTableCount = ComputePageTableCountForLight(l.type, virtualSize);
-
-                if (isRetained) {
-                    const CachedShadowSlot& prev = m_cachedSlots[static_cast<size_t>(s.cachedIdx)];
-                    viewOffset = prev.viewOffset;
-                    prevVirtualSize = prev.virtualSize;
-                    if (s.fadingOut) {
-                        shadowWeight = std::max(0.0f, prev.shadowWeight - rampStep);
-                    } else {
-                        shadowWeight = std::min(1.0f, prev.shadowWeight + rampStep);
-                    }
-                    if (prev.virtualSize == virtualSize && prev.pageTableCount == pageTableCount) {
-                        pageTableOffset = prev.pageTableOffset;
-                    } else {
-                        // Reallocate compact page-table slice when virtual resolution changes; fall back to 128px if table is full.
-                        FreePageTableSlots(prev.pageTableOffset, prev.pageTableCount);
-                        pageTableOffset = AllocateContiguousPageTableSlots(pageTableCount);
-                        if (pageTableOffset == UINT32_MAX && virtualSize > 128u) {
-                            virtualSize = 128u;
-                            pageTableCount = ComputePageTableCountForLight(l.type, virtualSize);
-                            pageTableOffset = AllocateContiguousPageTableSlots(pageTableCount);
-                        }
-                        if (pageTableOffset == UINT32_MAX) {
-                            FreeViewSlots(viewOffset, s.viewCount);
-                            continue;
-                        }
-                    }
-                    needsInvalidate = LightMovedOrChanged(l, prev.range, prev.position, prev.direction, prevVirtualSize, virtualSize);
-                } else {
-                    viewOffset = AllocateContiguousViewSlots(s.viewCount, maxViews);
-                    if (viewOffset == UINT32_MAX) {
-                        continue;
-                    }
-                    pageTableOffset = AllocateContiguousPageTableSlots(pageTableCount);
-                    if (pageTableOffset == UINT32_MAX && virtualSize > 128u) {
-                        virtualSize = 128u;
-                        pageTableCount = ComputePageTableCountForLight(l.type, virtualSize);
-                        pageTableOffset = AllocateContiguousPageTableSlots(pageTableCount);
-                    }
-                    if (pageTableOffset == UINT32_MAX) {
-                        FreeViewSlots(viewOffset, s.viewCount);
-                        continue;
-                    }
-                    needsInvalidate = true;
-                }
-
-                uint32_t baseFlags = needsInvalidate ? kLocalViewFlagInvalidate : 0u;
-                // Prioritize coarse 128px base shadows AND hero 1024px near shadows so neither starves under pressure.
-                if (virtualSize <= 128u || virtualSize >= 1024u || l.dynamic) {
-                    baseFlags |= kLocalViewFlagHighPriority;
-                }
-                if (l.type == LocalLightType::Point) {
-                    std::array<EternaLocalShadowView, 6> cubeViews{};
-                    BuildPointCubeShadowViews(l, s.lightIdx, baseFlags, cubeViews, virtualSize, pageTableOffset);
-                    for (uint32_t f = 0; f < 6u; ++f) {
-                        gpuViews[viewOffset + f] = cubeViews[f];
-                    }
-                } else if (l.type == LocalLightType::Spot) {
-                    gpuViews[viewOffset] = BuildSpotShadowView(l, s.lightIdx, baseFlags, virtualSize, pageTableOffset);
-                } else {
-                    gpuViews[viewOffset] = BuildAreaShadowView(l, s.lightIdx, baseFlags, virtualSize, pageTableOffset);
-                }
-
-                const float finalStrength = std::clamp(s.distFade * shadowWeight, 0.0f, 1.0f);
-                gpuLights[s.lightIdx].typeAndFlags |= kLightFlagCastShadows;
-                gpuLights[s.lightIdx].shadowViewOffset = viewOffset;
-                gpuLights[s.lightIdx].shadowStrength = finalStrength;
-
-                nextCached.push_back(CachedShadowSlot{
-                    .stableId = l.stableId,
-                    .viewOffset = viewOffset,
-                    .viewCount = s.viewCount,
-                    .pageTableOffset = pageTableOffset,
-                    .pageTableCount = pageTableCount,
-                    .virtualSize = virtualSize,
-                    .shadowWeight = shadowWeight,
-                    .position = l.position,
-                    .direction = l.direction,
-                    .range = l.range,
-                    .dynamic = l.dynamic,
-                    .lastSeenFrame = m_frameCounter,
-                });
-                highestUsedView = std::max(highestUsedView, viewOffset + s.viewCount);
-                ++m_stats.activeShadowLights;
-                m_stats.activeShadowViews += s.viewCount;
-                if (virtualSize >= 1024u) m_stats.views1024 += s.viewCount;
-                else if (virtualSize >= 512u) m_stats.views512 += s.viewCount;
-                else if (virtualSize >= 256u) m_stats.views256 += s.viewCount;
-                else m_stats.views128 += s.viewCount;
-            }
-        }
-        m_cachedSlots = std::move(nextCached);
-        m_activeViewCount = highestUsedView;
-    } else if (!enableShadows && !m_cachedSlots.empty()) {
-        m_cachedSlots.clear();
-        std::fill(m_slotUsed.begin(), m_slotUsed.end(), 0u);
-        std::fill(m_pageTableUsed.begin(), m_pageTableUsed.end(), 0u);
-        outInvalidateAllLocal = true;
-    }
+    LocalShadowAssignConstants assignCb{};
+    assignCb.frustumPlanes = camPlanes;
+    assignCb.camPos = camPos;
+    assignCb.deltaSeconds = deltaSeconds;
+    assignCb.camFwd = camFwd;
+    assignCb.localLightCount = m_activeLightCount;
+    assignCb.enableShadows = (enableShadows && m_activeLightCount > 0u && maxViews > 0u) ? 1u : 0u;
+    assignCb.invalidateAll = (isInitialShadowFrame || outInvalidateAllLocal) ? 1u : 0u;
+    assignCb.maxShadowViews = maxViews;
+    assignCb.max1024Views = localTier.max1024Views;
+    assignCb.max512Views = localTier.max512Views;
+    assignCb.max256Views = localTier.max256Views;
+    assignCb.maxShadowDistance = localTier.maxShadowDistance;
+    assignCb.fadeStartRatio = localTier.fadeStartRatio;
+    assignCb.tier1024Dist = localTier.tier1024Dist;
+    assignCb.tier512Dist = localTier.tier512Dist;
+    assignCb.tier256Dist = localTier.tier256Dist;
+    assignCb.frameIndex = static_cast<uint32_t>(m_frameCounter);
+    assignCb.lruCooldownFrames = 180u;
+    assignCb.frustumPadScale = 1.45f;
+    assignCb.frustumPadAdd = 5.0f;
+    std::memcpy(m_assignCbMapped[slot], &assignCb, sizeof(assignCb));
 
     std::memcpy(m_lightsMapped[slot], gpuLights.data(), sizeof(GpuLocalLight) * std::max(1u, m_activeLightCount));
     std::memcpy(m_lightBoundsMapped[slot], gpuLightBounds.data(), sizeof(DirectX::XMFLOAT4) * std::max(1u, m_activeLightCount));
-    std::memcpy(m_shadowViewsMapped[slot], gpuViews.data(), sizeof(EternaLocalShadowView) * kMaxLocalShadowViews);
 
     DirectX::XMFLOAT4X4 viewMat{}, projMat{};
     DirectX::XMStoreFloat4x4(&viewMat, camera.GetViewMatrix());
@@ -1200,7 +1120,7 @@ void LocalLightSystem::ExecuteClusterCull(
     }
 
     // Copy per-frame UPLOAD staging buffers into DEFAULT-heap VRAM buffers (zero PCIe reads on non-ReBAR GPUs!).
-    const D3D12_BUFFER_BARRIER preCopyBarriers[4]{
+    const D3D12_BUFFER_BARRIER preCopyBarriers[3]{
         {
             .SyncBefore = m_lightsGpuSync,
             .SyncAfter = D3D12_BARRIER_SYNC_COPY,
@@ -1220,15 +1140,6 @@ void LocalLightSystem::ExecuteClusterCull(
             .Size = UINT64_MAX,
         },
         {
-            .SyncBefore = m_shadowViewsGpuSync,
-            .SyncAfter = D3D12_BARRIER_SYNC_COPY,
-            .AccessBefore = m_shadowViewsGpuAccess,
-            .AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST,
-            .pResource = m_shadowViewsGpuAlloc->GetResource(),
-            .Offset = 0,
-            .Size = UINT64_MAX,
-        },
-        {
             .SyncBefore = m_clusterMasksSync,
             .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             .AccessBefore = m_clusterMasksAccess,
@@ -1240,7 +1151,7 @@ void LocalLightSystem::ExecuteClusterCull(
     };
     const D3D12_BARRIER_GROUP preCopyGroup{
         .Type = D3D12_BARRIER_TYPE_BUFFER,
-        .NumBarriers = 4,
+        .NumBarriers = 3,
         .pBufferBarriers = preCopyBarriers,
     };
     commandList->Barrier(1, &preCopyGroup);
@@ -1255,20 +1166,42 @@ void LocalLightSystem::ExecuteClusterCull(
             m_lightBoundsAlloc[m_currentFrameSlot]->GetResource(), 0,
             static_cast<UINT64>(m_activeLightCount) * sizeof(DirectX::XMFLOAT4));
     }
-    if (m_activeViewCount > 0u) {
-        commandList->CopyBufferRegion(
-            m_shadowViewsGpuAlloc->GetResource(), 0,
-            m_shadowViewsAlloc[m_currentFrameSlot]->GetResource(), 0,
-            static_cast<UINT64>(m_activeViewCount) * sizeof(EternaLocalShadowView));
-    }
 
-    const D3D12_BUFFER_BARRIER postCopyBarriers[3]{
+    // 100% GPU-driven local shadow slot/page-table assignment + EternaLocalShadowView generation.
+    const D3D12_BUFFER_BARRIER preAssignBarriers[5]{
         {
             .SyncBefore = D3D12_BARRIER_SYNC_COPY,
-            .SyncAfter = D3D12_BARRIER_SYNC_ALL_SHADING,
+            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             .AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST,
-            .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             .pResource = m_lightsGpuAlloc->GetResource(),
+            .Offset = 0,
+            .Size = UINT64_MAX,
+        },
+        {
+            .SyncBefore = m_shadowViewsGpuSync,
+            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .AccessBefore = m_shadowViewsGpuAccess,
+            .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .pResource = m_shadowViewsGpuAlloc->GetResource(),
+            .Offset = 0,
+            .Size = UINT64_MAX,
+        },
+        {
+            .SyncBefore = m_shadowCacheGpuSync,
+            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .AccessBefore = m_shadowCacheGpuAccess,
+            .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .pResource = m_shadowCacheGpuAlloc->GetResource(),
+            .Offset = 0,
+            .Size = UINT64_MAX,
+        },
+        {
+            .SyncBefore = m_assignStatsGpuSync,
+            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .AccessBefore = m_assignStatsGpuAccess,
+            .AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .pResource = m_assignStatsGpuAlloc->GetResource(),
             .Offset = 0,
             .Size = UINT64_MAX,
         },
@@ -1281,28 +1214,81 @@ void LocalLightSystem::ExecuteClusterCull(
             .Offset = 0,
             .Size = UINT64_MAX,
         },
+    };
+    const D3D12_BARRIER_GROUP preAssignGroup{
+        .Type = D3D12_BARRIER_TYPE_BUFFER,
+        .NumBarriers = 5,
+        .pBufferBarriers = preAssignBarriers,
+    };
+    commandList->Barrier(1, &preAssignGroup);
+    m_shadowCacheGpuSync = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    m_shadowCacheGpuAccess = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+
+    const uint32_t assignRc[16]{
+        m_assignCbvIndices[m_currentFrameSlot],
+        m_lightsGpuUavIndex,
+        m_shadowViewsGpuUavIndex,
+        m_shadowCacheGpuUavIndex,
+        m_assignStatsGpuUavIndex,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    };
+    commandList->SetComputeRootSignature(rootSignature);
+    commandList->SetPipelineState(m_shadowAssignPso.Get());
+    commandList->SetComputeRoot32BitConstants(0, 16, assignRc, 0);
+    commandList->Dispatch(1, 1, 1);
+
+    const D3D12_BUFFER_BARRIER postAssignBarriers[3]{
         {
-            .SyncBefore = D3D12_BARRIER_SYNC_COPY,
+            .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             .SyncAfter = D3D12_BARRIER_SYNC_ALL_SHADING,
-            .AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST,
+            .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            .pResource = m_lightsGpuAlloc->GetResource(),
+            .Offset = 0,
+            .Size = UINT64_MAX,
+        },
+        {
+            .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .SyncAfter = D3D12_BARRIER_SYNC_ALL_SHADING,
+            .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             .pResource = m_shadowViewsGpuAlloc->GetResource(),
             .Offset = 0,
             .Size = UINT64_MAX,
         },
+        {
+            .SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .SyncAfter = D3D12_BARRIER_SYNC_COPY,
+            .AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            .AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            .pResource = m_assignStatsGpuAlloc->GetResource(),
+            .Offset = 0,
+            .Size = UINT64_MAX,
+        },
     };
-    const D3D12_BARRIER_GROUP postCopyGroup{
+    const D3D12_BARRIER_GROUP postAssignGroup{
         .Type = D3D12_BARRIER_TYPE_BUFFER,
         .NumBarriers = 3,
-        .pBufferBarriers = postCopyBarriers,
+        .pBufferBarriers = postAssignBarriers,
     };
-    commandList->Barrier(1, &postCopyGroup);
+    commandList->Barrier(1, &postAssignGroup);
+
+    commandList->CopyBufferRegion(
+        m_assignStatsReadbackAlloc->GetResource(),
+        static_cast<UINT64>(m_currentFrameSlot) * kAssignStatsUintCount * sizeof(uint32_t),
+        m_assignStatsGpuAlloc->GetResource(),
+        0,
+        kAssignStatsUintCount * sizeof(uint32_t));
+    m_assignStatsValid[m_currentFrameSlot] = true;
+
     m_lightsGpuSync = D3D12_BARRIER_SYNC_ALL_SHADING;
     m_lightsGpuAccess = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
     m_lightBoundsGpuSync = D3D12_BARRIER_SYNC_ALL_SHADING;
     m_lightBoundsGpuAccess = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
     m_shadowViewsGpuSync = D3D12_BARRIER_SYNC_ALL_SHADING;
     m_shadowViewsGpuAccess = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+    m_assignStatsGpuSync = D3D12_BARRIER_SYNC_COPY;
+    m_assignStatsGpuAccess = D3D12_BARRIER_ACCESS_COPY_SOURCE;
 
     const LocalLightCullRootConstants rc{
         .cullCbvIndex = m_cullCbvIndices[m_currentFrameSlot],

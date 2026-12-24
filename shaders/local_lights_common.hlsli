@@ -324,14 +324,19 @@ float EvaluateLocalShadow(
     const bool isArea = (lType == LOCAL_LIGHT_TYPE_AREA);
     const int viewVirtualSize = int(max(128u, view.virtualSize));
 
-    // Restrained geometric normal offset (vanishes at head-on angles; capped so 128px/256px views never peter-pan!).
+    // Restrained geometric normal offset + proper slope-scale bias (eliminates grazing-angle flashlight stripes
+    // while keeping tight head-on contact shadows with zero peter-panning).
     float3 biasedPos = worldPos;
     float approxTexelWorld = 0.01f;
+    float slopeFactor = 0.0f;
     if (lType == LOCAL_LIGHT_TYPE_POINT) {
         const float3 toRecvUnbiased = worldPos - light.position;
-        const float distApprox = max(length(toRecvUnbiased), view.lightForwardAndNear.w);
+        const float distSqApprox = max(dot(toRecvUnbiased, toRecvUnbiased), 1e-6f);
+        const float invDistApprox = rsqrt(distSqApprox);
+        const float distApprox = max(distSqApprox * invDistApprox, view.lightForwardAndNear.w);
+        slopeFactor = 1.0f - saturate(dot(geoNormal, -toRecvUnbiased * invDistApprox));
         approxTexelWorld = (2.0f * distApprox) / max(view.lightRightAndCotHalfFov.w * float(viewVirtualSize), 1e-4f);
-        const float normalBiasWorld = min(approxTexelWorld * (0.20f + 1.05f * sinTheta), 0.06f);
+        const float normalBiasWorld = min(approxTexelWorld * (0.25f + 1.05f * sinTheta + 0.85f * slopeFactor), 0.06f);
         biasedPos = worldPos + geoNormal * normalBiasWorld;
         // Select cube face from BIASED position so sample is guaranteed inside the 94-deg guard band (0 seam leaks!).
         const uint face = SelectPointCubeFace(biasedPos - light.position);
@@ -348,9 +353,11 @@ float EvaluateLocalShadow(
         if (zViewApprox <= view.lightForwardAndNear.w || zViewApprox >= view.lightPosAndRange.w) {
             return 1.0f;
         }
+        const float invDistApprox = rsqrt(max(dot(toRecv, toRecv), 1e-6f));
+        slopeFactor = 1.0f - saturate(dot(geoNormal, -toRecv * invDistApprox));
         approxTexelWorld = (2.0f * zViewApprox) / max(view.lightRightAndCotHalfFov.w * float(viewVirtualSize), 1e-4f);
         const float maxNormalBias = isArea ? 0.08f : 0.06f;
-        const float normalBiasWorld = min(approxTexelWorld * (0.20f + 1.05f * sinTheta), maxNormalBias);
+        const float normalBiasWorld = min(approxTexelWorld * (0.25f + 1.05f * sinTheta + 1.15f * slopeFactor), maxNormalBias);
         biasedPos = worldPos + geoNormal * normalBiasWorld;
     }
 
@@ -399,7 +406,7 @@ float EvaluateLocalShadow(
 
     // Exact analytical Reverse-Z perspective depth bias using zBiased (dz_ndc/dz_view = depthB / zBiased^2).
     const float texelWorld = (2.0f * zBiased) / max(view.lightRightAndCotHalfFov.w * float(viewVirtualSize), 1e-4f);
-    const float biasWorld = clamp(texelWorld * (0.30f + 0.35f * sinTheta), 0.0015f, 0.05f);
+    const float biasWorld = clamp(texelWorld * (0.35f + 0.35f * sinTheta + 1.25f * slopeFactor), 0.002f, 0.06f);
     const float biasNdc = biasWorld * (view.depthB / max(zBiased * zBiased, 1e-4f));
     const float receiverDepth = saturate(ndc.z + biasNdc);
 

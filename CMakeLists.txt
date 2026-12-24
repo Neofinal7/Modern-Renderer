@@ -216,6 +216,7 @@ add_executable(ModernRenderer WIN32
     shaders/eterna_shadow_cull.hlsl
     shaders/eterna_shadow_raster.hlsl
     shaders/local_light_cull.hlsl
+    shaders/local_shadow_assign.hlsl
 )
 
 target_compile_features(ModernRenderer PRIVATE cxx_std_20)
@@ -283,6 +284,7 @@ set_source_files_properties(shaders/eterna_shadow_pages.hlsl PROPERTIES VS_TOOL_
 set_source_files_properties(shaders/eterna_shadow_cull.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/eterna_shadow_raster.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/local_light_cull.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/local_shadow_assign.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 
 set(SCENE_CONSTANTS_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene_constants.hlsli")
 set(ATMOSPHERE_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/atmosphere_common.hlsli")
@@ -310,6 +312,7 @@ set(ETERNA_SHADOW_PAGES_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/etern
 set(ETERNA_SHADOW_CULL_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_shadow_cull.hlsl")
 set(ETERNA_SHADOW_RASTER_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_shadow_raster.hlsl")
 set(LOCAL_LIGHT_CULL_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/local_light_cull.hlsl")
+set(LOCAL_SHADOW_ASSIGN_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/local_shadow_assign.hlsl")
 set(SHADER_STAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>")
 set(MESHLET_AS_DXIL "${SHADER_STAGE_DIR}/meshlet.as.dxil")
 set(MESHLET_MS_DXIL "${SHADER_STAGE_DIR}/meshlet.ms.dxil")
@@ -390,6 +393,7 @@ set(ETERNA_SHADOW_LOCAL_RASTER_PS_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_local_
 set(ETERNA_SHADOW_LOCAL_RASTER_MASK_MS_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_local_raster_mask.ms.dxil")
 set(ETERNA_SHADOW_LOCAL_RASTER_MASK_PS_DXIL "${SHADER_STAGE_DIR}/eterna_shadow_local_raster_mask.ps.dxil")
 set(LOCAL_LIGHT_CULL_DXIL "${SHADER_STAGE_DIR}/local_light_cull.cs.dxil")
+set(LOCAL_SHADOW_ASSIGN_DXIL "${SHADER_STAGE_DIR}/local_shadow_assign.cs.dxil")
 set(TRANSMITTANCE_LUT_CS_DXIL "${SHADER_STAGE_DIR}/transmittance_lut.cs.dxil")
 set(DEBUG_OVERLAY_CS_DXIL "${SHADER_STAGE_DIR}/debug_overlay.cs.dxil")
 
@@ -624,6 +628,7 @@ add_eterna_poly_shader(ETERNA_SHADOW_LOCAL_RASTER_PS_DXIL     ps_6_9 EternaShado
 add_eterna_poly_shader(ETERNA_SHADOW_LOCAL_RASTER_MASK_MS_DXIL ms_6_9 EternaShadowLocalRasterMS     "${ETERNA_SHADOW_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
 add_eterna_poly_shader(ETERNA_SHADOW_LOCAL_RASTER_MASK_PS_DXIL ps_6_9 EternaShadowLocalRasterPS     "${ETERNA_SHADOW_RASTER_SHADER_SOURCE}" -DALPHA_MASK=1)
 add_eterna_poly_shader(LOCAL_LIGHT_CULL_DXIL                  cs_6_9 LocalLightCullCS               "${LOCAL_LIGHT_CULL_SHADER_SOURCE}")
+add_eterna_poly_shader(LOCAL_SHADOW_ASSIGN_DXIL               cs_6_9 LocalShadowAssignCS            "${LOCAL_SHADOW_ASSIGN_SHADER_SOURCE}")
 
 add_custom_target(CompileShaders ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ModernRenderer>/shaders"
@@ -707,6 +712,7 @@ add_custom_target(CompileShaders ALL
         "${ETERNA_SHADOW_LOCAL_RASTER_MASK_MS_DXIL}"
         "${ETERNA_SHADOW_LOCAL_RASTER_MASK_PS_DXIL}"
         "${LOCAL_LIGHT_CULL_DXIL}"
+        "${LOCAL_SHADOW_ASSIGN_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}"
         "${DEBUG_OVERLAY_CS_DXIL}"
         "$<TARGET_FILE_DIR:ModernRenderer>/shaders/"
@@ -733,6 +739,7 @@ add_custom_target(CompileShaders ALL
         "${ETERNA_SHADOW_LOCAL_BUILD_INDIRECT_DXIL}" "${ETERNA_SHADOW_LOCAL_RASTER_MS_DXIL}" "${ETERNA_SHADOW_LOCAL_RASTER_PS_DXIL}"
         "${ETERNA_SHADOW_LOCAL_RASTER_MASK_MS_DXIL}" "${ETERNA_SHADOW_LOCAL_RASTER_MASK_PS_DXIL}"
         "${LOCAL_LIGHT_CULL_DXIL}"
+        "${LOCAL_SHADOW_ASSIGN_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}" "${DEBUG_OVERLAY_CS_DXIL}"
     COMMENT "Staging compiled SM 6.9 shaders to $<TARGET_FILE_DIR:ModernRenderer>/shaders/"
 )

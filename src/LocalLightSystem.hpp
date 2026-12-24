@@ -597,12 +597,14 @@ private:
     void FreePageTableSlots(uint32_t offset, uint32_t count);
 
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_clusterCullPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_shadowAssignPso;
 
     // Per-frame UPLOAD staging buffers + single DEFAULT-heap VRAM buffers read by GPU shaders (zero PCIe reads on non-ReBAR GPUs!)
     std::array<Microsoft::WRL::ComPtr<D3D12MA::Allocation>, kFrameCount> m_lightsAlloc{};
     std::array<uint8_t*, kFrameCount> m_lightsMapped{};
     Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_lightsGpuAlloc;
     uint32_t m_lightsGpuSrvIndex = UINT32_MAX;
+    uint32_t m_lightsGpuUavIndex = UINT32_MAX;
     D3D12_BARRIER_SYNC m_lightsGpuSync = D3D12_BARRIER_SYNC_NONE;
     D3D12_BARRIER_ACCESS m_lightsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
 
@@ -617,8 +619,27 @@ private:
     std::array<uint8_t*, kFrameCount> m_shadowViewsMapped{};
     Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_shadowViewsGpuAlloc;
     uint32_t m_shadowViewsGpuSrvIndex = UINT32_MAX;
+    uint32_t m_shadowViewsGpuUavIndex = UINT32_MAX;
     D3D12_BARRIER_SYNC m_shadowViewsGpuSync = D3D12_BARRIER_SYNC_NONE;
     D3D12_BARRIER_ACCESS m_shadowViewsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
+
+    Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_shadowCacheGpuAlloc;
+    uint32_t m_shadowCacheGpuUavIndex = UINT32_MAX;
+    D3D12_BARRIER_SYNC m_shadowCacheGpuSync = D3D12_BARRIER_SYNC_NONE;
+    D3D12_BARRIER_ACCESS m_shadowCacheGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
+
+    Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_assignStatsGpuAlloc;
+    uint32_t m_assignStatsGpuUavIndex = UINT32_MAX;
+    D3D12_BARRIER_SYNC m_assignStatsGpuSync = D3D12_BARRIER_SYNC_NONE;
+    D3D12_BARRIER_ACCESS m_assignStatsGpuAccess = D3D12_BARRIER_ACCESS_NO_ACCESS;
+
+    Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_assignStatsReadbackAlloc;
+    uint8_t* m_assignStatsReadbackMapped = nullptr;
+    std::array<bool, kFrameCount> m_assignStatsValid{};
+
+    std::array<Microsoft::WRL::ComPtr<D3D12MA::Allocation>, kFrameCount> m_assignCbAlloc{};
+    std::array<uint8_t*, kFrameCount> m_assignCbMapped{};
+    std::array<uint32_t, kFrameCount> m_assignCbvIndices{ UINT32_MAX, UINT32_MAX, UINT32_MAX };
 
     std::array<Microsoft::WRL::ComPtr<D3D12MA::Allocation>, kFrameCount> m_cullCbAlloc{};
     std::array<uint8_t*, kFrameCount> m_cullCbMapped{};

@@ -109,7 +109,7 @@ struct LocalShadowTierConfig {
         // Medium: up to 288 views (~48 point lights), 512->256->128, 4-tap rotated Vogel PCF, 320m reach
         { 288u,  320.0f, 0.86f, 3.0f, 3,  768u, kShadowFilterPcf4,       3u,  0.0f, 18.0f, 36.0f,  0u, 18u,  54u,    0u },
         // High: up to 432 views (~72 point lights), 1024/512/256/128, PCSS on 1024px hero views (PCF4 below), 480m reach
-        { 432u,  480.0f, 0.88f, 2.25f, 4, 1152u, kShadowFilterPcssHigh,  3u, 12.0f, 28.0f, 52.0f, 12u, 24u,  72u, 1024u },
+        { 432u,  480.0f, 0.88f, 2.25f, 4, 1152u, kShadowFilterPcssHigh,  2u, 12.0f, 28.0f, 52.0f, 12u, 24u,  72u, 1024u },
         // Ultra: up to 528 views (~88 point lights), 1024/512/256/128, PCSS on >=512px views, 700m reach
         { 528u,  700.0f, 0.90f, 1.5f, 5, 1344u, kShadowFilterPcssHigh,   2u, 16.0f, 34.0f, 64.0f, 18u, 36u,  96u,  512u },
         // Eterna: up to 576 views (all 96 Bistro point lights!), 1024/512/256/128, full PCSS on >=256px views, 1024m reach
