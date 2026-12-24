@@ -43,7 +43,12 @@ void PerfBenchmark::Configure(bool enabled, uint32_t warmupFrames) noexcept {
     m_sumVisRasterMs = 0.0;
     m_sumHzbMs = 0.0;
     m_sumSwDsvMs = 0.0;
+    m_sumLocalLightCullMs = 0.0;
+    m_sumEternaShadowOnlyMs = 0.0;
     m_sumEternaShadowMs = 0.0;
+    m_sumVisGbufferMs = 0.0;
+    m_sumSunShadowMaskMs = 0.0;
+    m_sumDeferredLightMs = 0.0;
     m_sumVisShadeMs = 0.0;
     m_sumMeshletsMs = 0.0;
     m_sumSkyMs = 0.0;
@@ -76,7 +81,12 @@ void PerfBenchmark::RecordFrame(const GpuFrameTimings& gpuTimings, float cpuFram
     m_sumVisRasterMs += gpuTimings.visRasterMs;
     m_sumHzbMs += gpuTimings.hzbMs;
     m_sumSwDsvMs += gpuTimings.swDsvMs;
+    m_sumLocalLightCullMs += gpuTimings.localLightCullMs;
+    m_sumEternaShadowOnlyMs += gpuTimings.eternaShadowOnlyMs;
     m_sumEternaShadowMs += gpuTimings.eternaShadowMs;
+    m_sumVisGbufferMs += gpuTimings.visGbufferMs;
+    m_sumSunShadowMaskMs += gpuTimings.sunShadowMaskMs;
+    m_sumDeferredLightMs += gpuTimings.deferredLightMs;
     m_sumVisShadeMs += gpuTimings.visShadeMs;
     m_sumMeshletsMs += gpuTimings.meshletsMs;
     m_sumSkyMs += gpuTimings.skyMs;
@@ -200,8 +210,10 @@ void PerfBenchmark::PrintReport(const PerfSceneSummary& summary) const {
     std::fprintf(stdout, "  VisRaster:      %.4f ms\n", visRasterMs);
     std::fprintf(stdout, "  HZB Build:      %.4f ms\n", hzbMs);
     std::fprintf(stdout, "  SwDepth->DSV:   %.4f ms\n", swDsvMs);
-    std::fprintf(stdout, "  EternaShadow:   %.4f ms\n", eternaShadowMs);
-    std::fprintf(stdout, "  Opaque/Shade:   %.4f ms\n", visShadeMs);
+    std::fprintf(stdout, "  EternaShadow:   %.4f ms  (Cull: %.4f | ShadowMap: %.4f)\n",
+        eternaShadowMs, m_sumLocalLightCullMs * invN, m_sumEternaShadowOnlyMs * invN);
+    std::fprintf(stdout, "  Opaque/Shade:   %.4f ms  (Gbuf: %.4f | SunMask: %.4f | DefLight: %.4f)\n",
+        visShadeMs, m_sumVisGbufferMs * invN, m_sumSunShadowMaskMs * invN, m_sumDeferredLightMs * invN);
     std::fprintf(stdout, "  Geometry Total: %.4f ms\n", geomTotalMs);
     std::fprintf(stdout, "  Sky:            %.4f ms\n", skyMs);
     std::fprintf(stdout, "  AlphaBlend:     %.4f ms\n", alphaBlendMs);

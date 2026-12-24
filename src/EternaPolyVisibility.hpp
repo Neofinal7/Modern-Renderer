@@ -10,6 +10,7 @@
 
 class DepthBuffer;
 class Dx12Context;
+class GpuProfiler;
 class HdrPipeline;
 class EternaPolyCulling;
 class EternaPolyScene;
@@ -87,7 +88,8 @@ public:
         uint32_t sceneCbvIndex,
         bool enableSwRaster,
         uint32_t viewMode,
-        bool localShadowsEnabled = true);
+        bool localShadowsEnabled = true,
+        GpuProfiler* profiler = nullptr);
 
     // CLOD-culled forward AlphaBlend mesh shader pass over HdrTarget + DepthBuffer.
     void RenderAlphaBlend(

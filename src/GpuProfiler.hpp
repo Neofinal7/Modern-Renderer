@@ -17,7 +17,12 @@ struct GpuFrameTimings {
     double visRasterMs = 0.0;
     double hzbMs = 0.0;
     double swDsvMs = 0.0;
+    double localLightCullMs = 0.0;
+    double eternaShadowOnlyMs = 0.0;
     double eternaShadowMs = 0.0;
+    double visGbufferMs = 0.0;
+    double sunShadowMaskMs = 0.0;
+    double deferredLightMs = 0.0;
     double visShadeMs = 0.0;
     double meshletsMs = 0.0;
     double skyMs = 0.0;
@@ -48,7 +53,10 @@ public:
         SlotAfterRaster2,
         SlotAfterHzbFinal,
         SlotAfterSwDsv,
+        SlotAfterLocalLightCull,
         SlotAfterEternaShadow,
+        SlotAfterVisGbuffer,
+        SlotAfterSunShadowMask,
         SlotAfterOpaque,
         SlotAfterSky,
         SlotAfterAlphaBlend,

@@ -2,6 +2,7 @@
 
 #include "DepthBuffer.hpp"
 #include "Dx12Context.hpp"
+#include "GpuProfiler.hpp"
 #include "HdrPipeline.hpp"
 #include "EternaPolyCulling.hpp"
 #include "EternaPolyScene.hpp"
@@ -1042,7 +1043,8 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
     uint32_t sceneCbvIndex,
     bool enableSwRaster,
     uint32_t viewMode,
-    bool localShadowsEnabled) {
+    bool localShadowsEnabled,
+    GpuProfiler* profiler) {
     if (!m_initialized) {
         return;
     }
@@ -1084,6 +1086,9 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
         commandList->SetPipelineState(m_visGbufferPso.Get());
         commandList->SetComputeRoot32BitConstants(0, 16, &gbRc, 0);
         commandList->Dispatch(ComputeGroups8(m_width), ComputeGroups8(m_height), 1);
+        if (profiler) {
+            profiler->Timestamp(commandList, GpuProfiler::SlotAfterVisGbuffer);
+        }
 
         TransitionGbuffer(
             commandList,
@@ -1131,6 +1136,9 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
         commandList->SetPipelineState(m_sunShadowMaskPso.Get());
         commandList->SetComputeRoot32BitConstants(0, 16, sunMaskRc, 0);
         commandList->Dispatch(ComputeGroups8(m_width), ComputeGroups8(m_height), 1);
+        if (profiler) {
+            profiler->Timestamp(commandList, GpuProfiler::SlotAfterSunShadowMask);
+        }
 
         const D3D12_TEXTURE_BARRIER postMaskBarriers[2]{
             {

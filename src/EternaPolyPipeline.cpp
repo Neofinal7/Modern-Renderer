@@ -248,6 +248,7 @@ void EternaPolyPipeline::RenderVisibilityAndShade(
             hzbH,
             hzbMip);
     }
+    profiler.Timestamp(commandList, GpuProfiler::SlotAfterLocalLightCull);
 
     // 2. Unified EternaShadow Maps (partitioned sun clipmaps + local distance-tiered VSMs)
     const bool anyShadows = (options.sunShadowQuality != ShadowQuality::Off) ||
@@ -273,7 +274,8 @@ void EternaPolyPipeline::RenderVisibilityAndShade(
         sceneCbvIndex,
         options.enableSwRaster,
         options.viewMode,
-        localShadowsEnabled);
+        localShadowsEnabled,
+        &profiler);
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterOpaque);
 }
 

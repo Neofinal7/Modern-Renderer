@@ -78,7 +78,12 @@ private:
     double m_sumVisRasterMs = 0.0;
     double m_sumHzbMs = 0.0;
     double m_sumSwDsvMs = 0.0;
+    double m_sumLocalLightCullMs = 0.0;
+    double m_sumEternaShadowOnlyMs = 0.0;
     double m_sumEternaShadowMs = 0.0;
+    double m_sumVisGbufferMs = 0.0;
+    double m_sumSunShadowMaskMs = 0.0;
+    double m_sumDeferredLightMs = 0.0;
     double m_sumVisShadeMs = 0.0;
     double m_sumMeshletsMs = 0.0;
     double m_sumSkyMs = 0.0;

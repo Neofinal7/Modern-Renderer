@@ -288,7 +288,8 @@ float EvaluateLocalShadow(
     float3 worldPos,
     float3 geoNormal,
     float sinTheta,
-    float2 screenPx)
+    float2 screenPx,
+    float lightBrightness = 1.0f)
 {
 #if defined(LOCAL_SHADOWS_ENABLED) && (LOCAL_SHADOWS_ENABLED == 0)
     return 1.0f;
@@ -402,14 +403,19 @@ float EvaluateLocalShadow(
     const float biasNdc = biasWorld * (view.depthB / max(zBiased * zBiased, 1e-4f));
     const float receiverDepth = saturate(ndc.z + biasNdc);
 
-    // Resolution-adaptive filtering: full PCSS on 1024px/512px hero views, crisp 4-tap PCF on 256px, hw 2x2 PCF on 128px.
-    // Eliminates massive wasted ALU/bandwidth on distant low-res views while preserving soft continuous penumbras.
+    // Resolution- & contribution-adaptive filtering (never skips shadows -> zero light leaks!):
+    // full PCSS on bright 1024px/512px hero views, 4-tap PCF on medium/256px views,
+    // fast single hardware 2x2 PCF on AlphaBlend, dim lights, and 128px views.
     uint effFilter = filterMode;
-    if (viewVirtualSize <= 128) {
+#if defined(ALPHA_BLEND_LIT_ONLY) || defined(ALPHA_BLEND)
+    effFilter = ETERNA_SHADOW_FILTER_BILINEAR1;
+#else
+    if (viewVirtualSize <= 128 || lightBrightness < 0.003f) {
         effFilter = ETERNA_SHADOW_FILTER_BILINEAR1;
-    } else if (viewVirtualSize <= 256 && effFilter > ETERNA_SHADOW_FILTER_PCF4) {
+    } else if ((viewVirtualSize <= 256 || lightBrightness < 0.015f) && effFilter > ETERNA_SHADOW_FILTER_PCF4) {
         effFilter = ETERNA_SHADOW_FILTER_PCF4;
     }
+#endif
 
     float rawShadow = 1.0f;
     if (effFilter == ETERNA_SHADOW_FILTER_BILINEAR1) {
@@ -829,7 +835,8 @@ float3 EvaluateLocalLightWord(
         if (EvaluatePointOrSpotUnshadowed(
                 scene, light, delta, distSq, diffuseBaseInvPi, f0, f90, roughness, alpha,
                 energyCompensation, shadedNormal, geoNormal, viewDir, ndotv, unshadowed, sinTheta)) {
-            const float shadow = EvaluateLocalShadow(scene, light, worldPos, geoNormal, sinTheta, screenPx);
+            const float lightBrightness = max(unshadowed.r, max(unshadowed.g, unshadowed.b)) * scene.preExposure;
+            const float shadow = EvaluateLocalShadow(scene, light, worldPos, geoNormal, sinTheta, screenPx, lightBrightness);
             sum += unshadowed * shadow;
         }
     }
@@ -845,7 +852,8 @@ float3 EvaluateLocalLightWord(
         if (EvaluateRectAreaUnshadowed(
                 scene, light, kDAreaDiffuse, f0, f90, alpha,
                 energyCompensation, shadedNormal, geoNormal, worldPos, viewDir, ndotv, unshadowed, sinTheta)) {
-            const float shadow = EvaluateLocalShadow(scene, light, worldPos, geoNormal, sinTheta, screenPx);
+            const float lightBrightness = max(unshadowed.r, max(unshadowed.g, unshadowed.b)) * scene.preExposure;
+            const float shadow = EvaluateLocalShadow(scene, light, worldPos, geoNormal, sinTheta, screenPx, lightBrightness);
             sum += unshadowed * shadow;
         }
     }
