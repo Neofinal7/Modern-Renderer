@@ -17,6 +17,7 @@ enum class ViewMode : uint32_t {
     RasterizerMode,
     GroupResidency,
     EternaShadowDebug,
+    LocalLightTiles,
     Count
 };
 
@@ -34,6 +35,7 @@ enum class ViewMode : uint32_t {
     case static_cast<uint32_t>(ViewMode::RasterizerMode): return "HW vs SW vs AlphaMask";
     case static_cast<uint32_t>(ViewMode::GroupResidency): return "Group Residency";
     case static_cast<uint32_t>(ViewMode::EternaShadowDebug):       return "EternaShadow Pages & Clipmaps";
+    case static_cast<uint32_t>(ViewMode::LocalLightTiles):         return "Local Lights & Shadows";
     default:                                              return "Unknown";
     }
 }

@@ -132,12 +132,27 @@ void PerfBenchmark::PrintReport(const PerfSceneSummary& summary) const {
 
     if (summary.shadowsEnabled && summary.eternaShadowStatsValid) {
         std::fprintf(stdout,
-            "EternaShadow: ReqPages=%u | CachedHits=%u | DirtyPages=%u | ShadowClusters(Opaque:%u Mask:%u)\n",
+            "EternaShadow Sun: ReqPages=%u | CachedHits=%u | DirtyPages=%u | ShadowClusters(Opaque:%u Mask:%u)\n",
             summary.eternaShadowRequestedPages,
             summary.eternaShadowCachedHits,
-            summary.eternaShadowDirtyPages,
+            summary.eternaShadowSunDirtyPages,
             summary.eternaShadowOpaqueClusters,
             summary.eternaShadowMaskClusters);
+        std::fprintf(stdout,
+            "EternaShadow Local: Lights=%u (Shadowed:%u Views:%u [1k:%u 512:%u 256:%u 128:%u]) | ReqPages=%u | CachedHits=%u | DirtyPages=%u | AllocFails=%u | Clusters(Opaque:%u Mask:%u)\n",
+            summary.localLightCount,
+            summary.localShadowLights,
+            summary.localShadowViews,
+            summary.localViews1024,
+            summary.localViews512,
+            summary.localViews256,
+            summary.localViews128,
+            summary.localShadowRequestedPages,
+            summary.localShadowCachedHits,
+            summary.localShadowDirtyPages,
+            summary.localShadowAllocFails,
+            summary.localShadowOpaqueClusters,
+            summary.localShadowMaskClusters);
     }
 
     if (n == 0) {

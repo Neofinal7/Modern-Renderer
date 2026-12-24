@@ -10,6 +10,7 @@
 #include "EternaPolyPipeline.hpp"
 #include "SamplerManager.hpp"
 #include "SceneConstants.hpp"
+#include "ShadowQuality.hpp"
 #include "SunAtmosphere.hpp"
 #include "TextureManager.hpp"
 #include "ViewModes.hpp"
@@ -39,7 +40,11 @@ struct FrameDebugOptions {
     bool cullingEnabled = true;
     bool enableHzbCull = true;
     bool enableSwRaster = true;
-    bool enableShadows = true;
+    ShadowQuality sunShadowQuality = ShadowQuality::High;
+    ShadowQuality localShadowQuality = ShadowQuality::High;
+    bool enableLocalLights = true;
+    bool enableFlashlight = false;
+    float deltaSeconds = 0.0f;
     float errorThresholdPx = 1.0f;
     bool showStatsOverlay = true;
     float cpuFrameMs = 0.0f;

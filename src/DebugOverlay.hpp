@@ -54,7 +54,10 @@ enum class OverlayButtonId : uint8_t {
     AutoExpMinEvPlus,
     AutoExpMaxEvMinus,
     AutoExpMaxEvPlus,
-    ToggleShadows,
+    CycleSunShadowQuality,
+    CycleLocalShadowQuality,
+    ToggleLocalLights,
+    ToggleFlashlight,
 };
 
 struct OverlayUiData {
@@ -66,7 +69,12 @@ struct OverlayUiData {
     bool cullingEnabled = true;
     bool hzbEnabled = true;
     bool swRasterEnabled = true;
-    bool shadowsEnabled = true;
+    bool sunShadowsOn = true;
+    bool localShadowsOn = true;
+    std::string sunShadowQualityName;
+    std::string localShadowQualityName;
+    bool localLightsEnabled = true;
+    bool flashlightEnabled = false;
     bool swRasterSupported = true;
     float errorThresholdPx = 1.0f;
     std::string viewModeName;
@@ -82,7 +90,7 @@ struct OverlayUiData {
     float cameraShutterSpeed = 1.0f / 100.0f;
     float cameraIso = 100.0f;
     float cameraBaseEv100 = 14.64f;
-    float autoExpMinEv100 = 10.0f;
+    float autoExpMinEv100 = 11.0f;
     float autoExpMaxEv100 = 18.0f;
 
     float fps = 0.0f;
@@ -122,13 +130,24 @@ struct OverlayUiData {
     uint32_t eternaShadowReqPages = 0;
     uint32_t eternaShadowCachedHits = 0;
     uint32_t eternaShadowDirtyPages = 0;
+    uint32_t localShadowReqPages = 0;
+    uint32_t localShadowCachedHits = 0;
+    uint32_t localShadowDirtyPages = 0;
+    uint32_t localShadowAllocFails = 0;
+    uint32_t localLightCount = 0;
+    uint32_t localShadowLights = 0;
+    uint32_t localShadowViews = 0;
+    uint32_t localViews1024 = 0;
+    uint32_t localViews512 = 0;
+    uint32_t localViews256 = 0;
+    uint32_t localViews128 = 0;
 };
 
 // Renders a structured, interactive stats & controls HUD into an R8G8B8A8
 // texture on the CPU (GDI) and blends it over the LDR target via compute.
 class DebugOverlay final {
 public:
-    static constexpr uint32_t kWidth = 896;
+    static constexpr uint32_t kWidth = 960;
     static constexpr uint32_t kHeight = 384;
     static constexpr uint32_t kBytesPerPixel = 4;
     static constexpr uint32_t kRowPitch = (kWidth * kBytesPerPixel + 255u) & ~255u;

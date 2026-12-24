@@ -50,6 +50,7 @@ static const uint VIEW_MODE_LOD_LEVEL       = 8u;
 static const uint VIEW_MODE_RASTERIZER_MODE = 9u;
 static const uint VIEW_MODE_GROUP_RESIDENCY = 10u;
 static const uint VIEW_MODE_ETERNA_SHADOW_DEBUG       = 11u;
+static const uint VIEW_MODE_LOCAL_LIGHT_TILES         = 12u;
 
 static const uint COUNTER_BVH_QUEUE_A        = 0u;
 static const uint COUNTER_BVH_QUEUE_B        = 1u;

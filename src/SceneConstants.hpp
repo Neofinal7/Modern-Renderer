@@ -38,8 +38,23 @@ struct alignas(16) SceneConstantsData {
     uint32_t eternaShadowPageTableSrvIndex;
     uint32_t eternaShadowPhysicalPoolSrvIndex;
     uint32_t eternaShadowFlags;
+    // Offset 320: Local lights & 3D clustered culling (256-bit mask per cluster)
+    uint32_t localLightsSrvIndex;
+    uint32_t clusterLightMasksSrvIndex;
+    uint32_t localShadowViewsSrvIndex;
+    uint32_t localLightCount;
+    // Offset 336
+    uint32_t lightTileCountX;
+    uint32_t lightTileCountY;
+    uint32_t lightClusterSliceCount;
+    uint32_t localLightFlags;
+    // Offset 352
+    float clusterZMin;
+    float clusterZMax;
+    float clusterInvLogZRange;
+    uint32_t clusterPad0;
 };
-static_assert(sizeof(SceneConstantsData) == 320, "SceneConstantsData must be 320 bytes.");
+static_assert(sizeof(SceneConstantsData) == 368, "SceneConstantsData must be 368 bytes.");
 static_assert((sizeof(SceneConstantsData) % 16) == 0, "SceneConstantsData must remain 16-byte aligned.");
 static_assert(offsetof(SceneConstantsData, viewProj) == 0);
 static_assert(offsetof(SceneConstantsData, invViewProj) == 64);
@@ -55,12 +70,38 @@ static_assert(offsetof(SceneConstantsData, eternaShadowCbvIndex) == 304);
 static_assert(offsetof(SceneConstantsData, eternaShadowPageTableSrvIndex) == 308);
 static_assert(offsetof(SceneConstantsData, eternaShadowPhysicalPoolSrvIndex) == 312);
 static_assert(offsetof(SceneConstantsData, eternaShadowFlags) == 316);
+static_assert(offsetof(SceneConstantsData, localLightsSrvIndex) == 320);
+static_assert(offsetof(SceneConstantsData, clusterLightMasksSrvIndex) == 324);
+static_assert(offsetof(SceneConstantsData, localShadowViewsSrvIndex) == 328);
+static_assert(offsetof(SceneConstantsData, localLightCount) == 332);
+static_assert(offsetof(SceneConstantsData, lightTileCountX) == 336);
+static_assert(offsetof(SceneConstantsData, lightTileCountY) == 340);
+static_assert(offsetof(SceneConstantsData, lightClusterSliceCount) == 344);
+static_assert(offsetof(SceneConstantsData, localLightFlags) == 348);
+static_assert(offsetof(SceneConstantsData, clusterZMin) == 352);
+static_assert(offsetof(SceneConstantsData, clusterZMax) == 356);
+static_assert(offsetof(SceneConstantsData, clusterInvLogZRange) == 360);
+static_assert(offsetof(SceneConstantsData, clusterPad0) == 364);
 
 struct EternaShadowSceneBindings {
     uint32_t cbvIndex = UINT32_MAX;
     uint32_t pageTableSrvIndex = UINT32_MAX;
     uint32_t physicalPoolSrvIndex = UINT32_MAX;
     uint32_t flags = 0u;
+};
+
+struct LocalLightsSceneBindings {
+    uint32_t localLightsSrvIndex = UINT32_MAX;
+    uint32_t clusterLightMasksSrvIndex = UINT32_MAX;
+    uint32_t localShadowViewsSrvIndex = UINT32_MAX;
+    uint32_t localLightCount = 0u;
+    uint32_t tileCountX = 0u;
+    uint32_t tileCountY = 0u;
+    uint32_t clusterSliceCount = 0u;
+    uint32_t flags = 0u;
+    float clusterZMin = 0.25f;
+    float clusterZMax = 160.0f;
+    float clusterInvLogZRange = 0.0f;
 };
 
 struct PhysicalCameraExposure {
@@ -216,7 +257,8 @@ public:
         uint32_t transmittanceLutSrvIndex = UINT32_MAX,
         uint32_t linearClampSamplerIndex = 1,
         const DirectX::XMFLOAT3& atmosphereScales = { 1.0f, 1.0f, 1.0f },
-        const EternaShadowSceneBindings& eternaShadowBindings = {}) noexcept;
+        const EternaShadowSceneBindings& eternaShadowBindings = {},
+        const LocalLightsSceneBindings& localLightBindings = {}) noexcept;
 
     [[nodiscard]] uint32_t GetBindlessCbvIndex(uint32_t bufferIndex) const noexcept {
         return m_cbvIndices[bufferIndex % kBufferCount];

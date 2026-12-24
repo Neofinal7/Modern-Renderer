@@ -33,7 +33,7 @@ struct HdrPostProcessSettings {
     bool autoExposureEnabled = true;
     bool bloomEnabled = true;
     float exposureCompensationEv = 0.0f;
-    float autoExposureMinEv100 = 10.0f;
+    float autoExposureMinEv100 = 11.0f;
     float autoExposureMaxEv100 = 18.0f;
     float bloomIntensity = 0.04f;
     float bloomScatter = 0.65f;
@@ -132,7 +132,7 @@ public:
     static constexpr float kMinLogLum = -10.0f;
     static constexpr float kMaxLogLum = 6.0f;
     static constexpr float kKeyValue = 0.18f;
-    static constexpr float kDefaultMinEv100 = 10.0f;
+    static constexpr float kDefaultMinEv100 = 11.0f;
     static constexpr float kDefaultMaxEv100 = 18.0f;
     static constexpr float kMinEv100Limit = -4.0f;
     static constexpr float kMaxEv100Limit = 20.0f;

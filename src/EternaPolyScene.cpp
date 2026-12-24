@@ -932,6 +932,20 @@ bool EternaPolyScene::BuildEternaPolySceneData(
                 totalMaxWorld.y = std::max(totalMaxWorld.y, inst.worldCenter.y + inst.worldRadius);
                 totalMaxWorld.z = std::max(totalMaxWorld.z, inst.worldCenter.z + inst.worldRadius);
             }
+
+            if (outData.lights.size() < LocalLightSystem::kMaxLocalLights) {
+                const uint64_t cellIdOffset = (static_cast<uint64_t>(gz) * gridN + gx) << 32u;
+                for (const CpuLocalLight& baseLight : cpuScene.lights) {
+                    if (outData.lights.size() >= LocalLightSystem::kMaxLocalLights) {
+                        break;
+                    }
+                    CpuLocalLight cloned = baseLight;
+                    cloned.stableId = cellIdOffset | (baseLight.stableId & 0xFFFFFFFFull);
+                    cloned.position.x += ox;
+                    cloned.position.z += oz;
+                    outData.lights.push_back(cloned);
+                }
+            }
         }
     }
 
@@ -1027,6 +1041,7 @@ bool EternaPolyScene::Initialize(
     m_maxAlphaBlendClusters = builtData.maxAlphaBlendClusters;
     m_sourceUniqueTriangles = builtData.sourceUniqueTriangles;
     m_totalInstancedTriangles = builtData.totalInstancedTriangles;
+    m_sceneLights = std::move(builtData.lights);
 
     if (onProgress) {
         onProgress(0.75f, "Uploading EternaPoly GPU buffers & page pool...");
@@ -1046,7 +1061,7 @@ bool EternaPolyScene::Initialize(
 
     std::fprintf(
         stderr,
-        "[ETERNAPOLY] Built %u cluster(s) (%u LOD0) in %u group(s) across %u DAG level(s), %u BVH node(s), %u page(s) (pool: %u/%u slots = %.1f MB), %llu total virtual tris.\n",
+        "[ETERNAPOLY] Built %u cluster(s) (%u LOD0) in %u group(s) across %u DAG level(s), %u BVH node(s), %u page(s) (pool: %u/%u slots = %.1f MB), %llu total virtual tris, %zu local light(s).\n",
         m_uniqueClusterCount,
         m_lod0ClusterCount,
         m_groupCount,
@@ -1056,7 +1071,8 @@ bool EternaPolyScene::Initialize(
         m_streamingStats.residentPages,
         m_physicalSlotCount,
         static_cast<double>(m_streamingStats.poolCapacityBytes) / (1024.0 * 1024.0),
-        static_cast<unsigned long long>(m_totalInstancedTriangles));
+        static_cast<unsigned long long>(m_totalInstancedTriangles),
+        m_sceneLights.size());
     std::fflush(stderr);
     return true;
 }
@@ -1829,5 +1845,6 @@ void EternaPolyScene::Shutdown(Dx12Context& dx12) {
     m_sourceUniqueTriangles = 0;
     m_totalInstancedTriangles = 0;
     m_streamingStats = {};
+    m_sceneLights.clear();
     m_requestsInitializedForClear = false;
 }

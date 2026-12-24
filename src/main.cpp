@@ -45,7 +45,10 @@ struct AppState {
     bool cullingEnabled = true;
     bool enableHzbCull = true;
     bool enableSwRaster = true;
-    bool enableShadows = true;
+    ShadowQuality sunShadowQuality = ShadowQuality::High;
+    ShadowQuality localShadowQuality = ShadowQuality::High;
+    bool enableLocalLights = true;
+    bool enableFlashlight = false;
     float errorThresholdPx = 1.0f;
     bool showStatsOverlay = true;
     HdrPostProcessSettings hdrSettings{};
@@ -77,7 +80,10 @@ struct CliOptions {
     bool streamOnDemand = false;
     bool enableHzbCull = true;
     bool enableSwRaster = true;
-    bool enableShadows = true;
+    ShadowQuality sunShadowQuality = ShadowQuality::High;
+    ShadowQuality localShadowQuality = ShadowQuality::High;
+    bool enableLocalLights = true;
+    bool enableFlashlight = false;
     TonemapOperator tonemapOperator = TonemapOperator::AgX;
     bool autoExposureEnabled = true;
     bool bloomEnabled = true;
@@ -312,8 +318,19 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     app->hdrSettings.autoExposureMaxEv100 + 0.5f);
                 app->hdrSettings.autoExposureEnabled = true;
                 break;
-            case OverlayButtonId::ToggleShadows:
-                app->enableShadows = !app->enableShadows;
+            case OverlayButtonId::CycleSunShadowQuality:
+                app->sunShadowQuality = NextShadowQuality(app->sunShadowQuality);
+                std::fprintf(stderr, "[ETERNASHADOW] Sun Shadow Quality: %s\n", GetShadowQualityName(app->sunShadowQuality));
+                break;
+            case OverlayButtonId::CycleLocalShadowQuality:
+                app->localShadowQuality = NextShadowQuality(app->localShadowQuality);
+                std::fprintf(stderr, "[ETERNASHADOW] Local Shadow Quality: %s\n", GetShadowQualityName(app->localShadowQuality));
+                break;
+            case OverlayButtonId::ToggleLocalLights:
+                app->enableLocalLights = !app->enableLocalLights;
+                break;
+            case OverlayButtonId::ToggleFlashlight:
+                app->enableFlashlight = !app->enableFlashlight;
                 break;
             case OverlayButtonId::None:
                 break;
@@ -429,8 +446,21 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 std::fprintf(stderr, "[ETERNAPOLY] SW Rasterizer: %s\n", app->enableSwRaster ? "On" : "Off");
             }
             if (wParam == 'G' && (lParam & (1LL << 30)) == 0) {
-                app->enableShadows = !app->enableShadows;
-                std::fprintf(stderr, "[ETERNASHADOW] Shadows: %s\n", app->enableShadows ? "On" : "Off");
+                if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+                    app->localShadowQuality = NextShadowQuality(app->localShadowQuality);
+                    std::fprintf(stderr, "[ETERNASHADOW] Local Shadow Quality: %s\n", GetShadowQualityName(app->localShadowQuality));
+                } else {
+                    app->sunShadowQuality = NextShadowQuality(app->sunShadowQuality);
+                    std::fprintf(stderr, "[ETERNASHADOW] Sun Shadow Quality: %s\n", GetShadowQualityName(app->sunShadowQuality));
+                }
+            }
+            if (wParam == 'L' && (lParam & (1LL << 30)) == 0) {
+                app->enableLocalLights = !app->enableLocalLights;
+                std::fprintf(stderr, "[LOCAL LIGHTS] Local Lights: %s\n", app->enableLocalLights ? "On" : "Off");
+            }
+            if (wParam == 'F' && (lParam & (1LL << 30)) == 0) {
+                app->enableFlashlight = !app->enableFlashlight;
+                std::fprintf(stderr, "[LOCAL LIGHTS] Flashlight: %s\n", app->enableFlashlight ? "On" : "Off");
             }
             if (wParam == VK_OEM_PLUS && (lParam & (1LL << 30)) == 0) {
                 app->errorThresholdPx = std::min(32.0f, app->errorThresholdPx * 1.25f);
@@ -717,7 +747,40 @@ bool ParseCliArgs(CliOptions& outOptions) {
         } else if (arg == L"--no-hzb") {
             outOptions.enableHzbCull = false;
         } else if (arg == L"--no-shadows") {
-            outOptions.enableShadows = false;
+            outOptions.sunShadowQuality = ShadowQuality::Off;
+            outOptions.localShadowQuality = ShadowQuality::Off;
+        } else if (arg == L"--shadow-quality") {
+            ShadowQuality q = ShadowQuality::High;
+            if (i + 1 >= argc || !ParseShadowQuality(argv[i + 1], q)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid value for --shadow-quality (off|low|medium|high|ultra|eterna).\n");
+                ok = false;
+                break;
+            }
+            outOptions.sunShadowQuality = q;
+            outOptions.localShadowQuality = q;
+            ++i;
+        } else if (arg == L"--sun-shadow-quality") {
+            ShadowQuality q = ShadowQuality::High;
+            if (i + 1 >= argc || !ParseShadowQuality(argv[i + 1], q)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid value for --sun-shadow-quality (off|low|medium|high|ultra|eterna).\n");
+                ok = false;
+                break;
+            }
+            outOptions.sunShadowQuality = q;
+            ++i;
+        } else if (arg == L"--local-shadow-quality") {
+            ShadowQuality q = ShadowQuality::High;
+            if (i + 1 >= argc || !ParseShadowQuality(argv[i + 1], q)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid value for --local-shadow-quality (off|low|medium|high|ultra|eterna).\n");
+                ok = false;
+                break;
+            }
+            outOptions.localShadowQuality = q;
+            ++i;
+        } else if (arg == L"--no-local-lights") {
+            outOptions.enableLocalLights = false;
+        } else if (arg == L"--flashlight") {
+            outOptions.enableFlashlight = true;
         } else if (arg == L"--auto-exposure") {
             outOptions.autoExposureEnabled = true;
             outOptions.explicitAutoExposureCli = true;
@@ -945,7 +1008,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     app.viewMode = cli.viewMode;
     app.enableHzbCull = cli.enableHzbCull;
     app.enableSwRaster = cli.enableSwRaster;
-    app.enableShadows = cli.enableShadows;
+    app.sunShadowQuality = cli.sunShadowQuality;
+    app.localShadowQuality = cli.localShadowQuality;
+    app.enableLocalLights = cli.enableLocalLights;
+    app.enableFlashlight = cli.enableFlashlight;
     app.errorThresholdPx = cli.errorThresholdPx;
     app.showStatsOverlay = cli.showStatsOverlay;
     app.hdrSettings.tonemapOperator = cli.tonemapOperator;
@@ -1117,7 +1183,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             .cullingEnabled = app.cullingEnabled,
             .enableHzbCull = app.enableHzbCull,
             .enableSwRaster = app.enableSwRaster,
-            .enableShadows = app.enableShadows,
+            .sunShadowQuality = app.sunShadowQuality,
+            .localShadowQuality = app.localShadowQuality,
+            .enableLocalLights = app.enableLocalLights,
+            .enableFlashlight = app.enableFlashlight,
+            .deltaSeconds = deltaSeconds,
             .errorThresholdPx = app.errorThresholdPx,
             .showStatsOverlay = app.showStatsOverlay,
             .cpuFrameMs = app.smoothedCpuMs,
@@ -1162,7 +1232,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             .cullingEnabled = app.cullingEnabled,
             .hzbEnabled = (cli.renderPath == RenderPath::EternaPoly) && app.enableHzbCull,
             .swRasterEnabled = (cli.renderPath == RenderPath::EternaPoly) && app.enableSwRaster && app.dx12.GetEternaPolyPipeline().SupportsSwRaster(),
-            .shadowsEnabled = (cli.renderPath == RenderPath::EternaPoly) && app.enableShadows,
+            .shadowsEnabled = (cli.renderPath == RenderPath::EternaPoly) && (app.sunShadowQuality != ShadowQuality::Off || app.localShadowQuality != ShadowQuality::Off),
             .bloomEnabled = app.hdrSettings.bloomEnabled,
             .autoExposureEnabled = app.hdrSettings.autoExposureEnabled,
             .errorThresholdPx = app.errorThresholdPx,
@@ -1184,12 +1254,27 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
                 summary.culledHzb = cs.culledHzb;
             }
             if (vs.valid) {
+                const LocalLightStats& ll = app.dx12.GetEternaPolyPipeline().GetLocalLightSystem().GetStats();
                 summary.eternaShadowStatsValid = true;
                 summary.eternaShadowRequestedPages = vs.requestedPages;
                 summary.eternaShadowCachedHits = vs.cachedHits;
                 summary.eternaShadowDirtyPages = vs.dirtyPages;
+                summary.eternaShadowSunDirtyPages = vs.sunDirtyPages;
                 summary.eternaShadowOpaqueClusters = vs.opaqueClusters;
                 summary.eternaShadowMaskClusters = vs.maskClusters;
+                summary.localLightCount = ll.totalLights;
+                summary.localShadowLights = ll.activeShadowLights;
+                summary.localShadowViews = ll.activeShadowViews;
+                summary.localViews1024 = ll.views1024;
+                summary.localViews512 = ll.views512;
+                summary.localViews256 = ll.views256;
+                summary.localViews128 = ll.views128;
+                summary.localShadowRequestedPages = vs.localRequestedPages;
+                summary.localShadowCachedHits = vs.localCachedHits;
+                summary.localShadowDirtyPages = vs.localDirtyPages;
+                summary.localShadowAllocFails = vs.localAllocFails;
+                summary.localShadowOpaqueClusters = vs.localOpaqueClusters;
+                summary.localShadowMaskClusters = vs.localMaskClusters;
             }
         } else {
             const MeshletScene& ms = app.dx12.GetMeshletScene();

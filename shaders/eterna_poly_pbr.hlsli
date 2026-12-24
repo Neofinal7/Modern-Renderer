@@ -3,6 +3,7 @@
 #include "atmosphere_common.hlsli"
 #include "eterna_poly_common.hlsli"
 #include "eterna_shadow_common.hlsli"
+#include "local_lights_common.hlsli"
 
 float3 SafeNormalize3(float3 v, float3 fallback) {
     const float lenSq = dot(v, v);
@@ -190,10 +191,15 @@ float3 EvaluateEternaPolyPbrLitConverged(
         }
     }
 
+    // Add tiled local lights (Point, Spot, Rect Area) with unified EternaShadow VSM shadows.
+    directLight += EvaluateAllLocalLights(
+        scene, diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, screenPx);
+
     const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f);
     const float3 groundAmbientNits = float3(1600.0f, 1800.0f, 2000.0f) * sunHeightFactor;
     const float3 skyAmbientNits = float3(3600.0f, 4500.0f, 6000.0f) * sunHeightFactor;
     const float3 ambientEnv = lerp(groundAmbientNits, skyAmbientNits, shadedNormal.y * 0.5f + 0.5f);
+
     const float3 FssEss = f0 * dfg.x + f90 * dfg.y;
     const float Ems = saturate(1.0f - (dfg.x + dfg.y));
     const float3 Favg = f0 + (f90 - f0) / 21.0f;
@@ -341,6 +347,9 @@ float4 EvaluateEternaPolyPbrShading(
         }
     }
 
+    directLight += EvaluateAllLocalLights(
+        scene, diffuseBase, f0, f90, roughness, n, geoNormal, worldPos, viewDir, ndotv, dfg, screenPx);
+
     const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f);
     const float3 groundAmbientNits = float3(1600.0f, 1800.0f, 2000.0f) * sunHeightFactor;
     const float3 skyAmbientNits = float3(3600.0f, 4500.0f, 6000.0f) * sunHeightFactor;
@@ -465,6 +474,9 @@ float4 EvaluateEternaPolyPbrSurface(
     if (viewMode == VIEW_MODE_ETERNA_SHADOW_DEBUG) {
         return float4(EvaluateEternaShadowDebugColor(scene, worldPos), 1.0f);
     }
+    if (viewMode == VIEW_MODE_LOCAL_LIGHT_TILES) {
+        return float4(EvaluateLocalLightsAndShadowsDebug(scene, worldPos, worldNormal, screenPx), 1.0f);
+    }
     if (viewMode == VIEW_MODE_DEPTH) {
         const float visDepth = pow(saturate(reverseZDepth), 0.35f);
         return float4(visDepth.xxx, 1.0f);
@@ -560,6 +572,12 @@ float4 EvaluateEternaPolyPbrSurfaceWaveUniform(
     uint viewMode,
     float2 screenPx)
 {
+    if (viewMode == VIEW_MODE_ETERNA_SHADOW_DEBUG) {
+        return float4(EvaluateEternaShadowDebugColor(scene, worldPos), 1.0f);
+    }
+    if (viewMode == VIEW_MODE_LOCAL_LIGHT_TILES) {
+        return float4(EvaluateLocalLightsAndShadowsDebug(scene, worldPos, worldNormal, screenPx), 1.0f);
+    }
     const float3 lightDir = scene.sun.sunDirection;
     const float3 sunTransmittance = ComputeWaveUniformSunTransmittance(scene, lightDir);
     return EvaluateEternaPolyPbrSurfaceScalar(

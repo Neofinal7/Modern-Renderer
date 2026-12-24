@@ -34,8 +34,22 @@ struct PerfSceneSummary {
     uint32_t eternaShadowRequestedPages = 0;
     uint32_t eternaShadowCachedHits = 0;
     uint32_t eternaShadowDirtyPages = 0;
+    uint32_t eternaShadowSunDirtyPages = 0;
     uint32_t eternaShadowOpaqueClusters = 0;
     uint32_t eternaShadowMaskClusters = 0;
+    uint32_t localLightCount = 0;
+    uint32_t localShadowLights = 0;
+    uint32_t localShadowViews = 0;
+    uint32_t localViews1024 = 0;
+    uint32_t localViews512 = 0;
+    uint32_t localViews256 = 0;
+    uint32_t localViews128 = 0;
+    uint32_t localShadowRequestedPages = 0;
+    uint32_t localShadowCachedHits = 0;
+    uint32_t localShadowDirtyPages = 0;
+    uint32_t localShadowAllocFails = 0;
+    uint32_t localShadowOpaqueClusters = 0;
+    uint32_t localShadowMaskClusters = 0;
 };
 
 // Accumulates per-frame GPU and CPU timings after a warmup period and prints

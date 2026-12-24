@@ -5,6 +5,7 @@
 #include "EternaPolyScene.hpp"
 #include "EternaPolyVisibility.hpp"
 #include "EternaShadowMap.hpp"
+#include "LocalLightSystem.hpp"
 
 #include <DirectXMath.h>
 #include <d3d12.h>
@@ -51,13 +52,22 @@ public:
         const Camera& camera,
         const EternaPolyRenderOptions& options);
 
-    [[nodiscard]] EternaShadowSceneBindings BeginEternaShadowFrame(
+    struct LightingAndShadowBindings {
+        EternaShadowSceneBindings eternaShadow{};
+        LocalLightsSceneBindings localLights{};
+    };
+
+    [[nodiscard]] LightingAndShadowBindings BeginLightingAndShadowFrame(
         uint32_t backBufferIndex,
         const Camera& camera,
         const SunLightSettings& sunSettings,
         uint32_t screenWidth,
         uint32_t screenHeight,
-        bool enableShadows);
+        ShadowQuality sunShadowQuality,
+        ShadowQuality localShadowQuality,
+        bool enableLocalLights,
+        bool enableFlashlight,
+        float deltaSeconds);
 
     void RenderVisibilityAndShade(
         ID3D12GraphicsCommandList10* commandList,
@@ -85,6 +95,7 @@ public:
     [[nodiscard]] const EternaPolyCulling& GetCulling() const noexcept { return m_culling; }
     [[nodiscard]] const EternaPolyVisibility& GetVisibility() const noexcept { return m_visibility; }
     [[nodiscard]] const EternaShadowMap& GetEternaShadowMap() const noexcept { return m_eternaShadow; }
+    [[nodiscard]] const LocalLightSystem& GetLocalLightSystem() const noexcept { return m_localLights; }
 
     [[nodiscard]] DirectX::XMFLOAT3 GetBoundsCenter() const noexcept { return m_scene.GetBoundsCenter(); }
     [[nodiscard]] float GetBoundsRadius() const noexcept { return m_scene.GetBoundsRadius(); }
@@ -95,5 +106,6 @@ private:
     EternaPolyCulling m_culling;
     EternaPolyVisibility m_visibility;
     EternaShadowMap m_eternaShadow;
+    LocalLightSystem m_localLights;
     bool m_initialized = false;
 };

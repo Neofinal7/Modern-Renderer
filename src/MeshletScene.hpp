@@ -1,6 +1,7 @@
 #pragma once
 
 #include "LoadingScreen.hpp"
+#include "LocalLightSystem.hpp"
 
 #include <DirectXMath.h>
 #include <D3D12MemAlloc.h>
@@ -316,6 +317,7 @@ public:
         std::vector<MaterialData> materials;
         std::vector<CpuPrimitiveMesh> primitives;
         std::vector<CpuInstance> instances;
+        std::vector<CpuLocalLight> lights;
     };
 
     [[nodiscard]] static bool LoadGltfScene(

@@ -495,7 +495,12 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     std::snprintf(minEvBuf, sizeof(minEvBuf), "MinEV:%.1f", data.autoExpMinEv100);
     char maxEvBuf[32];
     std::snprintf(maxEvBuf, sizeof(maxEvBuf), "MaxEV:%.1f", data.autoExpMaxEv100);
-    const char* shadowsText = data.shadowsEnabled ? "Shadows: ON" : "Shadows: OFF";
+    char sunShBuf[40];
+    std::snprintf(sunShBuf, sizeof(sunShBuf), "SunSh: %s", data.sunShadowQualityName.empty() ? "Off" : data.sunShadowQualityName.c_str());
+    char locShBuf[40];
+    std::snprintf(locShBuf, sizeof(locShBuf), "LocSh: %s", data.localShadowQualityName.empty() ? "Off" : data.localShadowQualityName.c_str());
+    const char* lightsText = data.localLightsEnabled ? "Lights: ON" : "Lights: OFF";
+    const char* flashText = data.flashlightEnabled ? "Flash: ON" : "Flash: OFF";
 
     constexpr int32_t kBtnH = 26;
     constexpr int32_t kGap = 6;
@@ -533,7 +538,10 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     int32_t row4W = kPadX;
     row4W += 26 + 6 + measureTextWidth(false, minEvBuf) + 6 + 26 + 10;
     row4W += 26 + 6 + measureTextWidth(false, maxEvBuf) + 6 + 26 + 12;
-    row4W += std::max(106, measureTextWidth(true, shadowsText) + 18) + 10;
+    row4W += std::max(106, measureTextWidth(true, sunShBuf) + 18) + kGap;
+    row4W += std::max(106, measureTextWidth(true, locShBuf) + 18) + kGap;
+    row4W += std::max(96, measureTextWidth(true, lightsText) + 18) + kGap;
+    row4W += std::max(88, measureTextWidth(true, flashText) + 18) + 10;
     row4W += kPadX;
 
     panelW = std::clamp(std::max({ rowW, row2W, row3W, row4W }), kMinPanelW, static_cast<int32_t>(kWidth));
@@ -670,12 +678,30 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     ebx += measureTextWidth(false, maxEvBuf) + 6;
     ebx += drawButton(OverlayButtonId::AutoExpMaxEvPlus, ebx, y, 26, kBtnH, neuFill, neuBorder, kColValue, "+") + 12;
     if (data.isEternaPoly) {
+        ebx += drawButton(
+            OverlayButtonId::CycleSunShadowQuality, ebx, y, 106, kBtnH,
+            data.sunShadowsOn ? onFill : offFill,
+            data.sunShadowsOn ? onBorder : offBorder,
+            data.sunShadowsOn ? onText : offText,
+            sunShBuf) + kGap;
+        ebx += drawButton(
+            OverlayButtonId::CycleLocalShadowQuality, ebx, y, 106, kBtnH,
+            data.localShadowsOn ? onFill : offFill,
+            data.localShadowsOn ? onBorder : offBorder,
+            data.localShadowsOn ? onText : offText,
+            locShBuf) + kGap;
+        ebx += drawButton(
+            OverlayButtonId::ToggleLocalLights, ebx, y, 96, kBtnH,
+            data.localLightsEnabled ? onFill : offFill,
+            data.localLightsEnabled ? onBorder : offBorder,
+            data.localLightsEnabled ? onText : offText,
+            lightsText) + kGap;
         drawButton(
-            OverlayButtonId::ToggleShadows, ebx, y, 106, kBtnH,
-            data.shadowsEnabled ? onFill : offFill,
-            data.shadowsEnabled ? onBorder : offBorder,
-            data.shadowsEnabled ? onText : offText,
-            shadowsText);
+            OverlayButtonId::ToggleFlashlight, ebx, y, 88, kBtnH,
+            data.flashlightEnabled ? onFill : offFill,
+            data.flashlightEnabled ? onBorder : offBorder,
+            data.flashlightEnabled ? onText : offText,
+            flashText);
     }
 
     y += kBtnH + 8;
@@ -762,8 +788,11 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         if (data.eternaShadowStatsValid) {
             drawTextAt(
                 kPadX, y, kColLabel, false,
-                "EternaShadow: req %u pages | cache hit %u | dirty rendered %u / 1024",
-                data.eternaShadowReqPages, data.eternaShadowCachedHits, data.eternaShadowDirtyPages);
+                "ES: sun %u/%u (d:%u) | loc %u/%u (d:%u f:%u) %u/%uL %uV [1k:%u 512:%u 256:%u 128:%u]",
+                data.eternaShadowCachedHits, data.eternaShadowReqPages, data.eternaShadowDirtyPages,
+                data.localShadowCachedHits, data.localShadowReqPages, data.localShadowDirtyPages, data.localShadowAllocFails,
+                data.localShadowLights, data.localLightCount, data.localShadowViews,
+                data.localViews1024, data.localViews512, data.localViews256, data.localViews128);
             y += 20;
         }
     } else {
@@ -782,7 +811,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     // 5. Footer Hint
     drawTextAt(
         kPadX, y, kColMuted, false,
-        "[G] Shadows [T] TM [X] Auto [B] Bloom [M] View [F2-F5] EV Range [Bksp] Reset [V] Hide");
+        "[G/Shift+G] Sun/Loc Sh [L] Lights [F] Flash [T] TM [X] Auto [M] View [V] Hide");
     y += 20;
 
     m_panelWidth = static_cast<uint32_t>(panelW);

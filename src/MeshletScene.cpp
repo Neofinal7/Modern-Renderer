@@ -1408,6 +1408,7 @@ bool MeshletScene::LoadGltfScene(
 
     constexpr auto extensions =
         fastgltf::Extensions::MSFT_texture_dds |
+        fastgltf::Extensions::KHR_lights_punctual |
         fastgltf::Extensions::KHR_materials_emissive_strength |
         fastgltf::Extensions::KHR_materials_ior |
         fastgltf::Extensions::KHR_materials_pbrSpecularGlossiness |
@@ -1794,23 +1795,68 @@ bool MeshletScene::LoadGltfScene(
         }
     }
 
-    // Collect scene node instances without baking world transforms into vertex buffers.
+    // Collect scene node instances and punctual lights without baking world transforms into vertex buffers.
     const DirectX::XMMATRIX zFlip = DirectX::XMMatrixScaling(1.0f, 1.0f, -1.0f);
+    std::vector<std::string> nodeNamesForInstances;
+    std::vector<DirectX::XMFLOAT3> lightPositions;
+    uint64_t nextStableLightId = 1;
     fastgltf::iterateSceneNodes(
         asset,
         sceneIndex,
         fastgltf::math::fmat4x4(),
         [&](const fastgltf::Node& node, const fastgltf::math::fmat4x4& worldMatrix) {
-            if (!node.meshIndex.has_value() || *node.meshIndex >= meshPrimitiveIndices.size()) {
-                return;
-            }
-
             const DirectX::XMMATRIX rhWorld(
                 worldMatrix[0][0], worldMatrix[0][1], worldMatrix[0][2], worldMatrix[0][3],
                 worldMatrix[1][0], worldMatrix[1][1], worldMatrix[1][2], worldMatrix[1][3],
                 worldMatrix[2][0], worldMatrix[2][1], worldMatrix[2][2], worldMatrix[2][3],
                 worldMatrix[3][0], worldMatrix[3][1], worldMatrix[3][2], worldMatrix[3][3]);
             const DirectX::XMMATRIX lhWorld = DirectX::XMMatrixMultiply(DirectX::XMMatrixMultiply(zFlip, rhWorld), zFlip);
+
+            DirectX::XMFLOAT4X4 worldOut{};
+            DirectX::XMStoreFloat4x4(&worldOut, lhWorld);
+
+            if (node.lightIndex.has_value() && *node.lightIndex < asset.lights.size()) {
+                const fastgltf::Light& gl = asset.lights[*node.lightIndex];
+                if (gl.type == fastgltf::LightType::Point || gl.type == fastgltf::LightType::Spot) {
+                    const DirectX::XMFLOAT3 pos{ worldOut._41, worldOut._42, worldOut._43 };
+                    // RH light forward is -Z; zFlip*rh*zFlip maps local -Z to row 2 (+Z)
+                    const DirectX::XMFLOAT3 dir = LocalLightSystem::Normalize3(
+                        DirectX::XMFLOAT3{ worldOut._31, worldOut._32, worldOut._33 },
+                        DirectX::XMFLOAT3{ 0.0f, -1.0f, 0.0f });
+                    DirectX::XMFLOAT3 right{}, up{};
+                    LocalLightSystem::BuildOrthonormalBasis(dir, DirectX::XMFLOAT3{ 0.0f, 1.0f, 0.0f }, right, up);
+                    const float rawIntensity = std::max(0.0f, static_cast<float>(gl.intensity));
+                    const float intensity = rawIntensity * 120.0f;
+                    const float defaultRange = std::clamp(std::sqrt(std::max(rawIntensity, 1.0f) / 0.05f), 2.5f, 45.0f);
+                    const float rawRange = gl.range.has_value()
+                        ? std::max(0.5f, static_cast<float>(*gl.range))
+                        : defaultRange;
+                    const float range = std::clamp(rawRange * 1.15f, 3.0f, 12.0f);
+                    CpuLocalLight cl{};
+                    cl.stableId = nextStableLightId++;
+                    cl.type = (gl.type == fastgltf::LightType::Spot) ? LocalLightType::Spot : LocalLightType::Point;
+                    cl.position = pos;
+                    cl.direction = dir;
+                    cl.right = right;
+                    cl.color = DirectX::XMFLOAT3{
+                        std::max(0.0f, static_cast<float>(gl.color[0])),
+                        std::max(0.0f, static_cast<float>(gl.color[1])),
+                        std::max(0.0f, static_cast<float>(gl.color[2])),
+                    };
+                    cl.intensity = intensity;
+                    cl.range = range;
+                    cl.sourceRadius = 0.08f;
+                    cl.innerConeAngle = gl.innerConeAngle.has_value() ? static_cast<float>(*gl.innerConeAngle) : 0.35f;
+                    cl.outerConeAngle = gl.outerConeAngle.has_value() ? static_cast<float>(*gl.outerConeAngle) : 0.785398f;
+                    cl.castShadows = true;
+                    outScene.lights.push_back(cl);
+                    lightPositions.push_back(pos);
+                }
+            }
+
+            if (!node.meshIndex.has_value() || *node.meshIndex >= meshPrimitiveIndices.size()) {
+                return;
+            }
 
             DirectX::XMMATRIX linearPart = lhWorld;
             linearPart.r[3] = DirectX::XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f);
@@ -1822,9 +1868,7 @@ bool MeshletScene::LoadGltfScene(
                 : DirectX::XMMatrixIdentity();
             const bool flipWinding = (det < 0.0f);
 
-            DirectX::XMFLOAT4X4 worldOut{};
             DirectX::XMFLOAT4X4 normalOut{};
-            DirectX::XMStoreFloat4x4(&worldOut, lhWorld);
             DirectX::XMStoreFloat4x4(&normalOut, normalMat);
 
             for (uint32_t primIdx : meshPrimitiveIndices[*node.meshIndex]) {
@@ -1835,8 +1879,175 @@ bool MeshletScene::LoadGltfScene(
                     .normalMatrix = normalOut,
                     .flipWinding = flipWinding,
                 });
+                nodeNamesForInstances.emplace_back(node.name);
             }
         });
+
+    // Augment emissive ceiling/spotlight/interior-sconce fixture meshes (upgrading nearby punctual lights in-place).
+    auto findNearestLight = [&](const DirectX::XMFLOAT3& p, float maxDistSq) -> size_t {
+        size_t bestIdx = std::numeric_limits<size_t>::max();
+        float bestDistSq = maxDistSq;
+        for (size_t li = 0; li < lightPositions.size(); ++li) {
+            const DirectX::XMFLOAT3& lp = lightPositions[li];
+            const float dx = p.x - lp.x;
+            const float dy = p.y - lp.y;
+            const float dz = p.z - lp.z;
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= bestDistSq) {
+                bestDistSq = d2;
+                bestIdx = li;
+            }
+        }
+        return bestIdx;
+    };
+    auto containsCaseInsensitive = [](std::string_view hay, std::string_view needle) -> bool {
+        if (needle.size() > hay.size()) {
+            return false;
+        }
+        for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+            bool match = true;
+            for (size_t j = 0; j < needle.size(); ++j) {
+                const char a = hay[i + j];
+                const char b = needle[j];
+                const char la = (a >= 'A' && a <= 'Z') ? static_cast<char>(a + ('a' - 'A')) : a;
+                const char lb = (b >= 'A' && b <= 'Z') ? static_cast<char>(b + ('a' - 'A')) : b;
+                if (la != lb) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (size_t ii = 0; ii < outScene.instances.size(); ++ii) {
+        const CpuInstance& ci = outScene.instances[ii];
+        if (ci.materialIndex >= asset.materials.size()) {
+            continue;
+        }
+        const MaterialData& mat = outScene.materials[ci.materialIndex];
+        const float maxEmissive = std::max({ mat.emissiveFactor.x, mat.emissiveFactor.y, mat.emissiveFactor.z });
+        if (maxEmissive < 1.0f) {
+            continue;
+        }
+        const std::string_view matName = asset.materials[ci.materialIndex].name;
+        const std::string_view nodeName = nodeNamesForInstances[ii];
+        const bool isAreaFixture =
+            containsCaseInsensitive(matName, "Ceiling_Lamp") ||
+            containsCaseInsensitive(matName, "AreaLight") ||
+            containsCaseInsensitive(matName, "LightPanel");
+        const bool isSpotFixture =
+            containsCaseInsensitive(matName, "00000e2_emissive") ||
+            containsCaseInsensitive(matName, "spotlight") ||
+            containsCaseInsensitive(nodeName, "spotlight");
+        const bool isWallSconce =
+            containsCaseInsensitive(matName, "Wall_Light_Interior") ||
+            containsCaseInsensitive(matName, "Wall_Bulb_Light");
+        if (!isAreaFixture && !isSpotFixture && !isWallSconce) {
+            continue;
+        }
+
+        // Compute world-space AABB of the fixture instance.
+        const CpuPrimitiveMesh& prim = outScene.primitives[ci.primitiveIndex];
+        const DirectX::XMMATRIX w = DirectX::XMLoadFloat4x4(&ci.worldMatrix);
+        DirectX::XMFLOAT3 bMin{
+            std::numeric_limits<float>::max(),
+            std::numeric_limits<float>::max(),
+            std::numeric_limits<float>::max(),
+        };
+        DirectX::XMFLOAT3 bMax{
+            std::numeric_limits<float>::lowest(),
+            std::numeric_limits<float>::lowest(),
+            std::numeric_limits<float>::lowest(),
+        };
+        for (int c = 0; c < 8; ++c) {
+            const float lx = prim.posOffset.x + ((c & 1) ? prim.posScale.x : 0.0f);
+            const float ly = prim.posOffset.y + ((c & 2) ? prim.posScale.y : 0.0f);
+            const float lz = prim.posOffset.z + ((c & 4) ? prim.posScale.z : 0.0f);
+            DirectX::XMFLOAT3 wp{};
+            DirectX::XMStoreFloat3(&wp, DirectX::XMVector3TransformCoord(DirectX::XMVectorSet(lx, ly, lz, 1.0f), w));
+            bMin.x = std::min(bMin.x, wp.x);
+            bMin.y = std::min(bMin.y, wp.y);
+            bMin.z = std::min(bMin.z, wp.z);
+            bMax.x = std::max(bMax.x, wp.x);
+            bMax.y = std::max(bMax.y, wp.y);
+            bMax.z = std::max(bMax.z, wp.z);
+        }
+        const DirectX::XMFLOAT3 center{
+            0.5f * (bMin.x + bMax.x),
+            0.5f * (bMin.y + bMax.y),
+            0.5f * (bMin.z + bMax.z),
+        };
+        const size_t nearestIdx = findNearestLight(center, 0.85f * 0.85f);
+
+        const float invEm = 1.0f / std::max(maxEmissive, 1e-4f);
+        const DirectX::XMFLOAT3 tint{
+            std::clamp(mat.emissiveFactor.x * invEm, 0.2f, 1.0f),
+            std::clamp(mat.emissiveFactor.y * invEm, 0.2f, 1.0f),
+            std::clamp(mat.emissiveFactor.z * invEm, 0.2f, 1.0f),
+        };
+
+        if (isAreaFixture) {
+            CpuLocalLight fl{};
+            fl.stableId = (nearestIdx != std::numeric_limits<size_t>::max()) ? outScene.lights[nearestIdx].stableId : nextStableLightId++;
+            fl.color = tint;
+            fl.direction = DirectX::XMFLOAT3{ 0.0f, -1.0f, 0.0f };
+            fl.right = DirectX::XMFLOAT3{ 1.0f, 0.0f, 0.0f };
+            fl.castShadows = true;
+            fl.type = LocalLightType::Area;
+            fl.position = DirectX::XMFLOAT3{ center.x, bMin.y - 0.08f, center.z };
+            fl.halfWidth = std::clamp(0.5f * (bMax.x - bMin.x), 0.35f, 1.25f);
+            fl.halfHeight = std::clamp(0.5f * (bMax.z - bMin.z), 0.35f, 1.25f);
+            fl.intensity = 35000.0f;
+            fl.range = 10.0f;
+            fl.sourceRadius = std::max(fl.halfWidth, fl.halfHeight);
+            if (nearestIdx != std::numeric_limits<size_t>::max()) {
+                outScene.lights[nearestIdx] = fl;
+                lightPositions[nearestIdx] = fl.position;
+            } else {
+                outScene.lights.push_back(fl);
+                lightPositions.push_back(fl.position);
+            }
+        } else if (isSpotFixture) {
+            CpuLocalLight fl{};
+            fl.stableId = (nearestIdx != std::numeric_limits<size_t>::max()) ? outScene.lights[nearestIdx].stableId : nextStableLightId++;
+            fl.color = tint;
+            fl.direction = DirectX::XMFLOAT3{ 0.0f, -1.0f, 0.0f };
+            fl.right = DirectX::XMFLOAT3{ 1.0f, 0.0f, 0.0f };
+            fl.castShadows = true;
+            fl.type = LocalLightType::Spot;
+            fl.position = DirectX::XMFLOAT3{ center.x, bMin.y - 0.10f, center.z };
+            fl.innerConeAngle = DirectX::XMConvertToRadians(22.0f);
+            fl.outerConeAngle = DirectX::XMConvertToRadians(48.0f);
+            fl.intensity = 65000.0f;
+            fl.range = 12.0f;
+            fl.sourceRadius = 0.08f;
+            if (nearestIdx != std::numeric_limits<size_t>::max()) {
+                outScene.lights[nearestIdx] = fl;
+                lightPositions[nearestIdx] = fl.position;
+            } else {
+                outScene.lights.push_back(fl);
+                lightPositions.push_back(fl.position);
+            }
+        } else if (nearestIdx == std::numeric_limits<size_t>::max()) {
+            CpuLocalLight fl{};
+            fl.stableId = nextStableLightId++;
+            fl.color = tint;
+            fl.direction = DirectX::XMFLOAT3{ 0.0f, -1.0f, 0.0f };
+            fl.right = DirectX::XMFLOAT3{ 1.0f, 0.0f, 0.0f };
+            fl.castShadows = true;
+            fl.type = LocalLightType::Point;
+            fl.position = DirectX::XMFLOAT3{ center.x, center.y - 0.05f, center.z };
+            fl.intensity = 45000.0f;
+            fl.range = 9.0f;
+            fl.sourceRadius = 0.08f;
+            outScene.lights.push_back(fl);
+            lightPositions.push_back(fl.position);
+        }
+    }
 
     return !outScene.primitives.empty() && !outScene.instances.empty();
 }
@@ -1959,6 +2170,51 @@ MeshletScene::CpuSceneData MeshletScene::BuildProceduralIcosphere(Dx12Context& d
         .normalMatrix = identity,
         .flipWinding = false,
     });
+
+    // 3-light studio rig exercising Point, Spot, and Rectangular Area lights + shadows.
+    {
+        CpuLocalLight pt{};
+        pt.stableId = 1001;
+        pt.type = LocalLightType::Point;
+        pt.position = DirectX::XMFLOAT3{ 2.6f, 1.6f, -1.8f };
+        pt.color = DirectX::XMFLOAT3{ 1.0f, 0.72f, 0.42f };
+        pt.intensity = 60000.0f;
+        pt.range = 12.0f;
+        pt.sourceRadius = 0.12f;
+        pt.castShadows = true;
+        scene.lights.push_back(pt);
+
+        CpuLocalLight sp{};
+        sp.stableId = 1002;
+        sp.type = LocalLightType::Spot;
+        sp.position = DirectX::XMFLOAT3{ -2.4f, 2.2f, -2.0f };
+        sp.direction = LocalLightSystem::Normalize3(DirectX::XMFLOAT3{ 2.4f, -2.2f, 2.0f }, DirectX::XMFLOAT3{ 0.0f, -1.0f, 0.0f });
+        DirectX::XMFLOAT3 spUp{};
+        LocalLightSystem::BuildOrthonormalBasis(sp.direction, DirectX::XMFLOAT3{ 0.0f, 1.0f, 0.0f }, sp.right, spUp);
+        sp.color = DirectX::XMFLOAT3{ 0.45f, 0.75f, 1.0f };
+        sp.intensity = 90000.0f;
+        sp.range = 14.0f;
+        sp.sourceRadius = 0.10f;
+        sp.innerConeAngle = DirectX::XMConvertToRadians(18.0f);
+        sp.outerConeAngle = DirectX::XMConvertToRadians(36.0f);
+        sp.castShadows = true;
+        scene.lights.push_back(sp);
+
+        CpuLocalLight ar{};
+        ar.stableId = 1003;
+        ar.type = LocalLightType::Area;
+        ar.position = DirectX::XMFLOAT3{ 0.0f, 2.6f, 1.8f };
+        ar.direction = LocalLightSystem::Normalize3(DirectX::XMFLOAT3{ 0.0f, -2.6f, -1.8f }, DirectX::XMFLOAT3{ 0.0f, -1.0f, 0.0f });
+        ar.right = DirectX::XMFLOAT3{ 1.0f, 0.0f, 0.0f };
+        ar.color = DirectX::XMFLOAT3{ 1.0f, 0.94f, 0.86f };
+        ar.intensity = 80000.0f;
+        ar.range = 14.0f;
+        ar.halfWidth = 0.85f;
+        ar.halfHeight = 0.55f;
+        ar.sourceRadius = 0.85f;
+        ar.castShadows = true;
+        scene.lights.push_back(ar);
+    }
     return scene;
 }
 

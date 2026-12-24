@@ -2,6 +2,7 @@
 
 #include "EternaPolyRadixSort.hpp"
 #include "EternaPolyTypes.hpp"
+#include "ShadowQuality.hpp"
 
 #include <D3D12MemAlloc.h>
 #include <DirectXMath.h>
@@ -24,7 +25,10 @@ struct EternaPolyRenderOptions {
     bool enableConeCull = true;
     bool enableHzbCull = true;
     bool enableSwRaster = true;
-    bool enableShadows = true;
+    ShadowQuality sunShadowQuality = ShadowQuality::High;
+    ShadowQuality localShadowQuality = ShadowQuality::High;
+    bool enableLocalLights = true;
+    bool enableFlashlight = false;
     uint32_t viewMode = 0u;
 };
 
@@ -130,8 +134,14 @@ public:
     [[nodiscard]] uint32_t GetCurrHzbMip0SrvIndex() const noexcept {
         return m_hzbPyramids[m_currHzbIdx].mipSrvIndices.empty() ? UINT32_MAX : m_hzbPyramids[m_currHzbIdx].mipSrvIndices[0];
     }
+    [[nodiscard]] uint32_t GetCurrHzbMipSrvIndex(uint32_t mip) const noexcept {
+        const auto& srvs = m_hzbPyramids[m_currHzbIdx].mipSrvIndices;
+        return (mip < srvs.size()) ? srvs[mip] : UINT32_MAX;
+    }
     [[nodiscard]] uint32_t GetCurrHzbFullSrvIndex() const noexcept { return m_hzbPyramids[m_currHzbIdx].fullSrvIndex; }
     [[nodiscard]] uint32_t GetHzbMipCount() const noexcept { return m_hzbPyramids[m_currHzbIdx].mipCount; }
+    [[nodiscard]] uint32_t GetHzbWidth() const noexcept { return m_hzbPyramids[m_currHzbIdx].width; }
+    [[nodiscard]] uint32_t GetHzbHeight() const noexcept { return m_hzbPyramids[m_currHzbIdx].height; }
 
     [[nodiscard]] const EternaPolyCullingStats& GetLastStats() const noexcept { return m_lastStats; }
 

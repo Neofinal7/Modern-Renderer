@@ -135,7 +135,8 @@ void SceneConstants::Update(
     uint32_t transmittanceLutSrvIndex,
     uint32_t linearClampSamplerIndex,
     const DirectX::XMFLOAT3& atmosphereScales,
-    const EternaShadowSceneBindings& eternaShadowBindings) noexcept {
+    const EternaShadowSceneBindings& eternaShadowBindings,
+    const LocalLightsSceneBindings& localLightBindings) noexcept {
     const uint32_t idx = bufferIndex % kBufferCount;
     if (!m_buffers[idx].mapped) {
         return;
@@ -179,6 +180,18 @@ void SceneConstants::Update(
     data.eternaShadowPageTableSrvIndex = eternaShadowBindings.pageTableSrvIndex;
     data.eternaShadowPhysicalPoolSrvIndex = eternaShadowBindings.physicalPoolSrvIndex;
     data.eternaShadowFlags = eternaShadowBindings.flags;
+    data.localLightsSrvIndex = localLightBindings.localLightsSrvIndex;
+    data.clusterLightMasksSrvIndex = localLightBindings.clusterLightMasksSrvIndex;
+    data.localShadowViewsSrvIndex = localLightBindings.localShadowViewsSrvIndex;
+    data.localLightCount = localLightBindings.localLightCount;
+    data.lightTileCountX = localLightBindings.tileCountX;
+    data.lightTileCountY = localLightBindings.tileCountY;
+    data.lightClusterSliceCount = localLightBindings.clusterSliceCount;
+    data.localLightFlags = localLightBindings.flags;
+    data.clusterZMin = localLightBindings.clusterZMin;
+    data.clusterZMax = localLightBindings.clusterZMax;
+    data.clusterInvLogZRange = localLightBindings.clusterInvLogZRange;
+    data.clusterPad0 = 0u;
 
     std::memcpy(m_buffers[idx].mapped, &data, sizeof(data));
 }

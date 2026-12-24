@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceneConstants.hpp"
+#include "ShadowQuality.hpp"
 
 #include <D3D12MemAlloc.h>
 #include <DirectXMath.h>
@@ -45,7 +46,22 @@ struct alignas(16) EternaShadowFrameConstantsData {
     uint32_t maxDrawClusters = 0;
     uint32_t shadowCmpSamplerIndex = 0;
     float twoTanSunRadius = 0.0093f;
-    uint32_t pad0 = 0;
+    uint32_t localShadowViewsSrvIndex = UINT32_MAX;
+    uint32_t activeLocalViewCount = 0;
+    uint32_t localInvalidateAll = 0;
+    float localShadowErrorThresholdPx = 1.75f;
+    uint32_t activeClipmapLevels = 8u;
+    uint32_t sunFilterMode = kShadowFilterPcf8;
+    uint32_t sunPageMargin = 6u;
+    uint32_t sunPhysPageBudget = 1024u;
+    float sunFadeStartRatio = 0.82f;
+    float sunSearchMaxWorld = 0.18f;
+    uint32_t localFilterMode = kShadowFilterPcf8;
+    uint32_t localPageMargin = 4u;
+    uint32_t localPhysPageBudget = 768u;
+    uint32_t localMarkStridePx = 2u;
+    uint32_t localDirtyViewIndicesSrvIndex = UINT32_MAX;
+    uint32_t tierPad1 = 0u;
 };
 static_assert((sizeof(EternaShadowFrameConstantsData) % 16) == 0, "EternaShadowFrameConstantsData must be 16-byte aligned.");
 
@@ -66,8 +82,16 @@ struct EternaShadowStats {
     uint32_t requestedPages = 0;
     uint32_t cachedHits = 0;
     uint32_t dirtyPages = 0;
+    uint32_t sunDirtyPages = 0;
     uint32_t opaqueClusters = 0;
     uint32_t maskClusters = 0;
+    uint32_t localRequestedPages = 0;
+    uint32_t localCachedHits = 0;
+    uint32_t localDirtyPages = 0;
+    uint32_t localAllocFails = 0;
+    uint32_t localOpaqueClusters = 0;
+    uint32_t localMaskClusters = 0;
+    uint32_t activeLocalViews = 0;
     bool valid = false;
 };
 
@@ -78,16 +102,27 @@ public:
     static constexpr uint32_t kPagesPerLevel = 1024u;
     static constexpr uint32_t kVirtualSize = kPagesPerAxis * kPageSize; // 4096
     static constexpr uint32_t kClipmapLevels = 8u;
-    static constexpr uint32_t kTotalVirtualPages = kClipmapLevels * kPagesPerLevel; // 8192
-    static constexpr uint32_t kPhysPagesPerAxis = 32u;
-    static constexpr uint32_t kMaxPhysicalPages = kPhysPagesPerAxis * kPhysPagesPerAxis; // 1024
-    static constexpr uint32_t kPhysicalPoolSize = kPhysPagesPerAxis * kPageSize; // 4096
+    static constexpr uint32_t kSunVirtualPages = kClipmapLevels * kPagesPerLevel; // 8192
+    static constexpr uint32_t kMaxLocalShadowViews = 576u;
+    static constexpr uint32_t kLocalPagesPerAxis = 8u;
+    static constexpr uint32_t kLocalPagesPerView = 64u;
+    static constexpr uint32_t kLocalVirtualSize = kLocalPagesPerAxis * kPageSize; // 1024
+    static constexpr uint32_t kLocalVirtualPages = 16384u; // compact variable-size table (1/4/16/64 pages per view)
+    static constexpr uint32_t kTotalVirtualPages = kSunVirtualPages + kLocalVirtualPages; // 24576
+    static constexpr uint32_t kPhysPagesX = 64u;
+    static constexpr uint32_t kPhysPagesY = 56u;
+    static constexpr uint32_t kSunMaxPhysicalPages = 2048u; // [0..2047]
+    static constexpr uint32_t kLocalPhysPageOffset = kSunMaxPhysicalPages;
+    static constexpr uint32_t kLocalMaxPhysicalPages = 1536u; // [2048..3583] (96 MB local pool)
+    static constexpr uint32_t kMaxPhysicalPages = kSunMaxPhysicalPages + kLocalMaxPhysicalPages; // 3584
+    static constexpr uint32_t kPhysicalPoolWidth = kPhysPagesX * kPageSize; // 8192
+    static constexpr uint32_t kPhysicalPoolHeight = kPhysPagesY * kPageSize; // 7168
     static constexpr uint32_t kFrameCount = 3u; // matches Dx12Context::kBackBufferCount
-    static constexpr uint32_t kMaxBvhQueueCapacity = 512u * 1024u;
+    static constexpr uint32_t kMaxBvhQueueCapacity = 1024u * 1024u;
     static constexpr uint32_t kMaxCandidateGroupCapacity = 512u * 1024u;
-    static constexpr uint32_t kMaxDrawClusterCapacity = 512u * 1024u;
-    static constexpr uint32_t kCounterCount = 16u;
-    static constexpr float kBaseClipmapExtent = 8.0f; // level 0 = 8m (1.95mm/texel)
+    static constexpr uint32_t kMaxDrawClusterCapacity = 1024u * 1024u;
+    static constexpr uint32_t kCounterCount = 25u;
+    static constexpr float kBaseClipmapExtent = 8.0f; // level 0 = 8m on Ultra/Eterna
     static constexpr uint32_t kFlagEnabled = 1u << 0u;
 
     EternaShadowMap() = default;
@@ -109,18 +144,19 @@ public:
         const EternaPolyScene& scene,
         uint32_t screenWidth,
         uint32_t screenHeight,
-        bool enableShadows);
+        ShadowQuality sunShadowQuality,
+        ShadowQuality localShadowQuality,
+        uint32_t localShadowViewsSrvIndex = UINT32_MAX,
+        uint32_t activeLocalViewCount = 0u,
+        bool localInvalidateAll = false);
 
     // Records EternaShadow page marking, allocation, cache clearing, culling, and UAV-only rasterization.
-    // Expects `depthBuffer` in SHADER_RESOURCE layout with valid resolved depth.
-    // Leaves `m_physicalPool` and `m_pageTableBuffers[curr]` in SHADER_RESOURCE layout for shading.
     void Execute(
         ID3D12GraphicsCommandList10* commandList,
         ID3D12RootSignature* rootSignature,
         uint32_t sceneCbvIndex,
         uint32_t depthSrvIndex,
-        const EternaPolyScene& scene,
-        bool enableShadows);
+        const EternaPolyScene& scene);
 
     void RecordStatsReadback(ID3D12GraphicsCommandList10* commandList, uint32_t backBufferIndex);
     [[nodiscard]] const EternaShadowStats& GetLastStats() const noexcept { return m_lastStats; }
@@ -139,7 +175,8 @@ public:
         DirectX::XMFLOAT3& outLightUp,
         DirectX::XMFLOAT3& outLightForward,
         float& outDepthOriginZ,
-        float& outDepthHalfRange) noexcept;
+        float& outDepthHalfRange,
+        float baseClipmapExtent = kBaseClipmapExtent) noexcept;
 
 private:
     struct GpuBuffer {
@@ -190,23 +227,32 @@ private:
     // Pipelines
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_clearCountersPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_cacheShiftPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_localCacheShiftPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_markPagesPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_markLocalPagesPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildFreeListPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_assignPagesPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildClearIndPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_clearDirtyPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildDirtyMaskPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildLocalDirtyMaskPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_instanceCullPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_localInstanceCullPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_bvhTraversePso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_localBvhTraversePso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_groupCutPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_localGroupCutPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_buildIndirectPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_localBuildIndirectPso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_rasterOpaquePso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_rasterMaskPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_localRasterOpaquePso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_localRasterMaskPso;
 
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_dispatchCmdSig;
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_dispatchMeshCmdSig;
 
-    // Physical page pool (4096x4096 R32_UINT, Reverse-Z depth bits)
+    // Physical page pool (8192x4096 R32_UINT, Reverse-Z depth bits = 2048 pages)
     Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_physicalPoolAlloc;
     uint32_t m_physicalPoolSrvIndex = UINT32_MAX;
     uint32_t m_physicalPoolUavIndex = UINT32_MAX;
@@ -223,6 +269,9 @@ private:
     GpuBuffer m_dirtyPagesBuffer;
     GpuBuffer m_dirtyRowMasksBuffer;
     GpuBuffer m_levelDirtyFlagsBuffer;
+    GpuBuffer m_localDirtyMasksBuffer;
+    GpuBuffer m_localViewDirtyFlagsBuffer;
+    GpuBuffer m_localDirtyViewIndicesBuffer;
 
     // Culling queues & indirect buffers
     GpuBuffer m_bvhQueueA;
@@ -249,6 +298,9 @@ private:
     uint32_t m_frameId = 0;
     uint32_t m_screenWidth = 0;
     uint32_t m_screenHeight = 0;
+    uint32_t m_activeLocalViewCount = 0;
+    ShadowQuality m_sunQuality = ShadowQuality::Off;
+    ShadowQuality m_localQuality = ShadowQuality::Off;
     std::array<EternaShadowPageOrigin, kClipmapLevels> m_prevOrigins{};
     DirectX::XMFLOAT3 m_prevSunDir{ 0.0f, 1.0f, 0.0f };
     bool m_hasPrevState = false;

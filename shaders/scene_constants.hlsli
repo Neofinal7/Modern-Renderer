@@ -26,4 +26,19 @@ struct SceneConstants {
     uint               eternaShadowPageTableSrvIndex;
     uint               eternaShadowPhysicalPoolSrvIndex;
     uint               eternaShadowFlags;
+    // Offset 320: Local lights & 3D clustered culling (256-bit mask per cluster)
+    uint               localLightsSrvIndex;
+    uint               clusterLightMasksSrvIndex;
+    uint               localShadowViewsSrvIndex;
+    uint               localLightCount;
+    // Offset 336
+    uint               lightTileCountX;
+    uint               lightTileCountY;
+    uint               lightClusterSliceCount;
+    uint               localLightFlags;
+    // Offset 352
+    float              clusterZMin;
+    float              clusterZMax;
+    float              clusterInvLogZRange;
+    uint               clusterPad0;
 };

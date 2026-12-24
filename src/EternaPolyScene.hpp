@@ -72,6 +72,7 @@ public:
         std::vector<EternaPolyCluster> clusters;
         std::vector<MaterialData> materials;
         std::vector<EternaPolyInstanceData> instances;
+        std::vector<CpuLocalLight> lights;
         std::vector<std::vector<uint8_t>> pagePayloads;
         std::vector<std::vector<uint32_t>> pageGroups;       // per page: global group indices
         std::vector<std::vector<uint32_t>> pageParentPages;  // per page: unique parent page dependencies
@@ -108,6 +109,7 @@ public:
     [[nodiscard]] uint64_t GetSourceUniqueTriangles() const noexcept { return m_sourceUniqueTriangles; }
     [[nodiscard]] uint64_t GetTotalInstancedTriangles() const noexcept { return m_totalInstancedTriangles; }
     [[nodiscard]] const EternaPolyStreamingStats& GetStreamingStats() const noexcept { return m_streamingStats; }
+    [[nodiscard]] const std::vector<CpuLocalLight>& GetSceneLights() const noexcept { return m_sceneLights; }
 
     [[nodiscard]] uint32_t GetPrimInfoSrvIndex() const noexcept { return m_primInfoBuffer.srvIndex; }
     [[nodiscard]] uint32_t GetBvhNodesSrvIndex() const noexcept { return m_bvhNodesBuffer.srvIndex; }
@@ -215,4 +217,5 @@ private:
     uint64_t m_sourceUniqueTriangles = 0;
     uint64_t m_totalInstancedTriangles = 0;
     EternaPolyStreamingStats m_streamingStats{};
+    std::vector<CpuLocalLight> m_sceneLights;
 };

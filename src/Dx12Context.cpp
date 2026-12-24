@@ -941,7 +941,10 @@ bool Dx12Context::RenderFrame(
         .enableConeCull = debugOptions.cullingEnabled,
         .enableHzbCull = debugOptions.cullingEnabled && debugOptions.enableHzbCull,
         .enableSwRaster = debugOptions.enableSwRaster && m_eternaPolyPipeline.SupportsSwRaster(),
-        .enableShadows = debugOptions.enableShadows,
+        .sunShadowQuality = debugOptions.sunShadowQuality,
+        .localShadowQuality = debugOptions.localShadowQuality,
+        .enableLocalLights = debugOptions.enableLocalLights,
+        .enableFlashlight = debugOptions.enableFlashlight,
         .viewMode = debugOptions.viewMode,
     };
 
@@ -956,7 +959,12 @@ bool Dx12Context::RenderFrame(
         uiData.cullingEnabled = debugOptions.cullingEnabled;
         uiData.hzbEnabled = eternaPolyOptions.enableHzbCull;
         uiData.swRasterEnabled = eternaPolyOptions.enableSwRaster;
-        uiData.shadowsEnabled = eternaPolyOptions.enableShadows;
+        uiData.sunShadowQualityName = GetShadowQualityName(eternaPolyOptions.sunShadowQuality);
+        uiData.localShadowQualityName = GetShadowQualityName(eternaPolyOptions.localShadowQuality);
+        uiData.sunShadowsOn = (eternaPolyOptions.sunShadowQuality != ShadowQuality::Off);
+        uiData.localShadowsOn = (eternaPolyOptions.localShadowQuality != ShadowQuality::Off);
+        uiData.localLightsEnabled = eternaPolyOptions.enableLocalLights;
+        uiData.flashlightEnabled = eternaPolyOptions.enableFlashlight;
         uiData.swRasterSupported = isEternaPoly && m_eternaPolyPipeline.SupportsSwRaster();
         uiData.errorThresholdPx = eternaPolyOptions.errorThresholdPx;
         uiData.viewModeName = GetViewModeName(debugOptions.viewMode);
@@ -1021,8 +1029,20 @@ bool Dx12Context::RenderFrame(
             if (eternaShadowStats.valid) {
                 uiData.eternaShadowReqPages = eternaShadowStats.requestedPages;
                 uiData.eternaShadowCachedHits = eternaShadowStats.cachedHits;
-                uiData.eternaShadowDirtyPages = eternaShadowStats.dirtyPages;
+                uiData.eternaShadowDirtyPages = eternaShadowStats.sunDirtyPages;
+                uiData.localShadowReqPages = eternaShadowStats.localRequestedPages;
+                uiData.localShadowCachedHits = eternaShadowStats.localCachedHits;
+                uiData.localShadowDirtyPages = eternaShadowStats.localDirtyPages;
+                uiData.localShadowAllocFails = eternaShadowStats.localAllocFails;
             }
+            const LocalLightStats& llStats = m_eternaPolyPipeline.GetLocalLightSystem().GetStats();
+            uiData.localLightCount = llStats.totalLights;
+            uiData.localShadowLights = llStats.activeShadowLights;
+            uiData.localShadowViews = llStats.activeShadowViews;
+            uiData.localViews1024 = llStats.views1024;
+            uiData.localViews512 = llStats.views512;
+            uiData.localViews256 = llStats.views256;
+            uiData.localViews128 = llStats.views128;
         } else {
             uiData.sourceTriangles = m_meshletScene.GetTotalTriangleCount();
             uiData.instanceCount = m_meshletScene.GetInstanceCount();
@@ -1033,10 +1053,12 @@ bool Dx12Context::RenderFrame(
         }
     }
 
-    const EternaShadowSceneBindings eternaShadowBindings = isEternaPoly
-        ? m_eternaPolyPipeline.BeginEternaShadowFrame(
-              backBufferIndex, camera, sunSettings, m_width, m_height, debugOptions.enableShadows)
-        : EternaShadowSceneBindings{};
+    const EternaPolyPipeline::LightingAndShadowBindings lightingBindings = isEternaPoly
+        ? m_eternaPolyPipeline.BeginLightingAndShadowFrame(
+              backBufferIndex, camera, sunSettings, m_width, m_height,
+              debugOptions.sunShadowQuality, debugOptions.localShadowQuality,
+              debugOptions.enableLocalLights, debugOptions.enableFlashlight, debugOptions.deltaSeconds)
+        : EternaPolyPipeline::LightingAndShadowBindings{};
 
     m_sceneConstants.Update(
         backBufferIndex,
@@ -1046,7 +1068,8 @@ bool Dx12Context::RenderFrame(
         m_sunAtmosphere.GetTransmittanceLutSrvIndex(),
         m_samplerManager.GetDefaultLinearClampIndex(),
         m_sunAtmosphere.GetAtmosphereScales(),
-        eternaShadowBindings);
+        lightingBindings.eternaShadow,
+        lightingBindings.localLights);
 
     HRESULT hr = frame.commandAllocator->Reset();
     if (FAILED(hr)) {

@@ -29,6 +29,7 @@ public:
     void Update(float deltaSeconds, const InputState& input) noexcept;
 
     [[nodiscard]] DirectX::XMFLOAT3 GetPosition() const noexcept { return m_position; }
+    [[nodiscard]] float GetNearZ() const noexcept { return m_nearZ; }
     [[nodiscard]] DirectX::XMFLOAT3 GetForward() const noexcept;
     [[nodiscard]] DirectX::XMMATRIX GetViewMatrix() const noexcept;
     [[nodiscard]] DirectX::XMMATRIX GetProjectionMatrix() const noexcept;

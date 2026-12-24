@@ -7,6 +7,7 @@
 #include "SceneConstants.hpp"
 #include "SunAtmosphere.hpp"
 #include "EternaShadowMap.hpp"
+#include "LocalLightSystem.hpp"
 
 #include <clusterlod.h>
 #include <meshoptimizer.h>
@@ -454,16 +455,29 @@ void TestProductionHdrPipeline() {
 void TestSceneConstantsAndEv100() {
     static_assert(sizeof(DirectionalLightData) == 32);
     static_assert(alignof(DirectionalLightData) == 16);
-    static_assert(sizeof(SceneConstantsData) == 320);
+    static_assert(sizeof(SceneConstantsData) == 368);
     static_assert(offsetof(SceneConstantsData, atmosphereScales) == 288);
     static_assert(offsetof(SceneConstantsData, eternaShadowCbvIndex) == 304);
     static_assert(offsetof(SceneConstantsData, eternaShadowFlags) == 316);
+    static_assert(offsetof(SceneConstantsData, localLightsSrvIndex) == 320);
+    static_assert(offsetof(SceneConstantsData, clusterLightMasksSrvIndex) == 324);
+    static_assert(offsetof(SceneConstantsData, clusterZMin) == 352);
     static_assert((sizeof(SceneConstantsData) % 16) == 0);
     static_assert(sizeof(EternaShadowClipmapLevel) == 80);
     static_assert(sizeof(EternaShadowPhysicalPageMeta) == 16);
     static_assert((sizeof(EternaShadowFrameConstantsData) % 16) == 0);
+    static_assert(sizeof(GpuLocalLight) == 96);
+    static_assert(sizeof(EternaLocalShadowView) == 256);
+    static_assert(EternaShadowMap::kMaxLocalShadowViews == 576u);
+    static_assert(EternaShadowMap::kLocalVirtualPages == 16384u);
+    static_assert(EternaShadowMap::kTotalVirtualPages == 24576u);
     static_assert(EternaShadowMap::kVirtualSize == EternaShadowMap::kPagesPerAxis * EternaShadowMap::kPageSize);
-    static_assert(EternaShadowMap::kTotalVirtualPages == EternaShadowMap::kClipmapLevels * EternaShadowMap::kPagesPerLevel);
+    static_assert(EternaShadowMap::kSunVirtualPages == EternaShadowMap::kClipmapLevels * EternaShadowMap::kPagesPerLevel);
+    static_assert(EternaShadowMap::kTotalVirtualPages == EternaShadowMap::kSunVirtualPages + EternaShadowMap::kLocalVirtualPages);
+    static_assert(EternaShadowMap::kMaxPhysicalPages == EternaShadowMap::kPhysPagesX * EternaShadowMap::kPhysPagesY);
+    static_assert(EternaShadowMap::kLocalPhysPageOffset == EternaShadowMap::kSunMaxPhysicalPages);
+    static_assert(EternaShadowMap::kMaxPhysicalPages == EternaShadowMap::kSunMaxPhysicalPages + EternaShadowMap::kLocalMaxPhysicalPages);
+    static_assert(EternaShadowMap::kLocalMaxPhysicalPages == 1536u);
     static_assert(sizeof(TransmittanceLutRootConstants) == 16 * sizeof(uint32_t));
     static_assert(sizeof(SkySunRootConstants) == 16 * sizeof(uint32_t));
     static_assert(SunAtmosphere::kTransmittanceLutWidth == 256);
@@ -1153,6 +1167,231 @@ void TestHomogeneousBarycentricsAndUvGradients() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// 11. Local Light Shadows (Point Cube 92°, Spot, Rect Area) Tests
+// -----------------------------------------------------------------------------
+void TestLocalLights() {
+    auto mulRowVec = [](const DirectX::XMFLOAT3& p, const DirectX::XMFLOAT4X4& m) noexcept {
+        return DirectX::XMFLOAT4{
+            p.x * m._11 + p.y * m._21 + p.z * m._31 + m._41,
+            p.x * m._12 + p.y * m._22 + p.z * m._32 + m._42,
+            p.x * m._13 + p.y * m._23 + p.z * m._33 + m._43,
+            p.x * m._14 + p.y * m._24 + p.z * m._34 + m._44,
+        };
+    };
+
+    // 1. Point cube 6-face seam guard (92° FOV -> 45° cube edge maps inside |ndc| <= 0.97)
+    //    and exact Reverse-Z depth linearization round-trip.
+    {
+        CpuLocalLight pt{};
+        pt.type = LocalLightType::Point;
+        pt.position = DirectX::XMFLOAT3{ 1.5f, 3.0f, -2.0f };
+        pt.range = 12.0f;
+        pt.sourceRadius = 0.08f;
+        std::array<EternaLocalShadowView, 6> faces{};
+        LocalLightSystem::BuildPointCubeShadowViews(pt, 0u, 0u, faces);
+
+        // Point exactly on the +X/+Y 45-degree seam at 4m distance
+        const DirectX::XMFLOAT3 seamPt{ pt.position.x + 4.0f, pt.position.y + 4.0f, pt.position.z };
+        CHECK(LocalLightSystem::SelectPointCubeFace({ 4.0f, 4.0f, 0.0f }) == 0u);
+        const DirectX::XMFLOAT4 clip0 = mulRowVec(seamPt, faces[0].viewProj);
+        CHECK(clip0.w > 0.0f);
+        const float ndcX0 = clip0.x / clip0.w;
+        const float ndcY0 = clip0.y / clip0.w;
+        const float ndcZ0 = clip0.z / clip0.w;
+        CHECK(std::abs(ndcX0) <= 0.97f && std::abs(ndcY0) <= 0.97f);
+        const float zLin = faces[0].depthB / std::max(ndcZ0 - faces[0].depthA, 1e-6f);
+        CHECK(std::abs(zLin - 4.0f) < 1e-3f);
+    }
+
+    // 2. Spot cone angles & smooth attenuation
+    {
+        float cosOuter = 0.0f, invDelta = 0.0f;
+        LocalLightSystem::ComputeSpotAngleParams(DirectX::XMConvertToRadians(15.0f), DirectX::XMConvertToRadians(30.0f), cosOuter, invDelta);
+        CHECK(cosOuter > 0.86f && cosOuter < 0.87f);
+        CHECK(invDelta > 0.0f);
+
+        CpuLocalLight sp{};
+        sp.type = LocalLightType::Spot;
+        sp.position = { 0.0f, 5.0f, 0.0f };
+        sp.direction = { 0.0f, -1.0f, 0.0f };
+        sp.range = 10.0f;
+        sp.sourceRadius = 0.08f;
+        sp.innerConeAngle = DirectX::XMConvertToRadians(15.0f);
+        sp.outerConeAngle = DirectX::XMConvertToRadians(30.0f);
+        const EternaLocalShadowView v = LocalLightSystem::BuildSpotShadowView(sp, 1u, 0u);
+        const DirectX::XMFLOAT4 cCenter = mulRowVec({ 0.0f, 1.0f, 0.0f }, v.viewProj);
+        CHECK(cCenter.w > 0.0f);
+        CHECK(std::abs(cCenter.x / cCenter.w) < 1e-5f);
+        CHECK(std::abs(cCenter.y / cCenter.w) < 1e-5f);
+        CHECK(cCenter.z / cCenter.w > 0.0f && cCenter.z / cCenter.w < 1.0f);
+    }
+
+    // 3. Rect area back-offset clips behind the rect (z < 0 or z > w) & diffuse irradiance matches analytical ceiling fixture
+    {
+        CpuLocalLight ar{};
+        ar.type = LocalLightType::Area;
+        ar.position = { 0.0f, 3.0f, 0.0f };
+        ar.direction = { 0.0f, -1.0f, 0.0f };
+        ar.right = { 1.0f, 0.0f, 0.0f };
+        ar.halfWidth = 1.0f;
+        ar.halfHeight = 1.0f;
+        ar.range = 10.0f;
+        const EternaLocalShadowView av = LocalLightSystem::BuildAreaShadowView(ar, 2u, 0u);
+
+        // Point strictly behind the rect plane should fail Reverse-Z near clip (ndc.z > 1)
+        CHECK(av.backOffset > 0.25f);
+        const DirectX::XMFLOAT4 behind = mulRowVec({ 0.0f, 3.25f, 0.0f }, av.viewProj);
+        CHECK((behind.z / std::max(behind.w, 1e-6f)) > 1.0f);
+
+        // Compact page-table packing & f16 half-dims packing round-trip
+        const uint32_t packedPt = LocalLightSystem::PackPagesPerAxisAndOffset(4u, 12345u);
+        CHECK(LocalLightSystem::UnpackPagesPerAxis(packedPt) == 4u);
+        CHECK(LocalLightSystem::UnpackPageTableOffset(packedPt) == 12345u);
+        const uint32_t packedHd = LocalLightSystem::PackHalfDims(0.85f, 0.55f);
+        float uw = 0.0f, uh = 0.0f;
+        LocalLightSystem::UnpackHalfDims(packedHd, uw, uh);
+        CHECK(std::abs(uw - 0.85f) < 0.002f && std::abs(uh - 0.55f) < 0.002f);
+
+        // Point cube compact page-table offsets advance by pagesPerAxis^2 per face
+        CpuLocalLight cp{};
+        cp.type = LocalLightType::Point;
+        cp.position = { 0.0f, 2.0f, 0.0f };
+        cp.range = 10.0f;
+        std::array<EternaLocalShadowView, 6> c256{};
+        LocalLightSystem::BuildPointCubeShadowViews(cp, 0u, 0u, c256, 256u, 320u);
+        for (uint32_t f = 0; f < 6u; ++f) {
+            CHECK(LocalLightSystem::UnpackPagesPerAxis(c256[f].pagesPerAxisAndOffset) == 2u);
+            CHECK(LocalLightSystem::UnpackPageTableOffset(c256[f].pagesPerAxisAndOffset) == 320u + f * 4u);
+        }
+
+        // Point in front of the rect on the floor should produce finite positive irradiance factor
+        const float irrFront = LocalLightSystem::ComputeRectAreaDiffuseIrradianceFactor(
+            { 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f },
+            ar.position, ar.direction, ar.right, ar.halfWidth, ar.halfHeight);
+        CHECK(irrFront > 0.05f && irrFront < 0.5f);
+
+        // Point behind the single-sided rect must receive 0 irradiance
+        const float irrBack = LocalLightSystem::ComputeRectAreaDiffuseIrradianceFactor(
+            { 0.0f, 4.0f, 0.0f }, { 0.0f, -1.0f, 0.0f },
+            ar.position, ar.direction, ar.right, ar.halfWidth, ar.halfHeight);
+        CHECK(irrBack == 0.0f);
+    }
+
+    // 4. LH view-space tile frustum plane orientation regression check
+    {
+        auto cross3 = [](const DirectX::XMFLOAT3& a, const DirectX::XMFLOAT3& b) noexcept {
+            return LocalLightSystem::Cross3(a, b);
+        };
+        auto norm3 = [](const DirectX::XMFLOAT3& v) noexcept {
+            return LocalLightSystem::Normalize3(v, DirectX::XMFLOAT3{ 0.0f, 0.0f, 1.0f });
+        };
+        const auto dot3 = LocalLightSystem::Dot3;
+
+        // Tile centered around view ray (0, 0, 1) with +X right, +Y up, +Z forward (LH)
+        const DirectX::XMFLOAT3 tl{ -0.25f,  0.25f, 1.0f };
+        const DirectX::XMFLOAT3 tr{  0.25f,  0.25f, 1.0f };
+        const DirectX::XMFLOAT3 bl{ -0.25f, -0.25f, 1.0f };
+        const DirectX::XMFLOAT3 br{  0.25f, -0.25f, 1.0f };
+
+        const DirectX::XMFLOAT3 planeLeft   = norm3(cross3(tl, bl));
+        const DirectX::XMFLOAT3 planeRight  = norm3(cross3(br, tr));
+        const DirectX::XMFLOAT3 planeTop    = norm3(cross3(tr, tl));
+        const DirectX::XMFLOAT3 planeBottom = norm3(cross3(bl, br));
+
+        const DirectX::XMFLOAT3 pIn{ 0.0f, 0.0f, 5.0f };
+        CHECK(dot3(pIn, planeLeft) > 0.0f);
+        CHECK(dot3(pIn, planeRight) > 0.0f);
+        CHECK(dot3(pIn, planeTop) > 0.0f);
+        CHECK(dot3(pIn, planeBottom) > 0.0f);
+
+        CHECK(dot3({ -5.0f,  0.0f, 5.0f }, planeLeft) < 0.0f);
+        CHECK(dot3({  5.0f,  0.0f, 5.0f }, planeRight) < 0.0f);
+        CHECK(dot3({  0.0f,  5.0f, 5.0f }, planeTop) < 0.0f);
+        CHECK(dot3({  0.0f, -5.0f, 5.0f }, planeBottom) < 0.0f);
+    }
+
+    // 5. ShadowQuality tier monotonicity, parsing & smooth distance fade
+    {
+        ShadowQuality parsed = ShadowQuality::Off;
+        CHECK(ParseShadowQuality(L"off", parsed) && parsed == ShadowQuality::Off);
+        CHECK(ParseShadowQuality(L"low", parsed) && parsed == ShadowQuality::Low);
+        CHECK(ParseShadowQuality(L"medium", parsed) && parsed == ShadowQuality::Medium);
+        CHECK(ParseShadowQuality(L"high", parsed) && parsed == ShadowQuality::High);
+        CHECK(ParseShadowQuality(L"ultra", parsed) && parsed == ShadowQuality::Ultra);
+        CHECK(ParseShadowQuality(L"eterna", parsed) && parsed == ShadowQuality::Eterna);
+        CHECK(std::strcmp(GetShadowQualityName(ShadowQuality::Eterna), "Eterna") == 0);
+
+        for (uint32_t i = 1u; i + 1u < static_cast<uint32_t>(ShadowQuality::Count); ++i) {
+            const auto aSun = GetSunShadowTierConfig(static_cast<ShadowQuality>(i));
+            const auto bSun = GetSunShadowTierConfig(static_cast<ShadowQuality>(i + 1u));
+            CHECK(bSun.activeClipmapLevels >= aSun.activeClipmapLevels);
+            CHECK(bSun.physicalPageBudget >= aSun.physicalPageBudget);
+            CHECK(bSun.errorThresholdPx <= aSun.errorThresholdPx);
+            CHECK(bSun.filterMode >= aSun.filterMode);
+
+            const auto aLoc = GetLocalShadowTierConfig(static_cast<ShadowQuality>(i));
+            const auto bLoc = GetLocalShadowTierConfig(static_cast<ShadowQuality>(i + 1u));
+            CHECK(bLoc.maxShadowViews >= aLoc.maxShadowViews);
+            CHECK(bLoc.maxShadowDistance >= aLoc.maxShadowDistance);
+            CHECK(bLoc.physicalPageBudget >= aLoc.physicalPageBudget);
+            CHECK(bLoc.errorThresholdPx <= aLoc.errorThresholdPx);
+            CHECK(bLoc.filterMode >= aLoc.filterMode);
+        }
+
+        const auto highLoc = GetLocalShadowTierConfig(ShadowQuality::High);
+        CHECK(ComputeLocalShadowDistanceFade(highLoc, 1.0f) == 1.0f);
+        CHECK(ComputeLocalShadowDistanceFade(highLoc, highLoc.maxShadowDistance) == 0.0f);
+        const float midFade = ComputeLocalShadowDistanceFade(highLoc, highLoc.maxShadowDistance * 0.86f);
+        CHECK(midFade > 0.05f && midFade < 0.95f);
+
+        // Hysteresis prevents thrashing around tier512Dist
+        const float thresh = highLoc.tier512Dist;
+        CHECK(SelectLocalShadowVirtualSize(highLoc, thresh * 1.05f, 12.0f, 512u) == 512u);
+        CHECK(SelectLocalShadowVirtualSize(highLoc, thresh * 0.95f, 12.0f, 256u) == 256u);
+        CHECK(SelectLocalShadowVirtualSize(highLoc, thresh * 0.80f, 12.0f, 256u) == 512u);
+        CHECK(SelectLocalShadowVirtualSize(highLoc, thresh * 1.20f, 12.0f, 512u) == 256u);
+    }
+
+    // 6. 3D clustered light Z-slice mapping & invertibility
+    {
+        CHECK(LocalLightSystem::ComputeClusterSlice(0.05f) == 0u);
+        CHECK(LocalLightSystem::ComputeClusterSlice(LocalLightSystem::kClusterZMin) == 0u);
+        CHECK(LocalLightSystem::ComputeClusterSlice(LocalLightSystem::kClusterZMax * 2.0f) == LocalLightSystem::kClusterSlices - 1u);
+        for (uint32_t s = 0u; s < LocalLightSystem::kClusterSlices; ++s) {
+            const float z0 = LocalLightSystem::ComputeClusterSliceNearZ(s, 0.02f);
+            const float z1 = LocalLightSystem::ComputeClusterSliceFarZ(s);
+            CHECK(z1 > z0);
+            if (s > 0u) {
+                const float zMid = 0.5f * (z0 + z1);
+                CHECK(LocalLightSystem::ComputeClusterSlice(zMid) == s);
+            }
+        }
+    }
+
+    // 7. Conservative off-axis perspective sphere NDC bounds containment test
+    {
+        const float cx = 5.0f, cy = -3.0f, cz = 5.0f, r = 2.0f, zNear = 0.15f, cotHalf = 1.0f;
+        float minX = 0.0f, maxX = 0.0f, minY = 0.0f, maxY = 0.0f;
+        CHECK(LocalLightSystem::ComputeConservativePerspectiveSphereNdc(cx, cy, cz, r, zNear, cotHalf, minX, maxX, minY, maxY));
+        for (int ix = -1; ix <= 1; ++ix) {
+            for (int iy = -1; iy <= 1; ++iy) {
+                for (int iz = -1; iz <= 1; ++iz) {
+                    const float len = std::sqrt(static_cast<float>(ix * ix + iy * iy + iz * iz));
+                    if (len < 1e-4f) continue;
+                    const float px = cx + r * (ix / len);
+                    const float py = cy + r * (iy / len);
+                    const float pz = cz + r * (iz / len);
+                    const float nx = (px / pz) * cotHalf;
+                    const float ny = (py / pz) * cotHalf;
+                    CHECK(nx >= minX - 1e-5f && nx <= maxX + 1e-5f);
+                    CHECK(ny >= minY - 1e-5f && ny <= maxY + 1e-5f);
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1167,6 +1406,7 @@ int main() {
     TestEternaPolyNormalFlipErrorBound();
     TestSwRasterTopLeftSharedEdgeExclusivity();
     TestHomogeneousBarycentricsAndUvGradients();
+    TestLocalLights();
     std::printf("All ModernRenderer unit tests PASSED.\n");
     return 0;
 }

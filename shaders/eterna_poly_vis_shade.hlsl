@@ -461,6 +461,10 @@ void VisShadeCS(uint3 dtid : SV_DispatchThreadID) {
         hdrOut[px] = float4(EvaluateEternaShadowDebugColor(scene, worldPos), 1.0f);
         return;
     }
+    if (activeViewMode == VIEW_MODE_LOCAL_LIGHT_TILES) {
+        hdrOut[px] = float4(EvaluateLocalLightsAndShadowsDebug(scene, worldPos, worldNormal, float2(px)), 1.0f);
+        return;
+    }
 
     const float3 sunLightDir = scene.sun.sunDirection;
     const float3 sunTransmittance = ComputeWaveUniformSunTransmittance(scene, sunLightDir);

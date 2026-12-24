@@ -44,6 +44,11 @@ bool EternaPolyPipeline::Initialize(
         return false;
     }
 
+    if (!m_localLights.Initialize(dx12, width, height)) {
+        Shutdown(dx12);
+        return false;
+    }
+
     std::fprintf(
         stderr,
         "[ETERNAPOLY] Pipeline ready (%ux%u, SW Raster: %s).\n",
@@ -69,10 +74,14 @@ bool EternaPolyPipeline::Resize(
     if (!m_visibility.Resize(dx12, depthBuffer, width, height)) {
         return false;
     }
+    if (!m_localLights.Resize(dx12, width, height)) {
+        return false;
+    }
     return true;
 }
 
 void EternaPolyPipeline::Shutdown(Dx12Context& dx12) {
+    m_localLights.Shutdown(dx12);
     m_eternaShadow.Shutdown(dx12);
     m_visibility.Shutdown(dx12);
     m_culling.Shutdown(dx12);
@@ -80,18 +89,49 @@ void EternaPolyPipeline::Shutdown(Dx12Context& dx12) {
     m_initialized = false;
 }
 
-EternaShadowSceneBindings EternaPolyPipeline::BeginEternaShadowFrame(
+EternaPolyPipeline::LightingAndShadowBindings EternaPolyPipeline::BeginLightingAndShadowFrame(
     uint32_t backBufferIndex,
     const Camera& camera,
     const SunLightSettings& sunSettings,
     uint32_t screenWidth,
     uint32_t screenHeight,
-    bool enableShadows) {
+    ShadowQuality sunShadowQuality,
+    ShadowQuality localShadowQuality,
+    bool enableLocalLights,
+    bool enableFlashlight,
+    float deltaSeconds) {
+    LightingAndShadowBindings out{};
     if (!m_initialized) {
-        return EternaShadowSceneBindings{};
+        return out;
     }
-    return m_eternaShadow.BeginFrame(
-        backBufferIndex, camera, sunSettings, m_scene, screenWidth, screenHeight, enableShadows);
+    uint32_t localShadowViewsSrv = UINT32_MAX;
+    uint32_t activeLocalViews = 0u;
+    bool localInvalidateAll = false;
+    const ShadowQuality effectiveLocalShadowQuality = enableLocalLights ? localShadowQuality : ShadowQuality::Off;
+    out.localLights = m_localLights.BeginFrame(
+        backBufferIndex,
+        camera,
+        m_scene.GetSceneLights(),
+        enableLocalLights,
+        effectiveLocalShadowQuality,
+        enableFlashlight,
+        deltaSeconds,
+        localShadowViewsSrv,
+        activeLocalViews,
+        localInvalidateAll);
+    out.eternaShadow = m_eternaShadow.BeginFrame(
+        backBufferIndex,
+        camera,
+        sunSettings,
+        m_scene,
+        screenWidth,
+        screenHeight,
+        sunShadowQuality,
+        effectiveLocalShadowQuality,
+        localShadowViewsSrv,
+        activeLocalViews,
+        localInvalidateAll);
+    return out;
 }
 
 void EternaPolyPipeline::PrepareFrame(
@@ -190,15 +230,35 @@ void EternaPolyPipeline::RenderVisibilityAndShade(
         options.enableSwRaster);
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterSwDsv);
 
-    // EternaShadow Maps (uses resolved HZB Mip 0 directly — zero extra depth transitions)
-    if (options.enableShadows) {
+    // 1. 3D clustered local light culling (256-bit masks, HZB tile max-depth culled, uploads VRAM copies)
+    if (options.enableLocalLights) {
+        const uint32_t mipCount = m_culling.GetHzbMipCount();
+        const uint32_t hzbMip = (mipCount > 0u) ? std::min(4u, mipCount - 1u) : 0u;
+        uint32_t hzbW = m_culling.GetHzbWidth();
+        uint32_t hzbH = m_culling.GetHzbHeight();
+        for (uint32_t m = 0u; m < hzbMip; ++m) {
+            hzbW = std::max(1u, hzbW >> 1u);
+            hzbH = std::max(1u, hzbH >> 1u);
+        }
+        m_localLights.ExecuteClusterCull(
+            commandList,
+            rootSignature,
+            (mipCount > 0u) ? m_culling.GetCurrHzbMipSrvIndex(hzbMip) : UINT32_MAX,
+            hzbW,
+            hzbH,
+            hzbMip);
+    }
+
+    // 2. Unified EternaShadow Maps (partitioned sun clipmaps + local distance-tiered VSMs)
+    const bool anyShadows = (options.sunShadowQuality != ShadowQuality::Off) ||
+        (options.enableLocalLights && options.localShadowQuality != ShadowQuality::Off);
+    if (anyShadows) {
         m_eternaShadow.Execute(
             commandList,
             rootSignature,
             sceneCbvIndex,
             m_culling.GetCurrHzbMip0SrvIndex(),
-            m_scene,
-            true);
+            m_scene);
     }
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterEternaShadow);
 
