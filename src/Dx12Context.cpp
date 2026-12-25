@@ -1019,13 +1019,25 @@ bool Dx12Context::RenderFrame(
         uiData.gpuTimingsValid = timings.valid;
         if (timings.valid) {
             uiData.gpuFrameMs = timings.frameMs;
-            uiData.cullMs = timings.clearVisMs + timings.cullMs + timings.radixSortMs;
+            uiData.clearVisMs = timings.clearVisMs;
+            uiData.cullMs = timings.cullMs;
+            uiData.radixSortMs = timings.radixSortMs;
             uiData.visRasterMs = timings.visRasterMs;
-            uiData.hzbMs = timings.hzbMs + timings.swDsvMs;
+            uiData.hzbMs = timings.hzbMs;
+            uiData.swDsvMs = timings.swDsvMs;
+            uiData.localLightCullMs = timings.localLightCullMs;
+            uiData.eternaShadowOnlyMs = timings.eternaShadowOnlyMs;
             uiData.eternaShadowMs = timings.eternaShadowMs;
+            uiData.visGbufferMs = timings.visGbufferMs;
+            uiData.sunShadowMaskMs = timings.sunShadowMaskMs;
+            uiData.deferredLightMs = timings.deferredLightMs;
             uiData.visShadeMs = timings.visShadeMs;
             uiData.skyMs = timings.skyMs;
             uiData.alphaBlendMs = timings.alphaBlendMs;
+            uiData.taaMs = timings.taaMs;
+            uiData.autoExposureMs = timings.autoExposureMs;
+            uiData.bloomMs = timings.bloomMs;
+            uiData.tonemapMs = timings.tonemapMs;
             uiData.postProcessMs = timings.postProcessMs;
             uiData.overlayMs = timings.overlayMs;
         }

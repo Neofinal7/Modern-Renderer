@@ -116,13 +116,25 @@ struct OverlayUiData {
     float cameraMoveSpeed = 0.0f;
     bool gpuTimingsValid = false;
     double gpuFrameMs = 0.0;
+    double clearVisMs = 0.0;
     double cullMs = 0.0;
+    double radixSortMs = 0.0;
     double visRasterMs = 0.0;
     double hzbMs = 0.0;
+    double swDsvMs = 0.0;
+    double localLightCullMs = 0.0;
+    double eternaShadowOnlyMs = 0.0;
     double eternaShadowMs = 0.0;
+    double visGbufferMs = 0.0;
+    double sunShadowMaskMs = 0.0;
+    double deferredLightMs = 0.0;
     double visShadeMs = 0.0;
     double skyMs = 0.0;
     double alphaBlendMs = 0.0;
+    double taaMs = 0.0;
+    double autoExposureMs = 0.0;
+    double bloomMs = 0.0;
+    double tonemapMs = 0.0;
     double postProcessMs = 0.0;
     double overlayMs = 0.0;
 

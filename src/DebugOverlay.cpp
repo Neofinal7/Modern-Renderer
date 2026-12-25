@@ -1240,18 +1240,29 @@ void DebugOverlay::RebuildStaticBackground(const OverlayUiData& data) {
 
     // Static pass labels
     {
-        int32_t ly = kSparkY + kSparkH + 10;
-        const int32_t rowStep = data.isEternaPoly ? 19 : 26;
         if (data.isEternaPoly) {
-            const char* names[7] = {
-                "Cull (2-Phase)", "VisRaster (HW+SW)", "HZB Build",
-                "EternaShadow", "VisShade (CS)", "Sky + AlphaBlend", "Post + Overlay"
+            constexpr int32_t kColGap = 16;
+            constexpr int32_t kColW = (kLeftW - kPadX * 2 - kColGap) / 2; // 232px
+            constexpr int32_t kRowStep = 16;
+            const int32_t startY = kSparkY + kSparkH + 8;
+            const char* names[18] = {
+                "ClearVis", "Cull (2P)", "RadixSort",
+                "VisRaster", "HZB Build", "SW DSV",
+                "LightCull", "Shadows", "VisGBuffer",
+                "SunMask", "DefLight", "Sky",
+                "AlphaBlend", "TAA", "AutoExp",
+                "Bloom", "Tonemap", "Overlay"
             };
-            for (const char* name : names) {
-                drawStaticText(kMarginX + kPadX, ly + 1, kColTextLabel, m_uiFont, name);
-                ly += rowStep;
+            for (int32_t i = 0; i < 18; ++i) {
+                const int32_t col = i / 9;
+                const int32_t row = i % 9;
+                const int32_t lx = kMarginX + kPadX + col * (kColW + kColGap);
+                const int32_t ly = startY + row * kRowStep;
+                drawStaticText(lx, ly + 1, kColTextLabel, m_smallFont, names[i]);
             }
         } else {
+            int32_t ly = kSparkY + kSparkH + 10;
+            const int32_t rowStep = 26;
             const char* names[3] = { "LOD0 Opaque+Mask", "Sky + AlphaBlend", "Tonemap + UI" };
             for (const char* name : names) {
                 drawStaticText(kMarginX + kPadX, ly + 1, kColTextLabel, m_uiFont, name);
@@ -1739,39 +1750,74 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         Rgba c1;
     };
 
-    PassBar bars[7]{};
-    int32_t barCount = 0;
-    if (data.isEternaPoly) {
-        bars[barCount++] = { data.cullMs, MakeRgba(56, 189, 248, 240), MakeRgba(14, 165, 233, 240) };
-        bars[barCount++] = { data.visRasterMs, MakeRgba(129, 140, 248, 245), MakeRgba(99, 102, 241, 245) };
-        bars[barCount++] = { data.hzbMs, MakeRgba(45, 212, 191, 235), MakeRgba(20, 184, 166, 235) };
-        bars[barCount++] = { data.eternaShadowMs, MakeRgba(251, 191, 36, 240), MakeRgba(245, 158, 11, 240) };
-        bars[barCount++] = { data.visShadeMs, MakeRgba(192, 132, 252, 240), MakeRgba(168, 85, 247, 240) };
-        bars[barCount++] = { data.skyMs + data.alphaBlendMs, MakeRgba(96, 165, 250, 235), MakeRgba(59, 130, 246, 235) };
-        bars[barCount++] = { data.postProcessMs + data.overlayMs, MakeRgba(244, 114, 182, 235), MakeRgba(236, 72, 153, 235) };
-    } else {
-        bars[barCount++] = { data.visShadeMs, MakeRgba(245, 158, 11, 240), MakeRgba(217, 119, 6, 240) };
-        bars[barCount++] = { data.skyMs + data.alphaBlendMs, MakeRgba(96, 165, 250, 235), MakeRgba(59, 130, 246, 235) };
-        bars[barCount++] = { data.postProcessMs + data.overlayMs, MakeRgba(244, 114, 182, 235), MakeRgba(236, 72, 153, 235) };
-    }
-
     const double barDenom = std::max(0.25, data.gpuTimingsValid ? data.gpuFrameMs : 1.0);
-    constexpr int32_t kBarLabelW = 128;
-    constexpr int32_t kBarValueW = 68;
-    const int32_t barTrackX = kMarginX + kPadX + kBarLabelW;
-    const int32_t barTrackW = kLeftW - kPadX * 2 - kBarLabelW - kBarValueW;
-    const int32_t rowStep = data.isEternaPoly ? 19 : 26;
+    if (data.isEternaPoly) {
+        const PassBar bars[18]{
+            { data.clearVisMs,         MakeRgba(125, 211, 252, 235), MakeRgba(56, 189, 248, 235) },
+            { data.cullMs,             MakeRgba(56, 189, 248, 240),  MakeRgba(14, 165, 233, 240) },
+            { data.radixSortMs,        MakeRgba(99, 102, 241, 240),  MakeRgba(79, 70, 229, 240) },
+            { data.visRasterMs,        MakeRgba(129, 140, 248, 245), MakeRgba(99, 102, 241, 245) },
+            { data.hzbMs,              MakeRgba(45, 212, 191, 235),  MakeRgba(20, 184, 166, 235) },
+            { data.swDsvMs,            MakeRgba(52, 211, 153, 235),  MakeRgba(16, 185, 129, 235) },
+            { data.localLightCullMs,   MakeRgba(253, 224, 71, 240),  MakeRgba(234, 179, 8, 240) },
+            { data.eternaShadowOnlyMs, MakeRgba(251, 191, 36, 240),  MakeRgba(245, 158, 11, 240) },
+            { data.visGbufferMs,       MakeRgba(216, 180, 254, 240), MakeRgba(192, 132, 252, 240) },
+            { data.sunShadowMaskMs,    MakeRgba(251, 146, 60, 240),  MakeRgba(234, 88, 12, 240) },
+            { data.deferredLightMs,    MakeRgba(192, 132, 252, 240), MakeRgba(168, 85, 247, 240) },
+            { data.skyMs,              MakeRgba(96, 165, 250, 235),  MakeRgba(59, 130, 246, 235) },
+            { data.alphaBlendMs,       MakeRgba(59, 130, 246, 235),  MakeRgba(37, 99, 235, 235) },
+            { data.taaMs,              MakeRgba(244, 114, 182, 235), MakeRgba(236, 72, 153, 235) },
+            { data.autoExposureMs,     MakeRgba(251, 113, 133, 235), MakeRgba(244, 63, 94, 235) },
+            { data.bloomMs,            MakeRgba(253, 186, 116, 235), MakeRgba(249, 115, 22, 235) },
+            { data.tonemapMs,          MakeRgba(232, 121, 249, 235), MakeRgba(217, 70, 239, 235) },
+            { data.overlayMs,          MakeRgba(148, 163, 184, 235), MakeRgba(100, 116, 139, 235) },
+        };
 
-    for (int32_t i = 0; i < barCount; ++i) {
-        const auto& b = bars[i];
-        const float frac = data.gpuTimingsValid ? static_cast<float>(std::clamp(b.ms / barDenom, 0.0, 1.0)) : 0.0f;
-        DrawProgressBar(dib, kStridePx, barTrackX, ly + 4, barTrackW, 8, frac, b.c0, b.c1);
-        if (data.gpuTimingsValid) {
-            drawTextRight(kMarginX + kLeftW - kPadX, ly + 1, kColTextPrimary, m_font, "%5.2f ms", b.ms);
-        } else {
-            drawTextRight(kMarginX + kLeftW - kPadX, ly + 1, kColTextMuted, m_font, "  -- ms");
+        constexpr int32_t kColGap = 16;
+        constexpr int32_t kColW = (kLeftW - kPadX * 2 - kColGap) / 2; // 232px
+        constexpr int32_t kLabelW = 74;
+        constexpr int32_t kValueW = 58;
+        constexpr int32_t kBarTrackW = kColW - kLabelW - kValueW; // 100px
+        constexpr int32_t kRowStep = 16;
+        const int32_t startY = kSparkY + kSparkH + 8;
+
+        for (int32_t i = 0; i < 18; ++i) {
+            const int32_t col = i / 9;
+            const int32_t row = i % 9;
+            const int32_t colX = kMarginX + kPadX + col * (kColW + kColGap);
+            const int32_t rowY = startY + row * kRowStep;
+            const auto& b = bars[i];
+            const float frac = data.gpuTimingsValid ? static_cast<float>(std::clamp(b.ms / barDenom, 0.0, 1.0)) : 0.0f;
+            DrawProgressBar(dib, kStridePx, colX + kLabelW, rowY + 4, kBarTrackW, 6, frac, b.c0, b.c1);
+            if (data.gpuTimingsValid) {
+                drawTextRight(colX + kColW, rowY, kColTextPrimary, m_font, "%4.2f ms", b.ms);
+            } else {
+                drawTextRight(colX + kColW, rowY, kColTextMuted, m_font, "  -- ms");
+            }
         }
-        ly += rowStep;
+    } else {
+        const PassBar bars[3]{
+            { data.visShadeMs, MakeRgba(245, 158, 11, 240), MakeRgba(217, 119, 6, 240) },
+            { data.skyMs + data.alphaBlendMs, MakeRgba(96, 165, 250, 235), MakeRgba(59, 130, 246, 235) },
+            { data.postProcessMs + data.overlayMs, MakeRgba(244, 114, 182, 235), MakeRgba(236, 72, 153, 235) },
+        };
+        constexpr int32_t kBarLabelW = 128;
+        constexpr int32_t kBarValueW = 68;
+        const int32_t barTrackX = kMarginX + kPadX + kBarLabelW;
+        const int32_t barTrackW = kLeftW - kPadX * 2 - kBarLabelW - kBarValueW;
+        const int32_t rowStep = 26;
+
+        for (int32_t i = 0; i < 3; ++i) {
+            const auto& b = bars[i];
+            const float frac = data.gpuTimingsValid ? static_cast<float>(std::clamp(b.ms / barDenom, 0.0, 1.0)) : 0.0f;
+            DrawProgressBar(dib, kStridePx, barTrackX, ly + 4, barTrackW, 8, frac, b.c0, b.c1);
+            if (data.gpuTimingsValid) {
+                drawTextRight(kMarginX + kLeftW - kPadX, ly + 1, kColTextPrimary, m_font, "%5.2f ms", b.ms);
+            } else {
+                drawTextRight(kMarginX + kLeftW - kPadX, ly + 1, kColTextMuted, m_font, "  -- ms");
+            }
+            ly += rowStep;
+        }
     }
 
     // ---- RIGHT CARD: Scene, Streaming, Culling & Shadows ----
