@@ -15,7 +15,8 @@ using LoadingProgressFn = std::function<void(float progress, const char* stage)>
 //  - scrolling perspective grid & twinkling parallax starfield
 //  - rotating 3D wireframe icosphere reacting to cursor & clicks
 //  - shimmering progress bar, live stage text, elapsed timer, and rotating quips
-//  - playable "Meshlet Pop" mini-game (click glowing meshlets, SPACE for pulse wave)
+//  - playable "Meshlet Pop" mini-game using real meshoptimizer-built 3D meshlets
+//    (click glowing meshlet clusters to shatter their triangles, SPACE for pulse wave)
 // while DX12 and scene assets initialize on a worker thread.
 class LoadingScreen final {
 public:
@@ -51,19 +52,61 @@ private:
         Golden = 2,
     };
 
+    struct MeshletVec3 {
+        float x = 0.0f;
+        float y = 0.0f;
+        float z = 0.0f;
+    };
+
+    struct MeshletObjectTri {
+        uint16_t i0 = 0;
+        uint16_t i1 = 0;
+        uint16_t i2 = 0;
+        uint32_t meshletId = 0;
+        MeshletVec3 normal{};
+        COLORREF color = RGB(56, 189, 248);
+    };
+
+    // Real 3D mesh partitioned by meshoptimizer into color-coded meshlet patches.
+    struct MeshletObject {
+        uint32_t meshletCount = 0;
+        std::vector<MeshletVec3> verts;
+        std::vector<MeshletObjectTri> tris;
+    };
+
     struct Target {
         float x = 0.0f;
         float y = 0.0f;
         float vx = 0.0f;
         float vy = 0.0f;
-        float radius = 20.0f;
-        float angle = 0.0f;
-        float spin = 1.0f;
+        float radius = 26.0f;
+        float angleX = 0.0f;
+        float angleY = 0.0f;
+        float angleZ = 0.0f;
+        float spinX = 1.0f;
+        float spinY = 1.2f;
+        float spinZ = 0.6f;
         float life = 0.0f;
         float maxLife = 8.0f;
+        size_t meshletIndex = 0;
         TargetKind kind = TargetKind::Standard;
         COLORREF color = RGB(56, 189, 248);
-        uint8_t sides = 6;
+    };
+
+    struct ShatteredTri {
+        float x = 0.0f;
+        float y = 0.0f;
+        float vx = 0.0f;
+        float vy = 0.0f;
+        float angle = 0.0f;
+        float spin = 0.0f;
+        float age = 0.0f;
+        float maxAge = 0.75f;
+        COLORREF color = RGB(255, 255, 255);
+        // Triangle vertices relative to its centroid (in screen pixels).
+        float p0x = 0.0f, p0y = 0.0f;
+        float p1x = 0.0f, p1y = 0.0f;
+        float p2x = 0.0f, p2y = 0.0f;
     };
 
     struct Particle {
@@ -104,9 +147,12 @@ private:
     void PopTarget(size_t index, int width, int height, bool fromPulse);
     void TriggerPulse(int width, int height);
     void SpawnBurst(float x, float y, COLORREF color, int count, float minSpeed, float maxSpeed);
+    void SpawnMeshletShatter(const Target& target, float drawScale, int shakeX, int shakeY);
     void SpawnRing(float x, float y, COLORREF color, float startR, float endR, float maxAge, int thickness);
     void SpawnPopup(float x, float y, const std::wstring& text, COLORREF color);
     void InitStars();
+    void InitMeshlets();
+    void DrawMeshletCluster(HDC dc, const Target& target, float cx, float cy, float drawScale, float vis) const;
     void DrawBackgroundGrid(HDC dc, int w, int h, float elapsedSec) const;
     void DrawIcosphere(HDC dc, float cx, float cy, float radius, float elapsedSec, float flare) const;
     void ReleaseFonts() noexcept;
@@ -154,7 +200,10 @@ private:
 
     std::mt19937 m_rng{};
     std::vector<Star> m_stars;
+    std::vector<MeshletObject> m_meshletObjects;
+    MeshletObject m_cardSphere;
     std::vector<Target> m_targets;
+    std::vector<ShatteredTri> m_shatteredTris;
     std::vector<Particle> m_particles;
     std::vector<Ring> m_rings;
     std::vector<FloatingText> m_popups;
