@@ -50,6 +50,16 @@ struct FrameDebugOptions {
     bool showStatsOverlay = true;
     bool taaEnabled = true;
     float taaSharpen = 0.16f;
+    float taaFeedbackMin = 0.04f;
+    float taaFeedbackMax = 0.45f;
+    float taaVarianceGamma = 1.50f;
+    bool enableAo = true;
+    float aoRadius = 1.25f;
+    float aoIntensity = 1.35f;
+    float aoThickness = 0.45f;
+    bool enableContactShadows = true;
+    float contactShadowDistance = 1.75f;
+    float contactShadowThickness = 0.25f;
     float cpuFrameMs = 0.0f;
     float fps = 0.0f;
     float cameraMoveSpeed = 0.0f;

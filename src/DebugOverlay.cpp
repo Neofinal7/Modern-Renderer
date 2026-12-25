@@ -569,14 +569,14 @@ constexpr int32_t kMidY = kHeaderY + kHeaderH + kCardGap; // 66
 constexpr int32_t kLeftW = 508;
 constexpr int32_t kRightW = kHudW - kLeftW - kCardGap; // 422px
 constexpr int32_t kRightX = kMarginX + kLeftW + kCardGap;
-constexpr int32_t kMidH = 236;
+constexpr int32_t kMidH = 264;
 constexpr int32_t kSparkH = 38;
 constexpr int32_t kSparkY = kMidY + 11 + 17 + 8; // 102
-constexpr int32_t kCtrlY = kMidY + kMidH + kCardGap; // 312
-constexpr int32_t kCtrlH = 190;
-constexpr int32_t kHintY = kCtrlY + kCtrlH + 8; // 510
+constexpr int32_t kCtrlY = kMidY + kMidH + kCardGap; // 340
+constexpr int32_t kCtrlH = 246;
+constexpr int32_t kHintY = kCtrlY + kCtrlH + 8; // 594
 constexpr int32_t kHintH = 26;
-constexpr uint32_t kFullPanelH = static_cast<uint32_t>(kHintY + kHintH + 10); // 546
+constexpr uint32_t kFullPanelH = static_cast<uint32_t>(kHintY + kHintH + 10); // 630
 constexpr uint32_t kStridePx = DebugOverlay::kRowPitch / DebugOverlay::kBytesPerPixel;
 } // namespace HudLayout
 
@@ -1057,6 +1057,16 @@ uint64_t DebugOverlay::ComputeControlHash(const OverlayUiData& data) const noexc
     HashValue(h, data.flashlightEnabled);
     HashValue(h, data.taaEnabled);
     HashValue(h, data.taaSharpen);
+    HashValue(h, data.taaFeedbackMin);
+    HashValue(h, data.taaFeedbackMax);
+    HashValue(h, data.taaVarianceGamma);
+    HashValue(h, data.enableAo);
+    HashValue(h, data.aoRadius);
+    HashValue(h, data.aoIntensity);
+    HashValue(h, data.aoThickness);
+    HashValue(h, data.enableContactShadows);
+    HashValue(h, data.contactShadowDistance);
+    HashValue(h, data.contactShadowThickness);
     HashValue(h, data.autoExposureEnabled);
     HashValue(h, data.bloomEnabled);
     HashValue(h, data.errorThresholdPx);
@@ -1243,19 +1253,20 @@ void DebugOverlay::RebuildStaticBackground(const OverlayUiData& data) {
         if (data.isEternaPoly) {
             constexpr int32_t kColGap = 16;
             constexpr int32_t kColW = (kLeftW - kPadX * 2 - kColGap) / 2; // 232px
-            constexpr int32_t kRowStep = 16;
+            constexpr int32_t kRowStep = 15;
             const int32_t startY = kSparkY + kSparkH + 8;
-            const char* names[18] = {
+            const char* names[21] = {
                 "ClearVis", "Cull (2P)", "RadixSort",
                 "VisRaster", "HZB Build", "SW DSV",
                 "LightCull", "Shadows", "VisGBuffer",
-                "SunMask", "DefLight", "Sky",
+                "SunMask", "VBAO Main", "VBAO Den",
+                "ContactSh", "DefLight", "Sky",
                 "AlphaBlend", "TAA", "AutoExp",
                 "Bloom", "Tonemap", "Overlay"
             };
-            for (int32_t i = 0; i < 18; ++i) {
-                const int32_t col = i / 9;
-                const int32_t row = i % 9;
+            for (int32_t i = 0; i < 21; ++i) {
+                const int32_t col = i / 11;
+                const int32_t row = i % 11;
                 const int32_t lx = kMarginX + kPadX + col * (kColW + kColGap);
                 const int32_t ly = startY + row * kRowStep;
                 drawStaticText(lx, ly + 1, kColTextLabel, m_smallFont, names[i]);
@@ -1453,12 +1464,31 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     };
 
     auto drawButton = [&](OverlayButtonId id, int32_t x, int32_t y, int32_t minW, int32_t h,
-                          ButtonStyle style, const char* label) -> int32_t {
+                          ButtonStyle style, const char* label, int32_t maxW = 0) -> int32_t {
         const bool isStepper = (minW <= 26);
         const bool hasDot = !isStepper && (style == ButtonStyle::ActiveOn || style == ButtonStyle::ActiveOff);
-        const SIZE sz = measureText(m_uiBoldFont, label);
         const int32_t dotPad = hasDot ? 10 : 0;
-        const int32_t w = std::max(minW, static_cast<int32_t>(sz.cx) + (isStepper ? 10 : 18) + dotPad);
+        const int32_t padX = isStepper ? 10 : 18;
+        std::string displayLabel = label ? label : "";
+        SIZE sz = measureText(m_uiBoldFont, displayLabel.c_str());
+        if (maxW > 0) {
+            const int32_t maxTextW = std::max(0, maxW - padX - dotPad);
+            if (static_cast<int32_t>(sz.cx) > maxTextW) {
+                while (!displayLabel.empty()) {
+                    displayLabel.pop_back();
+                    std::string candidate = displayLabel + "...";
+                    sz = measureText(m_uiBoldFont, candidate.c_str());
+                    if (static_cast<int32_t>(sz.cx) <= maxTextW) {
+                        displayLabel = std::move(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        int32_t w = std::max(minW, static_cast<int32_t>(sz.cx) + padX + dotPad);
+        if (maxW > 0) {
+            w = std::min(w, maxW);
+        }
         const bool hovered = (m_hoveredButton == id && id != OverlayButtonId::None);
 
         Rgba fillTop = MakeRgba(34, 46, 66, 215);
@@ -1510,7 +1540,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         const int32_t contentW = w - (hasDot ? 10 : 0);
         const int32_t tx = contentX + std::max(0, (contentW - static_cast<int32_t>(sz.cx)) / 2);
         const int32_t ty = y + std::max(0, (h - static_cast<int32_t>(sz.cy)) / 2) - 1;
-        drawTextAt(tx, ty, textCol, m_uiBoldFont, "%s", label);
+        drawTextAt(tx, ty, textCol, m_uiBoldFont, "%s", displayLabel.c_str());
 
         if (id != OverlayButtonId::None) {
             m_buttons.push_back(ButtonRect{ id, x, y, w, h });
@@ -1633,7 +1663,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         const char* cullText = data.cullingEnabled ? "Cull: ON" : "Cull: OFF";
         const char* autoExpText = data.autoExposureEnabled ? "AutoExp: ON" : "AutoExp: OFF";
         const char* bloomText = data.bloomEnabled ? "Bloom: ON" : "Bloom: OFF";
-        char viewBuf[64];
+        char viewBuf[96];
         std::snprintf(viewBuf, sizeof(viewBuf), "View: %s", data.viewModeName.c_str());
         char tmBuf[48];
         std::snprintf(tmBuf, sizeof(tmBuf), "TM: %s", data.tonemapOperatorName.c_str());
@@ -1651,7 +1681,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
             taaText) + kBtnGap;
         bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "SHARP") + 5;
         bx += drawStepper(OverlayButtonId::TaaSharpenDown, OverlayButtonId::TaaSharpenUp, bx, cy, kBtnH, 42, sharpenBuf) + 10;
-        bx += drawButton(OverlayButtonId::CycleViewMode, bx, cy, 118, kBtnH, ButtonStyle::Neutral, viewBuf) + kBtnGap;
+        bx += drawButton(OverlayButtonId::CycleViewMode, bx, cy, 118, kBtnH, ButtonStyle::Neutral, viewBuf, 228) + kBtnGap;
         if (data.isEternaPoly) {
             bx += drawButton(
                 OverlayButtonId::CycleSunShadowQuality, bx, cy, 96, kBtnH,
@@ -1752,7 +1782,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
 
     const double barDenom = std::max(0.25, data.gpuTimingsValid ? data.gpuFrameMs : 1.0);
     if (data.isEternaPoly) {
-        const PassBar bars[18]{
+        const PassBar bars[21]{
             { data.clearVisMs,         MakeRgba(125, 211, 252, 235), MakeRgba(56, 189, 248, 235) },
             { data.cullMs,             MakeRgba(56, 189, 248, 240),  MakeRgba(14, 165, 233, 240) },
             { data.radixSortMs,        MakeRgba(99, 102, 241, 240),  MakeRgba(79, 70, 229, 240) },
@@ -1763,6 +1793,9 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
             { data.eternaShadowOnlyMs, MakeRgba(251, 191, 36, 240),  MakeRgba(245, 158, 11, 240) },
             { data.visGbufferMs,       MakeRgba(216, 180, 254, 240), MakeRgba(192, 132, 252, 240) },
             { data.sunShadowMaskMs,    MakeRgba(251, 146, 60, 240),  MakeRgba(234, 88, 12, 240) },
+            { data.vbaoMainMs,         MakeRgba(34, 211, 238, 240),  MakeRgba(6, 182, 212, 240) },
+            { data.vbaoDenoiseMs,      MakeRgba(103, 232, 249, 235), MakeRgba(34, 211, 238, 235) },
+            { data.contactShadowsMs,   MakeRgba(251, 191, 36, 235),  MakeRgba(217, 119, 6, 235) },
             { data.deferredLightMs,    MakeRgba(192, 132, 252, 240), MakeRgba(168, 85, 247, 240) },
             { data.skyMs,              MakeRgba(96, 165, 250, 235),  MakeRgba(59, 130, 246, 235) },
             { data.alphaBlendMs,       MakeRgba(59, 130, 246, 235),  MakeRgba(37, 99, 235, 235) },
@@ -1778,12 +1811,12 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         constexpr int32_t kLabelW = 74;
         constexpr int32_t kValueW = 58;
         constexpr int32_t kBarTrackW = kColW - kLabelW - kValueW; // 100px
-        constexpr int32_t kRowStep = 16;
+        constexpr int32_t kRowStep = 15;
         const int32_t startY = kSparkY + kSparkH + 8;
 
-        for (int32_t i = 0; i < 18; ++i) {
-            const int32_t col = i / 9;
-            const int32_t row = i % 9;
+        for (int32_t i = 0; i < 21; ++i) {
+            const int32_t col = i / 11;
+            const int32_t row = i % 11;
             const int32_t colX = kMarginX + kPadX + col * (kColW + kColGap);
             const int32_t rowY = startY + row * kRowStep;
             const auto& b = bars[i];
@@ -1933,7 +1966,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     const char* hzbText = data.hzbEnabled ? "HZB: ON" : "HZB: OFF";
     const bool swOn = data.swRasterEnabled && data.swRasterSupported;
     const char* swText = swOn ? "SW: ON" : "SW: OFF";
-    char viewBuf[64];
+    char viewBuf[96];
     std::snprintf(viewBuf, sizeof(viewBuf), "View: %s", data.viewModeName.c_str());
     char errBuf[32];
     std::snprintf(errBuf, sizeof(errBuf), "%.2f px", data.errorThresholdPx);
@@ -1999,7 +2032,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     }
     bx += drawButton(
         OverlayButtonId::CycleViewMode, bx, cy, 128, kBtnH,
-        ButtonStyle::Neutral, viewBuf) + 14;
+        ButtonStyle::Neutral, viewBuf, 340) + 14;
     if (data.isEternaPoly) {
         bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "ERR") + 6;
         drawStepper(OverlayButtonId::ErrorMinus, OverlayButtonId::ErrorPlus, bx, cy, kBtnH, 60, errBuf);
@@ -2077,6 +2110,56 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
     bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "ALPHA") + 5;
     bx += drawStepper(OverlayButtonId::HudAlphaDown, OverlayButtonId::HudAlphaUp, bx, cy, kBtnH, 44, alphaBuf) + 14;
     drawButton(OverlayButtonId::HudDensityCycle, bx, cy, 108, kBtnH, ButtonStyle::AccentInfo, hudBtnBuf);
+    cy += kBtnH + 7;
+
+    // Row 6: Ambient Occlusion & Contact Shadows tuning
+    if (data.isEternaPoly) {
+        char aoRadBuf[24], aoIntBuf[24], aoThkBuf[24], csDistBuf[24], csThkBuf[24];
+        std::snprintf(aoRadBuf, sizeof(aoRadBuf), "%.2fm", data.aoRadius);
+        std::snprintf(aoIntBuf, sizeof(aoIntBuf), "%.2f", data.aoIntensity);
+        std::snprintf(aoThkBuf, sizeof(aoThkBuf), "%.2f", data.aoThickness);
+        std::snprintf(csDistBuf, sizeof(csDistBuf), "%.2fm", data.contactShadowDistance);
+        std::snprintf(csThkBuf, sizeof(csThkBuf), "%.2f", data.contactShadowThickness);
+
+        bx = kMarginX + kPadX;
+        bx += drawButton(
+            OverlayButtonId::AoToggle, bx, cy, 70, kBtnH,
+            data.enableAo ? ButtonStyle::ActiveOn : ButtonStyle::ActiveOff,
+            data.enableAo ? "AO: ON" : "AO: OFF") + kBtnGap;
+        bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "Radius") + 4;
+        bx += drawStepper(OverlayButtonId::AoRadiusDown, OverlayButtonId::AoRadiusUp, bx, cy, kBtnH, 48, aoRadBuf) + 8;
+        bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "Power") + 4;
+        bx += drawStepper(OverlayButtonId::AoIntensityDown, OverlayButtonId::AoIntensityUp, bx, cy, kBtnH, 44, aoIntBuf) + 8;
+        bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "Thick") + 4;
+        bx += drawStepper(OverlayButtonId::AoThicknessDown, OverlayButtonId::AoThicknessUp, bx, cy, kBtnH, 44, aoThkBuf) + 12;
+
+        bx += drawButton(
+            OverlayButtonId::ContactShadowToggle, bx, cy, 76, kBtnH,
+            data.enableContactShadows ? ButtonStyle::ActiveOn : ButtonStyle::ActiveOff,
+            data.enableContactShadows ? "CS: ON" : "CS: OFF") + kBtnGap;
+        bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "Dist") + 4;
+        bx += drawStepper(OverlayButtonId::ContactShadowDistDown, OverlayButtonId::ContactShadowDistUp, bx, cy, kBtnH, 48, csDistBuf) + 8;
+        bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "Thick") + 4;
+        drawStepper(OverlayButtonId::ContactShadowThickDown, OverlayButtonId::ContactShadowThickUp, bx, cy, kBtnH, 44, csThkBuf);
+        cy += kBtnH + 7;
+    }
+
+    // Row 7: TAA tuning (defaults: Min 0.04, Max 0.45, Clamp 1.50)
+    {
+        char minBuf[24], maxBuf[24], gammaBuf[24];
+        std::snprintf(minBuf, sizeof(minBuf), "%.2f", data.taaFeedbackMin);
+        std::snprintf(maxBuf, sizeof(maxBuf), "%.2f", data.taaFeedbackMax);
+        std::snprintf(gammaBuf, sizeof(gammaBuf), "%.2f", data.taaVarianceGamma);
+
+        bx = kMarginX + kPadX;
+        bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "TAA TUNING:") + 8;
+        bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "Min Blend") + 5;
+        bx += drawStepper(OverlayButtonId::TaaFeedbackMinDown, OverlayButtonId::TaaFeedbackMinUp, bx, cy, kBtnH, 46, minBuf) + 12;
+        bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "Max Blend") + 5;
+        bx += drawStepper(OverlayButtonId::TaaFeedbackMaxDown, OverlayButtonId::TaaFeedbackMaxUp, bx, cy, kBtnH, 46, maxBuf) + 12;
+        bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "Clamp Gamma") + 5;
+        drawStepper(OverlayButtonId::TaaVarianceGammaDown, OverlayButtonId::TaaVarianceGammaUp, bx, cy, kBtnH, 46, gammaBuf);
+    }
 
     // Flush ALL batched GDI text spans in a single GdiFlush() + fast integer blend pass
     flushTextSpans();

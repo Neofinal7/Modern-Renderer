@@ -218,7 +218,10 @@ bool GpuProfiler::ReadTimings(uint32_t frameIndex) {
     timings.eternaShadowMs = elapsedMs(SlotAfterSwDsv, SlotAfterEternaShadow);
     timings.visGbufferMs = elapsedMs(SlotAfterEternaShadow, SlotAfterVisGbuffer);
     timings.sunShadowMaskMs = elapsedMs(SlotAfterVisGbuffer, SlotAfterSunShadowMask);
-    timings.deferredLightMs = elapsedMs(SlotAfterSunShadowMask, SlotAfterOpaque);
+    timings.vbaoMainMs = elapsedMs(SlotAfterSunShadowMask, SlotAfterVbaoMain);
+    timings.vbaoDenoiseMs = elapsedMs(SlotAfterVbaoMain, SlotAfterVbaoDenoise);
+    timings.contactShadowsMs = elapsedMs(SlotAfterVbaoDenoise, SlotAfterContactShadows);
+    timings.deferredLightMs = elapsedMs(SlotAfterContactShadows, SlotAfterOpaque);
     timings.visShadeMs = elapsedMs(SlotAfterEternaShadow, SlotAfterOpaque);
     timings.meshletsMs =
         timings.clearVisMs + timings.cullMs + timings.radixSortMs + timings.visRasterMs +

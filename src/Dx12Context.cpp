@@ -999,6 +999,16 @@ bool Dx12Context::RenderFrame(
         uiData.exposureCompensationEv = debugOptions.hdrSettings.exposureCompensationEv;
         uiData.taaEnabled = debugOptions.taaEnabled;
         uiData.taaSharpen = debugOptions.taaSharpen;
+        uiData.taaFeedbackMin = debugOptions.taaFeedbackMin;
+        uiData.taaFeedbackMax = debugOptions.taaFeedbackMax;
+        uiData.taaVarianceGamma = debugOptions.taaVarianceGamma;
+        uiData.enableAo = debugOptions.enableAo;
+        uiData.aoRadius = debugOptions.aoRadius;
+        uiData.aoIntensity = debugOptions.aoIntensity;
+        uiData.aoThickness = debugOptions.aoThickness;
+        uiData.enableContactShadows = debugOptions.enableContactShadows;
+        uiData.contactShadowDistance = debugOptions.contactShadowDistance;
+        uiData.contactShadowThickness = debugOptions.contactShadowThickness;
         uiData.cameraAperture = cameraExposure.aperture;
         uiData.cameraShutterSpeed = cameraExposure.shutterSpeed;
         uiData.cameraIso = cameraExposure.iso;
@@ -1030,6 +1040,9 @@ bool Dx12Context::RenderFrame(
             uiData.eternaShadowMs = timings.eternaShadowMs;
             uiData.visGbufferMs = timings.visGbufferMs;
             uiData.sunShadowMaskMs = timings.sunShadowMaskMs;
+            uiData.vbaoMainMs = timings.vbaoMainMs;
+            uiData.vbaoDenoiseMs = timings.vbaoDenoiseMs;
+            uiData.contactShadowsMs = timings.contactShadowsMs;
             uiData.deferredLightMs = timings.deferredLightMs;
             uiData.visShadeMs = timings.visShadeMs;
             uiData.skyMs = timings.skyMs;
@@ -1175,6 +1188,16 @@ bool Dx12Context::RenderFrame(
 
     if (isEternaPoly) {
         // EternaPoly 2-phase HZB CLOD culling + hybrid HW/SW Visibility raster + wave-scalarized PBR shading.
+        static uint32_t s_aoFrameIndex = 0u;
+        const EternaPolyAoShadowContext aoSettings{
+            .enableAo = debugOptions.enableAo,
+            .aoRadius = debugOptions.aoRadius,
+            .aoIntensity = debugOptions.aoIntensity,
+            .aoThickness = debugOptions.aoThickness,
+            .enableContactShadows = debugOptions.enableContactShadows,
+            .contactShadowDistance = debugOptions.contactShadowDistance,
+            .contactShadowThickness = debugOptions.contactShadowThickness,
+        };
         m_eternaPolyPipeline.RenderVisibilityAndShade(
             m_commandList.Get(),
             m_universalRootSignature.Get(),
@@ -1182,7 +1205,14 @@ bool Dx12Context::RenderFrame(
             m_hdrPipeline,
             m_gpuProfiler,
             sceneCbvIndex,
-            eternaPolyOptions);
+            eternaPolyOptions,
+            &camera,
+            backBufferIndex,
+            s_aoFrameIndex++,
+            m_samplerManager.GetDefaultPointClampIndex(),
+            m_samplerManager.GetDefaultLinearClampIndex(),
+            sunSettings.ComputeDirection(),
+            &aoSettings);
 
         m_hdrPipeline.BindHdrRtv(m_commandList.Get(), dsvHandle, false);
         m_commandList->RSSetViewports(1, &viewport);
@@ -1241,6 +1271,9 @@ bool Dx12Context::RenderFrame(
             .enabled = true,
             .sharpenEnabled = debugOptions.taaSharpen > 1e-4f,
             .sharpenStrength = debugOptions.taaSharpen,
+            .feedbackMin = debugOptions.taaFeedbackMin,
+            .feedbackMax = debugOptions.taaFeedbackMax,
+            .varianceGamma = debugOptions.taaVarianceGamma,
             .debugViewMode = taaDebugMode,
         };
         m_temporalAA.Execute(

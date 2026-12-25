@@ -8,12 +8,35 @@
 
 #include <cstdint>
 
+class Camera;
 class DepthBuffer;
 class Dx12Context;
+class DxrAoShadows;
 class GpuProfiler;
 class HdrPipeline;
+class ScreenSpaceAoShadows;
 class EternaPolyCulling;
 class EternaPolyScene;
+
+struct EternaPolyAoShadowContext {
+    ScreenSpaceAoShadows* screenSpace = nullptr;
+    DxrAoShadows* dxr = nullptr;
+    const Camera* camera = nullptr;
+    uint32_t backBufferIndex = 0u;
+    uint32_t frameIndex = 0u;
+    uint32_t pointClampSamplerIndex = UINT32_MAX;
+    uint32_t linearClampSamplerIndex = UINT32_MAX;
+    float sunDirX = 0.0f;
+    float sunDirY = 1.0f;
+    float sunDirZ = 0.0f;
+    bool enableAo = true;
+    float aoRadius = 1.25f;
+    float aoIntensity = 1.35f;
+    float aoThickness = 0.45f;
+    bool enableContactShadows = true;
+    float contactShadowDistance = 1.75f;
+    float contactShadowThickness = 0.25f;
+};
 
 class EternaPolyVisibility final {
 public:
@@ -89,7 +112,8 @@ public:
         bool enableSwRaster,
         uint32_t viewMode,
         bool localShadowsEnabled = true,
-        GpuProfiler* profiler = nullptr);
+        GpuProfiler* profiler = nullptr,
+        const EternaPolyAoShadowContext* aoShadowCtx = nullptr);
 
     // CLOD-culled forward AlphaBlend mesh shader pass over HdrTarget + DepthBuffer.
     void RenderAlphaBlend(

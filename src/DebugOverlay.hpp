@@ -69,6 +69,24 @@ enum class OverlayButtonId : uint8_t {
     TaaToggle,
     TaaSharpenDown,
     TaaSharpenUp,
+    TaaFeedbackMinDown,
+    TaaFeedbackMinUp,
+    TaaFeedbackMaxDown,
+    TaaFeedbackMaxUp,
+    TaaVarianceGammaDown,
+    TaaVarianceGammaUp,
+    AoToggle,
+    AoRadiusDown,
+    AoRadiusUp,
+    AoIntensityDown,
+    AoIntensityUp,
+    AoThicknessDown,
+    AoThicknessUp,
+    ContactShadowToggle,
+    ContactShadowDistDown,
+    ContactShadowDistUp,
+    ContactShadowThickDown,
+    ContactShadowThickUp,
     HudDensityCycle,
     HudScaleDown,
     HudScaleUp,
@@ -94,6 +112,16 @@ struct OverlayUiData {
     bool swRasterSupported = true;
     bool taaEnabled = true;
     float taaSharpen = 0.16f;
+    float taaFeedbackMin = 0.04f;
+    float taaFeedbackMax = 0.45f;
+    float taaVarianceGamma = 1.50f;
+    bool enableAo = true;
+    float aoRadius = 1.25f;
+    float aoIntensity = 1.35f;
+    float aoThickness = 0.45f;
+    bool enableContactShadows = true;
+    float contactShadowDistance = 1.75f;
+    float contactShadowThickness = 0.25f;
     float errorThresholdPx = 1.0f;
     std::string viewModeName;
 
@@ -127,6 +155,9 @@ struct OverlayUiData {
     double eternaShadowMs = 0.0;
     double visGbufferMs = 0.0;
     double sunShadowMaskMs = 0.0;
+    double vbaoMainMs = 0.0;
+    double vbaoDenoiseMs = 0.0;
+    double contactShadowsMs = 0.0;
     double deferredLightMs = 0.0;
     double visShadeMs = 0.0;
     double skyMs = 0.0;
@@ -179,7 +210,7 @@ struct OverlayUiData {
 class DebugOverlay final {
 public:
     static constexpr uint32_t kWidth = 960;
-    static constexpr uint32_t kHeight = 560;
+    static constexpr uint32_t kHeight = 650;
     static constexpr uint32_t kBytesPerPixel = 4;
     static constexpr uint32_t kRowPitch = (kWidth * kBytesPerPixel + 255u) & ~255u;
     static constexpr uint32_t kUploadBufferCount = 3; // must match Dx12Context::kBackBufferCount

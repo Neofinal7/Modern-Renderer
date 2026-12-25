@@ -22,6 +22,9 @@ struct GpuFrameTimings {
     double eternaShadowMs = 0.0;
     double visGbufferMs = 0.0;
     double sunShadowMaskMs = 0.0;
+    double vbaoMainMs = 0.0;
+    double vbaoDenoiseMs = 0.0;
+    double contactShadowsMs = 0.0;
     double deferredLightMs = 0.0;
     double visShadeMs = 0.0;
     double meshletsMs = 0.0;
@@ -58,6 +61,9 @@ public:
         SlotAfterEternaShadow,
         SlotAfterVisGbuffer,
         SlotAfterSunShadowMask,
+        SlotAfterVbaoMain,
+        SlotAfterVbaoDenoise,
+        SlotAfterContactShadows,
         SlotAfterOpaque,
         SlotAfterSky,
         SlotAfterAlphaBlend,

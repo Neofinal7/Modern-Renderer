@@ -1,11 +1,13 @@
 #pragma once
 
+#include "DxrAoShadows.hpp"
 #include "LoadingScreen.hpp"
 #include "EternaPolyCulling.hpp"
 #include "EternaPolyScene.hpp"
 #include "EternaPolyVisibility.hpp"
 #include "EternaShadowMap.hpp"
 #include "LocalLightSystem.hpp"
+#include "ScreenSpaceAoShadows.hpp"
 
 #include <DirectXMath.h>
 #include <d3d12.h>
@@ -76,7 +78,14 @@ public:
         HdrPipeline& hdrPipeline,
         GpuProfiler& profiler,
         uint32_t sceneCbvIndex,
-        const EternaPolyRenderOptions& options);
+        const EternaPolyRenderOptions& options,
+        const Camera* camera = nullptr,
+        uint32_t backBufferIndex = 0u,
+        uint32_t frameIndex = 0u,
+        uint32_t pointClampSamplerIndex = UINT32_MAX,
+        uint32_t linearClampSamplerIndex = UINT32_MAX,
+        DirectX::XMFLOAT3 sunDirection = { 0.0f, 1.0f, 0.0f },
+        const EternaPolyAoShadowContext* aoSettings = nullptr);
 
     void RenderAlphaBlend(
         ID3D12GraphicsCommandList10* commandList,
@@ -107,5 +116,7 @@ private:
     EternaPolyVisibility m_visibility;
     EternaShadowMap m_eternaShadow;
     LocalLightSystem m_localLights;
+    ScreenSpaceAoShadows m_ssAoShadows;
+    DxrAoShadows m_dxrAoShadows;
     bool m_initialized = false;
 };

@@ -21,6 +21,9 @@ enum class ViewMode : uint32_t {
     TaaVelocity,
     TaaHistoryClip,
     TaaBlendAlpha,
+    AmbientOcclusion,
+    AmbientOcclusionRaw,
+    ContactShadows,
     Count
 };
 
@@ -42,6 +45,9 @@ enum class ViewMode : uint32_t {
     case static_cast<uint32_t>(ViewMode::TaaVelocity):             return "TAA Velocity (Motion Vectors)";
     case static_cast<uint32_t>(ViewMode::TaaHistoryClip):          return "TAA History Clip Heatmap";
     case static_cast<uint32_t>(ViewMode::TaaBlendAlpha):           return "TAA Blend Alpha";
+    case static_cast<uint32_t>(ViewMode::AmbientOcclusion):        return "AO (VBAO / RTAO)";
+    case static_cast<uint32_t>(ViewMode::AmbientOcclusionRaw):     return "AO (Raw)";
+    case static_cast<uint32_t>(ViewMode::ContactShadows):          return "Contact Shadows";
     default:                                              return "Unknown";
     }
 }

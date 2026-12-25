@@ -192,6 +192,10 @@ add_executable(ModernRenderer WIN32
     src/EternaShadowMap.cpp
     src/LocalLightSystem.hpp
     src/LocalLightSystem.cpp
+    src/ScreenSpaceAoShadows.hpp
+    src/ScreenSpaceAoShadows.cpp
+    src/DxrAoShadows.hpp
+    src/DxrAoShadows.cpp
     shaders/scene_constants.hlsli
     shaders/atmosphere_common.hlsli
     shaders/hdr_common.hlsli
@@ -220,6 +224,10 @@ add_executable(ModernRenderer WIN32
     shaders/eterna_shadow_raster.hlsl
     shaders/local_light_cull.hlsl
     shaders/local_shadow_assign.hlsl
+    shaders/ss_vbao.hlsl
+    shaders/ss_contact_shadows.hlsl
+    shaders/dxr_contact_shadows.hlsl
+    shaders/dxr_rtao.hlsl
 )
 
 target_compile_features(ModernRenderer PRIVATE cxx_std_20)
@@ -289,6 +297,10 @@ set_source_files_properties(shaders/eterna_shadow_cull.hlsl PROPERTIES VS_TOOL_O
 set_source_files_properties(shaders/eterna_shadow_raster.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/local_light_cull.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/local_shadow_assign.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/ss_vbao.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/ss_contact_shadows.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/dxr_contact_shadows.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/dxr_rtao.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 
 set(SCENE_CONSTANTS_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene_constants.hlsli")
 set(ATMOSPHERE_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/atmosphere_common.hlsli")
@@ -655,6 +667,72 @@ add_eterna_poly_shader(ETERNA_SHADOW_LOCAL_RASTER_MASK_PS_DXIL ps_6_9 EternaShad
 add_eterna_poly_shader(LOCAL_LIGHT_CULL_DXIL                  cs_6_9 LocalLightCullCS               "${LOCAL_LIGHT_CULL_SHADER_SOURCE}")
 add_eterna_poly_shader(LOCAL_SHADOW_ASSIGN_DXIL               cs_6_9 LocalShadowAssignCS            "${LOCAL_SHADOW_ASSIGN_SHADER_SOURCE}")
 
+set(SS_VBAO_SHADER_SOURCE            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ss_vbao.hlsl")
+set(SS_CONTACT_SHADOWS_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ss_contact_shadows.hlsl")
+set(DXR_CONTACT_SHADOWS_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_contact_shadows.hlsl")
+set(DXR_RTAO_SHADER_SOURCE           "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_rtao.hlsl")
+
+set(SS_VBAO_MAIN_DXIL        "${SHADER_STAGE_DIR}/ss_vbao_main.cs.dxil")
+set(SS_VBAO_DENOISE_DXIL     "${SHADER_STAGE_DIR}/ss_vbao_denoise.cs.dxil")
+set(SS_CONTACT_SHADOWS_DXIL  "${SHADER_STAGE_DIR}/ss_contact_shadows.cs.dxil")
+set(DXR_CONTACT_SHADOWS_DXIL "${SHADER_STAGE_DIR}/dxr_contact_shadows.dxil")
+set(DXR_RTAO_TRACE_DXIL      "${SHADER_STAGE_DIR}/dxr_rtao_trace.dxil")
+set(DXR_RTAO_DENOISE_DXIL    "${SHADER_STAGE_DIR}/dxr_rtao_denoise.dxil")
+
+add_custom_command(
+    OUTPUT "${SS_VBAO_MAIN_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E VbaoMainCS ${DXC_COMMON_FLAGS} -Fo "${SS_VBAO_MAIN_DXIL}" "${SS_VBAO_SHADER_SOURCE}"
+    DEPENDS "${SS_VBAO_SHADER_SOURCE}"
+    COMMENT "Compiling ss_vbao.hlsl (VbaoMainCS -> cs_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${SS_VBAO_DENOISE_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E VbaoDenoiseCS ${DXC_COMMON_FLAGS} -Fo "${SS_VBAO_DENOISE_DXIL}" "${SS_VBAO_SHADER_SOURCE}"
+    DEPENDS "${SS_VBAO_SHADER_SOURCE}"
+    COMMENT "Compiling ss_vbao.hlsl (VbaoDenoiseCS -> cs_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${SS_CONTACT_SHADOWS_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E ContactShadowCS ${DXC_COMMON_FLAGS} -Fo "${SS_CONTACT_SHADOWS_DXIL}" "${SS_CONTACT_SHADOWS_SHADER_SOURCE}"
+    DEPENDS "${SS_CONTACT_SHADOWS_SHADER_SOURCE}"
+    COMMENT "Compiling ss_contact_shadows.hlsl (ContactShadowCS -> cs_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${DXR_CONTACT_SHADOWS_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E DxrContactShadowCS ${DXC_COMMON_FLAGS} -Fo "${DXR_CONTACT_SHADOWS_DXIL}" "${DXR_CONTACT_SHADOWS_SHADER_SOURCE}"
+    DEPENDS "${DXR_CONTACT_SHADOWS_SHADER_SOURCE}" "${SCENE_CONSTANTS_HLSLI}" "${ETERNA_POLY_COMMON_HLSLI}"
+    COMMENT "Compiling dxr_contact_shadows.hlsl (DxrContactShadowCS -> cs_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${DXR_RTAO_TRACE_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E DxrRtaoTraceCS ${DXC_COMMON_FLAGS} -Fo "${DXR_RTAO_TRACE_DXIL}" "${DXR_RTAO_SHADER_SOURCE}"
+    DEPENDS "${DXR_RTAO_SHADER_SOURCE}" "${SCENE_CONSTANTS_HLSLI}" "${ETERNA_POLY_COMMON_HLSLI}"
+    COMMENT "Compiling dxr_rtao.hlsl (DxrRtaoTraceCS -> cs_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${DXR_RTAO_DENOISE_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E DxrRtaoDenoiseCS ${DXC_COMMON_FLAGS} -Fo "${DXR_RTAO_DENOISE_DXIL}" "${DXR_RTAO_SHADER_SOURCE}"
+    DEPENDS "${DXR_RTAO_SHADER_SOURCE}" "${SCENE_CONSTANTS_HLSLI}" "${ETERNA_POLY_COMMON_HLSLI}"
+    COMMENT "Compiling dxr_rtao.hlsl (DxrRtaoDenoiseCS -> cs_6_9) with DXC"
+    VERBATIM
+)
+
 add_custom_target(CompileShaders ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ModernRenderer>/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -740,6 +818,12 @@ add_custom_target(CompileShaders ALL
         "${ETERNA_SHADOW_LOCAL_RASTER_MASK_PS_DXIL}"
         "${LOCAL_LIGHT_CULL_DXIL}"
         "${LOCAL_SHADOW_ASSIGN_DXIL}"
+        "${SS_VBAO_MAIN_DXIL}"
+        "${SS_VBAO_DENOISE_DXIL}"
+        "${SS_CONTACT_SHADOWS_DXIL}"
+        "${DXR_CONTACT_SHADOWS_DXIL}"
+        "${DXR_RTAO_TRACE_DXIL}"
+        "${DXR_RTAO_DENOISE_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}"
         "${DEBUG_OVERLAY_CS_DXIL}"
         "$<TARGET_FILE_DIR:ModernRenderer>/shaders/"
@@ -767,6 +851,12 @@ add_custom_target(CompileShaders ALL
         "${ETERNA_SHADOW_LOCAL_RASTER_MASK_MS_DXIL}" "${ETERNA_SHADOW_LOCAL_RASTER_MASK_PS_DXIL}"
         "${LOCAL_LIGHT_CULL_DXIL}"
         "${LOCAL_SHADOW_ASSIGN_DXIL}"
+        "${SS_VBAO_MAIN_DXIL}"
+        "${SS_VBAO_DENOISE_DXIL}"
+        "${SS_CONTACT_SHADOWS_DXIL}"
+        "${DXR_CONTACT_SHADOWS_DXIL}"
+        "${DXR_RTAO_TRACE_DXIL}"
+        "${DXR_RTAO_DENOISE_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}" "${DEBUG_OVERLAY_CS_DXIL}"
     COMMENT "Staging compiled SM 6.9 shaders to $<TARGET_FILE_DIR:ModernRenderer>/shaders/"
 )

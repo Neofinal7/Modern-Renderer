@@ -49,12 +49,23 @@ bool EternaPolyPipeline::Initialize(
         return false;
     }
 
+    if (!m_ssAoShadows.Initialize(dx12, width, height)) {
+        Shutdown(dx12);
+        return false;
+    }
+
+    if (!m_dxrAoShadows.Initialize(dx12, width, height)) {
+        Shutdown(dx12);
+        return false;
+    }
+
     std::fprintf(
         stderr,
-        "[ETERNAPOLY] Pipeline ready (%ux%u, SW Raster: %s).\n",
+        "[ETERNAPOLY] Pipeline ready (%ux%u, SW Raster: %s, DXR 1.1+: %s).\n",
         width,
         height,
-        supportsSwRaster ? "Enabled" : "Disabled");
+        supportsSwRaster ? "Enabled" : "Disabled",
+        m_dxrAoShadows.IsSupported() ? "Supported" : "Fallback to SS VBAO + Epipolar CS");
     std::fflush(stderr);
     m_initialized = true;
     return true;
@@ -77,10 +88,18 @@ bool EternaPolyPipeline::Resize(
     if (!m_localLights.Resize(dx12, width, height)) {
         return false;
     }
+    if (!m_ssAoShadows.Resize(dx12, width, height)) {
+        return false;
+    }
+    if (!m_dxrAoShadows.Resize(dx12, width, height)) {
+        return false;
+    }
     return true;
 }
 
 void EternaPolyPipeline::Shutdown(Dx12Context& dx12) {
+    m_dxrAoShadows.Shutdown(dx12);
+    m_ssAoShadows.Shutdown(dx12);
     m_localLights.Shutdown(dx12);
     m_eternaShadow.Shutdown(dx12);
     m_visibility.Shutdown(dx12);
@@ -155,7 +174,14 @@ void EternaPolyPipeline::RenderVisibilityAndShade(
     HdrPipeline& hdrPipeline,
     GpuProfiler& profiler,
     uint32_t sceneCbvIndex,
-    const EternaPolyRenderOptions& options) {
+    const EternaPolyRenderOptions& options,
+    const Camera* camera,
+    uint32_t backBufferIndex,
+    uint32_t frameIndex,
+    uint32_t pointClampSamplerIndex,
+    uint32_t linearClampSamplerIndex,
+    DirectX::XMFLOAT3 sunDirection,
+    const EternaPolyAoShadowContext* aoSettings) {
     if (!m_initialized) {
         return;
     }
@@ -265,6 +291,25 @@ void EternaPolyPipeline::RenderVisibilityAndShade(
 
     // Wave-scalarized Visibility Buffer shading with analytical barycentric gradients
     const bool localShadowsEnabled = options.enableLocalLights && (options.localShadowQuality != ShadowQuality::Off);
+    const EternaPolyAoShadowContext aoShadowCtx{
+        .screenSpace = &m_ssAoShadows,
+        .dxr = &m_dxrAoShadows,
+        .camera = camera,
+        .backBufferIndex = backBufferIndex,
+        .frameIndex = frameIndex,
+        .pointClampSamplerIndex = pointClampSamplerIndex,
+        .linearClampSamplerIndex = linearClampSamplerIndex,
+        .sunDirX = sunDirection.x,
+        .sunDirY = sunDirection.y,
+        .sunDirZ = sunDirection.z,
+        .enableAo = aoSettings ? aoSettings->enableAo : true,
+        .aoRadius = aoSettings ? aoSettings->aoRadius : 1.25f,
+        .aoIntensity = aoSettings ? aoSettings->aoIntensity : 1.35f,
+        .aoThickness = aoSettings ? aoSettings->aoThickness : 0.45f,
+        .enableContactShadows = aoSettings ? aoSettings->enableContactShadows : true,
+        .contactShadowDistance = aoSettings ? aoSettings->contactShadowDistance : 1.75f,
+        .contactShadowThickness = aoSettings ? aoSettings->contactShadowThickness : 0.25f,
+    };
     m_visibility.ShadeVisibilityBuffer(
         commandList,
         rootSignature,
@@ -275,7 +320,8 @@ void EternaPolyPipeline::RenderVisibilityAndShade(
         options.enableSwRaster,
         options.viewMode,
         localShadowsEnabled,
-        &profiler);
+        &profiler,
+        camera ? &aoShadowCtx : nullptr);
     profiler.Timestamp(commandList, GpuProfiler::SlotAfterOpaque);
 }
 

@@ -2,8 +2,11 @@
 
 #include "DepthBuffer.hpp"
 #include "Dx12Context.hpp"
+#include "DxrAoShadows.hpp"
 #include "GpuProfiler.hpp"
 #include "HdrPipeline.hpp"
+#include "ScreenSpaceAoShadows.hpp"
+#include "ViewModes.hpp"
 #include "EternaPolyCulling.hpp"
 #include "EternaPolyScene.hpp"
 
@@ -992,8 +995,8 @@ void EternaPolyVisibility::TransitionGbuffer(
     D3D12_BARRIER_LAYOUT layoutAfter,
     D3D12_BARRIER_SYNC syncAfter,
     D3D12_BARRIER_ACCESS accessAfter) {
-    GbufferTarget* targets[4] = { &m_gbufA, &m_gbufB, &m_gbufC, &m_sunShadowMask };
-    D3D12_TEXTURE_BARRIER barriers[4]{};
+    GbufferTarget* targets[3] = { &m_gbufA, &m_gbufB, &m_gbufC };
+    D3D12_TEXTURE_BARRIER barriers[3]{};
     UINT count = 0;
     for (GbufferTarget* g : targets) {
         if (!g->allocation) {
@@ -1044,7 +1047,8 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
     bool enableSwRaster,
     uint32_t viewMode,
     bool localShadowsEnabled,
-    GpuProfiler* profiler) {
+    GpuProfiler* profiler,
+    const EternaPolyAoShadowContext* aoShadowCtx) {
     if (!m_initialized) {
         return;
     }
@@ -1058,12 +1062,19 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
 
     commandList->SetComputeRootSignature(rootSignature);
 
-    if (viewMode == 0u && m_visGbufferPso && m_sunShadowMaskPso && m_deferredLightPso) {
-        TransitionGbuffer(
-            commandList,
-            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    const bool isAoOrContactView =
+        viewMode == static_cast<uint32_t>(ViewMode::AmbientOcclusion) ||
+        viewMode == static_cast<uint32_t>(ViewMode::AmbientOcclusionRaw) ||
+        viewMode == static_cast<uint32_t>(ViewMode::ContactShadows);
+
+    if ((viewMode == 0u || isAoOrContactView) && m_visGbufferPso && m_sunShadowMaskPso && m_deferredLightPso) {
+        if (viewMode == 0u || isAoOrContactView) {
+            TransitionGbuffer(
+                commandList,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        }
 
         const EternaPolyVisShadeRootConstants gbRc{
             .sceneCbvIndex = sceneCbvIndex,
@@ -1188,6 +1199,83 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
         m_sunShadowMask.sync = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
         m_sunShadowMask.access = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
 
+        uint32_t aoSrvIndex = UINT32_MAX;
+        uint32_t contactShadowSrvIndex = UINT32_MAX;
+        bool aoTimestampsEmitted = false;
+        if (aoShadowCtx && aoShadowCtx->camera) {
+            const bool useDxr = aoShadowCtx->dxr && aoShadowCtx->dxr->IsAvailable();
+            if (useDxr) {
+                DxrContactShadowParams csParams{};
+                csParams.sceneCbvIndex = sceneCbvIndex;
+                csParams.eternaPolyCbvIndex = culling.GetEternaPolyCbvIndex();
+                csParams.depthSrvIndex = culling.GetCurrHzbMip0SrvIndex();
+                csParams.gbufCSrvIndex = m_gbufC.srvIndex;
+                csParams.sunShadowMaskSrvIndex = m_sunShadowMask.srvIndex;
+                csParams.rayMaxDistance = aoShadowCtx->contactShadowDistance;
+                if (aoShadowCtx->enableContactShadows) {
+                    aoShadowCtx->dxr->RecordContactShadows(commandList, csParams);
+                }
+
+                DxrRtaoParams rtaoParams{};
+                rtaoParams.sceneCbvIndex = sceneCbvIndex;
+                rtaoParams.eternaPolyCbvIndex = culling.GetEternaPolyCbvIndex();
+                rtaoParams.depthSrvIndex = culling.GetCurrHzbMip0SrvIndex();
+                rtaoParams.gbufCSrvIndex = m_gbufC.srvIndex;
+                rtaoParams.frameIndex = aoShadowCtx->frameIndex;
+                rtaoParams.radius = aoShadowCtx->aoRadius;
+                if (aoShadowCtx->enableAo) {
+                    aoShadowCtx->dxr->RecordRtao(commandList, rtaoParams);
+                }
+
+                if (aoShadowCtx->enableAo) {
+                    aoSrvIndex = (viewMode == static_cast<uint32_t>(ViewMode::AmbientOcclusionRaw))
+                        ? aoShadowCtx->dxr->GetRawAoSrvIndex()
+                        : aoShadowCtx->dxr->GetAoSrvIndex();
+                }
+                if (aoShadowCtx->enableContactShadows) {
+                    contactShadowSrvIndex = aoShadowCtx->dxr->GetContactShadowSrvIndex();
+                }
+            } else if (aoShadowCtx->screenSpace && aoShadowCtx->screenSpace->IsInitialized()) {
+                ScreenSpaceAoShadowParams ssParams{};
+                ssParams.enableAo = aoShadowCtx->enableAo;
+                ssParams.aoRadius = aoShadowCtx->aoRadius;
+                ssParams.aoIntensity = aoShadowCtx->aoIntensity;
+                ssParams.aoThickness = aoShadowCtx->aoThickness;
+                ssParams.enableContactShadows = aoShadowCtx->enableContactShadows;
+                ssParams.contactShadowMaxDistance = aoShadowCtx->contactShadowDistance;
+                ssParams.contactShadowMaxThickness = aoShadowCtx->contactShadowThickness;
+                ssParams.hzbMipCount = 1u; // Full-res depth only; EternaPoly HZB is min-depth for culling.
+                ssParams.frameIndex = aoShadowCtx->frameIndex;
+                ssParams.sunDirection = DirectX::XMFLOAT3(
+                    aoShadowCtx->sunDirX,
+                    aoShadowCtx->sunDirY,
+                    aoShadowCtx->sunDirZ);
+                aoShadowCtx->screenSpace->Render(
+                    commandList,
+                    rootSignature,
+                    *aoShadowCtx->camera,
+                    aoShadowCtx->backBufferIndex,
+                    culling.GetCurrHzbMip0SrvIndex(),
+                    (culling.GetHzbMipCount() > 0u) ? culling.GetCurrHzbMip0SrvIndex() : UINT32_MAX,
+                    m_gbufC.srvIndex,
+                    aoShadowCtx->pointClampSamplerIndex,
+                    aoShadowCtx->linearClampSamplerIndex,
+                    ssParams,
+                    profiler);
+                aoTimestampsEmitted = true;
+
+                aoSrvIndex = (viewMode == static_cast<uint32_t>(ViewMode::AmbientOcclusionRaw))
+                    ? aoShadowCtx->screenSpace->GetRawAoSrvIndex()
+                    : aoShadowCtx->screenSpace->GetAoSrvIndex();
+                contactShadowSrvIndex = aoShadowCtx->screenSpace->GetContactShadowSrvIndex();
+            }
+        }
+        if (!aoTimestampsEmitted && profiler) {
+            profiler->Timestamp(commandList, GpuProfiler::SlotAfterVbaoMain);
+            profiler->Timestamp(commandList, GpuProfiler::SlotAfterVbaoDenoise);
+            profiler->Timestamp(commandList, GpuProfiler::SlotAfterContactShadows);
+        }
+
         const uint32_t lightRc[16]{
             sceneCbvIndex,
             culling.GetEternaPolyCbvIndex(),
@@ -1197,11 +1285,15 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
             m_gbufB.srvIndex,
             m_gbufC.srvIndex,
             m_sunShadowMask.srvIndex,
-            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+            aoSrvIndex,
+            contactShadowSrvIndex,
+            viewMode,
+            0u, 0u, 0u, 0u, 0u,
         };
         ID3D12PipelineState* lightPso = (!localShadowsEnabled && m_deferredLightNoShadowPso)
             ? m_deferredLightNoShadowPso.Get()
             : m_deferredLightPso.Get();
+        commandList->SetComputeRootSignature(rootSignature);
         commandList->SetPipelineState(lightPso);
         commandList->SetComputeRoot32BitConstants(0, 16, lightRc, 0);
         commandList->Dispatch(ComputeGroups8(m_width), ComputeGroups8(m_height), 1);

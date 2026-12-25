@@ -149,7 +149,8 @@ float3 EvaluateEternaPolyPbrLitWithSunShadow(
     float3 sunIlluminance,
     float sunSin,
     float sunCos,
-    float sunShadow)
+    float sunShadow,
+    float ambientOcclusion = 1.0f)
 {
     const float ndotl = max(dot(shadedNormal, lightDir), 0.0f);
     const float3 toCam = scene.cameraPos.xyz - worldPos;
@@ -204,7 +205,10 @@ float3 EvaluateEternaPolyPbrLitWithSunShadow(
     const float3 FmsEms = FssEss * Favg / max(1.0f - Favg * Ems, 1e-4f) * Ems;
     const float3 kS_env = FssEss + FmsEms;
     const float3 kD_env = saturate(1.0f - kS_env);
-    const float3 ambient = (kD_env * diffuseBase + kS_env) * ambientEnv;
+    const float ao = saturate(ambientOcclusion);
+    // Frostbite specular micro-occlusion (Lagarde & de Rousiers) so raw diffuse AO does not kill metal reflections.
+    const float specAo = saturate(pow(max(ndotv + ao, 0.0f), exp2(-16.0f * roughness - 1.0f)) - 1.0f + ao);
+    const float3 ambient = (kD_env * diffuseBase * ao + kS_env * specAo) * ambientEnv;
 
     const float3 litColor = (directLight + ambient + emissive) * scene.preExposure;
     return min(max(litColor, 0.0f), kFp16SafeMax);

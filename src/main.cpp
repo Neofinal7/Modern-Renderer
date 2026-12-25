@@ -62,6 +62,16 @@ struct AppState {
     bool showStatsOverlay = true;
     bool taaEnabled = true;
     float taaSharpen = 0.16f;
+    float taaFeedbackMin = 0.04f;
+    float taaFeedbackMax = 0.45f;
+    float taaVarianceGamma = 1.50f;
+    bool enableAo = true;
+    float aoRadius = 1.25f;
+    float aoIntensity = 1.35f;
+    float aoThickness = 0.45f;
+    bool enableContactShadows = true;
+    float contactShadowDistance = 1.75f;
+    float contactShadowThickness = 0.25f;
     HdrPostProcessSettings hdrSettings{};
     float smoothedFps = 60.0f;
     float smoothedCpuMs = 16.6f;
@@ -404,6 +414,60 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 break;
             case OverlayButtonId::TaaSharpenUp:
                 app->taaSharpen = std::min(1.0f, app->taaSharpen + 0.05f);
+                break;
+            case OverlayButtonId::TaaFeedbackMinDown:
+                app->taaFeedbackMin = std::max(0.01f, app->taaFeedbackMin - 0.01f);
+                break;
+            case OverlayButtonId::TaaFeedbackMinUp:
+                app->taaFeedbackMin = std::min(app->taaFeedbackMax, app->taaFeedbackMin + 0.01f);
+                break;
+            case OverlayButtonId::TaaFeedbackMaxDown:
+                app->taaFeedbackMax = std::max(app->taaFeedbackMin, app->taaFeedbackMax - 0.05f);
+                break;
+            case OverlayButtonId::TaaFeedbackMaxUp:
+                app->taaFeedbackMax = std::min(1.0f, app->taaFeedbackMax + 0.05f);
+                break;
+            case OverlayButtonId::TaaVarianceGammaDown:
+                app->taaVarianceGamma = std::max(0.50f, app->taaVarianceGamma - 0.10f);
+                break;
+            case OverlayButtonId::TaaVarianceGammaUp:
+                app->taaVarianceGamma = std::min(4.00f, app->taaVarianceGamma + 0.10f);
+                break;
+            case OverlayButtonId::AoToggle:
+                app->enableAo = !app->enableAo;
+                break;
+            case OverlayButtonId::AoRadiusDown:
+                app->aoRadius = std::max(0.10f, app->aoRadius - 0.15f);
+                break;
+            case OverlayButtonId::AoRadiusUp:
+                app->aoRadius = std::min(5.0f, app->aoRadius + 0.15f);
+                break;
+            case OverlayButtonId::AoIntensityDown:
+                app->aoIntensity = std::max(0.10f, app->aoIntensity - 0.10f);
+                break;
+            case OverlayButtonId::AoIntensityUp:
+                app->aoIntensity = std::min(4.0f, app->aoIntensity + 0.10f);
+                break;
+            case OverlayButtonId::AoThicknessDown:
+                app->aoThickness = std::max(0.05f, app->aoThickness - 0.05f);
+                break;
+            case OverlayButtonId::AoThicknessUp:
+                app->aoThickness = std::min(2.0f, app->aoThickness + 0.05f);
+                break;
+            case OverlayButtonId::ContactShadowToggle:
+                app->enableContactShadows = !app->enableContactShadows;
+                break;
+            case OverlayButtonId::ContactShadowDistDown:
+                app->contactShadowDistance = std::max(0.20f, app->contactShadowDistance - 0.20f);
+                break;
+            case OverlayButtonId::ContactShadowDistUp:
+                app->contactShadowDistance = std::min(6.0f, app->contactShadowDistance + 0.20f);
+                break;
+            case OverlayButtonId::ContactShadowThickDown:
+                app->contactShadowThickness = std::max(0.02f, app->contactShadowThickness - 0.03f);
+                break;
+            case OverlayButtonId::ContactShadowThickUp:
+                app->contactShadowThickness = std::min(1.5f, app->contactShadowThickness + 0.03f);
                 break;
             case OverlayButtonId::HudDensityCycle:
                 app->dx12.GetDebugOverlay().CycleDensity();
@@ -1462,6 +1526,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             .showStatsOverlay = app.showStatsOverlay,
             .taaEnabled = app.taaEnabled,
             .taaSharpen = app.taaSharpen,
+            .taaFeedbackMin = app.taaFeedbackMin,
+            .taaFeedbackMax = app.taaFeedbackMax,
+            .taaVarianceGamma = app.taaVarianceGamma,
+            .enableAo = app.enableAo,
+            .aoRadius = app.aoRadius,
+            .aoIntensity = app.aoIntensity,
+            .aoThickness = app.aoThickness,
+            .enableContactShadows = app.enableContactShadows,
+            .contactShadowDistance = app.contactShadowDistance,
+            .contactShadowThickness = app.contactShadowThickness,
             .cpuFrameMs = app.smoothedCpuMs,
             .fps = app.smoothedFps,
             .cameraMoveSpeed = app.camera.GetMoveSpeed(),
