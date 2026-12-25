@@ -12,6 +12,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <thread>
 
 // DirectX 12 Agility SDK exports (version 1.620.1 -> D3D12SDKVersion = 620).
 extern "C" {
@@ -29,6 +31,9 @@ __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
 }
 
 namespace {
+
+constexpr UINT kInitDoneMessage = WM_APP + 1;
+constexpr UINT_PTR kLoadingTimerId = 1;
 
 struct AppState {
     Dx12Context dx12;
@@ -60,6 +65,8 @@ struct AppState {
     HdrPostProcessSettings hdrSettings{};
     float smoothedFps = 60.0f;
     float smoothedCpuMs = 16.6f;
+    bool initializing = false;
+    LoadingScreen* loadingScreen = nullptr;
     bool running = true;
     int exitCode = 0;
 };
@@ -220,8 +227,35 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(createStruct->lpCreateParams));
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
+    case WM_ERASEBKGND: {
+        if (app && app->initializing) {
+            return 1;
+        }
+        break;
+    }
+    case WM_PAINT: {
+        if (app && app->initializing && app->loadingScreen) {
+            app->loadingScreen->HandlePaint();
+            return 0;
+        }
+        break;
+    }
+    case WM_TIMER: {
+        if (app && app->initializing && app->loadingScreen && wParam == kLoadingTimerId) {
+            app->loadingScreen->Refresh();
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE: {
+        if (app && app->initializing) {
+            app->running = false;
+            return 0;
+        }
+        break;
+    }
     case WM_SIZE: {
-        if (app) {
+        if (app && !app->initializing) {
             const uint32_t width = LOWORD(lParam);
             const uint32_t height = HIWORD(lParam);
             if (wParam == SIZE_MINIMIZED || width == 0 || height == 0) {
@@ -239,7 +273,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_LBUTTONDOWN: {
-        if (app && app->showStatsOverlay) {
+        if (app && !app->initializing && app->showStatsOverlay) {
             const int32_t x = GET_X_LPARAM(lParam);
             const int32_t y = GET_Y_LPARAM(lParam);
             switch (app->dx12.GetDebugOverlay().HitTest(x, y)) {
@@ -389,7 +423,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_RBUTTONDOWN: {
-        if (app) {
+        if (app && !app->initializing) {
             GetCursorPos(&app->savedCursorPos);
             app->rightMouseDragging = true;
             SetCapture(hwnd);
@@ -403,13 +437,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_RBUTTONUP: {
-        if (app) {
+        if (app && !app->initializing) {
             EndRightMouseDrag(*app, hwnd);
         }
         return 0;
     }
     case WM_MOUSEMOVE: {
-        if (app) {
+        if (app && !app->initializing) {
             const bool ctrlLActive = app->sunCtrlHeld && app->sunLHeld &&
                 ((GetKeyState(VK_CONTROL) & 0x8000) != 0) &&
                 ((GetKeyState('L') & 0x8000) != 0);
@@ -456,7 +490,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_MOUSEWHEEL: {
-        if (app) {
+        if (app && !app->initializing) {
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             const float steps = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
             const float newSpeed = std::clamp(
@@ -482,10 +516,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_KEYDOWN: {
         if (wParam == VK_ESCAPE) {
-            DestroyWindow(hwnd);
+            if (app && app->initializing) {
+                app->running = false;
+            } else {
+                DestroyWindow(hwnd);
+            }
             return 0;
         }
-        if (app) {
+        if (app && !app->initializing) {
             UpdateKeyInput(*app, wParam, true);
             if (wParam == VK_F1 && (lParam & (1LL << 30)) == 0) {
                 app->dx12.SetVSync(!app->dx12.IsVSyncEnabled());
@@ -645,7 +683,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_KEYUP: {
-        if (app) {
+        if (app && !app->initializing) {
             UpdateKeyInput(*app, wParam, false);
         }
         return 0;
@@ -1186,9 +1224,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     }
 
     LoadingScreen loadingScreen;
-    if (!skipStartupDialog) {
-        loadingScreen.Begin(hwnd);
-    }
 
     const EternaPolySceneBuildOptions buildOptions{
         .vramBudgetMb = cli.vramBudgetMb,
@@ -1197,21 +1232,97 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         .streamOnDemand = cli.streamOnDemand,
     };
 
-    const LoadingProgressFn progressCb = !skipStartupDialog
-        ? LoadingProgressFn([&loadingScreen](float p, const char* stage) { loadingScreen.Update(p, stage); })
-        : LoadingProgressFn{};
+    bool initOk = false;
+    if (!skipStartupDialog) {
+        loadingScreen.Begin(hwnd);
+        app.initializing = true;
+        app.loadingScreen = &loadingScreen;
+        SetTimer(hwnd, kLoadingTimerId, 33, nullptr);
 
-    if (!app.dx12.Initialize(hwnd, clientWidth, clientHeight, cli.debugLayer, cli.scenePath, buildOptions, cli.renderPath, progressCb)) {
+        const LoadingProgressFn progressCb(
+            [&loadingScreen](float p, const char* stage) { loadingScreen.Update(p, stage); });
+
+        std::atomic<bool> initDone{ false };
+        std::thread initWorker([&]() {
+            initOk = app.dx12.Initialize(
+                hwnd,
+                clientWidth,
+                clientHeight,
+                cli.debugLayer,
+                cli.scenePath,
+                buildOptions,
+                cli.renderPath,
+                progressCb);
+            initDone.store(true, std::memory_order_release);
+            PostMessageW(hwnd, kInitDoneMessage, 0, 0);
+        });
+
+        while (!initDone.load(std::memory_order_acquire)) {
+            MSG initMsg{};
+            const BOOL res = GetMessageW(&initMsg, nullptr, 0, 0);
+            if (res <= 0) {
+                break;
+            }
+            if (initMsg.message == kInitDoneMessage) {
+                break;
+            }
+            TranslateMessage(&initMsg);
+            DispatchMessageW(&initMsg);
+        }
+
+        initWorker.join();
+        KillTimer(hwnd, kLoadingTimerId);
         loadingScreen.End();
-        ReportStartupError(
-            L"Failed to initialize DirectX 12 or load scene.",
-            "Failed to initialize DirectX 12 or load scene.",
-            skipStartupDialog);
-        DestroyWindow(hwnd);
-        return 1;
+        app.loadingScreen = nullptr;
+        app.initializing = false;
+    } else {
+        initOk = app.dx12.Initialize(
+            hwnd,
+            clientWidth,
+            clientHeight,
+            cli.debugLayer,
+            cli.scenePath,
+            buildOptions,
+            cli.renderPath,
+            LoadingProgressFn{});
     }
-    loadingScreen.End();
+
+    if (!initOk) {
+        if (app.running) {
+            ReportStartupError(
+                L"Failed to initialize DirectX 12 or load scene.",
+                "Failed to initialize DirectX 12 or load scene.",
+                skipStartupDialog);
+        }
+        DestroyWindow(hwnd);
+        return app.running ? 1 : 0;
+    }
+    if (!app.running) {
+        app.dx12.Shutdown();
+        DestroyWindow(hwnd);
+        return 0;
+    }
     app.dx12.SetVSync(cli.enableVSync);
+
+    uint32_t finalWidth = clientWidth;
+    uint32_t finalHeight = clientHeight;
+    if (!cli.headless) {
+        RECT finalClient{};
+        GetClientRect(hwnd, &finalClient);
+        finalWidth = static_cast<uint32_t>(std::max<LONG>(0, finalClient.right - finalClient.left));
+        finalHeight = static_cast<uint32_t>(std::max<LONG>(0, finalClient.bottom - finalClient.top));
+        if (IsIconic(hwnd) || finalWidth == 0 || finalHeight == 0) {
+            app.dx12.SetMinimized(true);
+            finalWidth = clientWidth;
+            finalHeight = clientHeight;
+        } else if (finalWidth != clientWidth || finalHeight != clientHeight) {
+            if (!app.dx12.Resize(finalWidth, finalHeight)) {
+                app.dx12.Shutdown();
+                DestroyWindow(hwnd);
+                return 1;
+            }
+        }
+    }
 
     PerfBenchmark perfBenchmark;
     perfBenchmark.Configure(cli.perfReport, cli.warmupFrames);
@@ -1223,7 +1334,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     const float sceneRadius = (cli.renderPath == RenderPath::EternaPoly)
         ? app.dx12.GetEternaPolyPipeline().GetBoundsRadius()
         : app.dx12.GetMeshletScene().GetBoundsRadius();
-    const float aspectRatio = static_cast<float>(clientWidth) / static_cast<float>(std::max(1u, clientHeight));
+    const float aspectRatio = static_cast<float>(finalWidth) / static_cast<float>(std::max(1u, finalHeight));
     // Use a tight near plane in Infinite Reverse-Z so close-range inspection never clips
     // or clamps ComputeBoundsErrorPx distance denominators on Bistro-scale scenes.
     const float nearPlane = std::clamp(sceneRadius * 0.0005f, 0.01f, 0.05f);
