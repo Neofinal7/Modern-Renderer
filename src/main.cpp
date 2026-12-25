@@ -33,7 +33,21 @@ __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
 namespace {
 
 constexpr UINT kInitDoneMessage = WM_APP + 1;
-constexpr UINT_PTR kLoadingTimerId = 1;
+
+uint32_t QueryMonitorRefreshRateHz(HWND hwnd) noexcept {
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (monitor && GetMonitorInfoW(monitor, &mi)) {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+            dm.dmDisplayFrequency > 1) {
+            return std::clamp<uint32_t>(dm.dmDisplayFrequency, 60u, 500u);
+        }
+    }
+    return 120u;
+}
 
 struct AppState {
     Dx12Context dx12;
@@ -247,13 +261,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_PAINT: {
         if (app && app->initializing && app->loadingScreen) {
             app->loadingScreen->HandlePaint();
-            return 0;
-        }
-        break;
-    }
-    case WM_TIMER: {
-        if (app && app->initializing && app->loadingScreen && wParam == kLoadingTimerId) {
-            app->loadingScreen->Refresh();
             return 0;
         }
         break;
@@ -1321,7 +1328,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         loadingScreen.Begin(hwnd);
         app.initializing = true;
         app.loadingScreen = &loadingScreen;
-        SetTimer(hwnd, kLoadingTimerId, 16, nullptr);
+
+        const uint32_t targetHz = QueryMonitorRefreshRateHz(hwnd);
+        LARGE_INTEGER qpcFreq{};
+        QueryPerformanceFrequency(&qpcFreq);
+        const LONGLONG frameTicks = std::max<LONGLONG>(
+            1, qpcFreq.QuadPart / static_cast<LONGLONG>(targetHz));
+
+        HANDLE frameTimer = CreateWaitableTimerExW(
+            nullptr,
+            nullptr,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS);
+        if (!frameTimer) {
+            frameTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        }
 
         const LoadingProgressFn progressCb(
             [&loadingScreen](float p, const char* stage) { loadingScreen.Update(p, stage); });
@@ -1341,21 +1362,56 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             PostMessageW(hwnd, kInitDoneMessage, 0, 0);
         });
 
-        while (!initDone.load(std::memory_order_acquire)) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        LONGLONG nextFrameTick = now.QuadPart + frameTicks;
+        bool quitRequested = false;
+
+        while (!initDone.load(std::memory_order_acquire) && !quitRequested) {
             MSG initMsg{};
-            const BOOL res = GetMessageW(&initMsg, nullptr, 0, 0);
-            if (res <= 0) {
+            while (PeekMessageW(&initMsg, nullptr, 0, 0, PM_REMOVE)) {
+                if (initMsg.message == WM_QUIT || initMsg.message == kInitDoneMessage) {
+                    quitRequested = true;
+                    break;
+                }
+                TranslateMessage(&initMsg);
+                DispatchMessageW(&initMsg);
+            }
+            if (quitRequested || initDone.load(std::memory_order_acquire)) {
                 break;
             }
-            if (initMsg.message == kInitDoneMessage) {
-                break;
+
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart >= nextFrameTick) {
+                loadingScreen.Refresh();
+                QueryPerformanceCounter(&now);
+                nextFrameTick += frameTicks;
+                if (nextFrameTick <= now.QuadPart) {
+                    nextFrameTick = now.QuadPart + frameTicks;
+                }
             }
-            TranslateMessage(&initMsg);
-            DispatchMessageW(&initMsg);
+
+            const LONGLONG remainingTicks = nextFrameTick - now.QuadPart;
+            if (remainingTicks > 0 && qpcFreq.QuadPart > 0) {
+                if (frameTimer) {
+                    LARGE_INTEGER dueTime{};
+                    const LONGLONG wait100ns = std::max<LONGLONG>(
+                        1, (remainingTicks * 10000000LL) / qpcFreq.QuadPart);
+                    dueTime.QuadPart = -wait100ns;
+                    SetWaitableTimer(frameTimer, &dueTime, 0, nullptr, nullptr, FALSE);
+                    MsgWaitForMultipleObjects(1, &frameTimer, FALSE, INFINITE, QS_ALLINPUT);
+                } else {
+                    const DWORD waitMs = static_cast<DWORD>(std::clamp<LONGLONG>(
+                        (remainingTicks * 1000LL) / qpcFreq.QuadPart, 1, 16));
+                    MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
+                }
+            }
         }
 
+        if (frameTimer) {
+            CloseHandle(frameTimer);
+        }
         initWorker.join();
-        KillTimer(hwnd, kLoadingTimerId);
         loadingScreen.End();
         app.loadingScreen = nullptr;
         app.initializing = false;
