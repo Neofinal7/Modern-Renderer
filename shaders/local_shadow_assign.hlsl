@@ -433,13 +433,14 @@ void LocalShadowAssignCS(uint gidx : SV_GroupIndex) {
             const uint lType = l.typeAndFlags & LOCAL_LIGHT_TYPE_MASK;
             uint sz = s_desiredSize[li];
             const uint prevSz = ce.virtualSize;
-            // Step down gracefully through 1024 -> 512 -> 256 -> 128 instead of snapping 1024 -> 128 in 1 frame.
+            // Allow cached lights to both upgrade and downgrade gracefully (1024 -> 512 -> 256 -> 128)
+            // based on priority, hysteresis-adjusted desired size, and per-tier budgets.
             uint targetSz = 128u;
-            if (sz >= 1024u && prevSz >= 1024u && used1024 + s_viewCount[li] <= cb.max1024Views) {
+            if (sz >= 1024u && used1024 + s_viewCount[li] <= cb.max1024Views) {
                 targetSz = 1024u; used1024 += s_viewCount[li];
-            } else if (sz >= 512u && prevSz >= 512u && used512 + s_viewCount[li] <= cb.max512Views) {
+            } else if (sz >= 512u && used512 + s_viewCount[li] <= cb.max512Views) {
                 targetSz = 512u; used512 += s_viewCount[li];
-            } else if (sz >= 256u && prevSz >= 256u && used256 + s_viewCount[li] <= cb.max256Views) {
+            } else if (sz >= 256u && used256 + s_viewCount[li] <= cb.max256Views) {
                 targetSz = 256u; used256 += s_viewCount[li];
             }
             sz = targetSz;
