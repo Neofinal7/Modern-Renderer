@@ -36,6 +36,7 @@ static const uint ETERNA_SHADOW_PAGE_PHYS_MASK = 0x0000FFFFu;
 static const uint ETERNA_SHADOW_PAGE_ALLOCATED = 1u << 16u;
 static const uint ETERNA_SHADOW_PAGE_REQUESTED = 1u << 17u;
 static const uint ETERNA_SHADOW_PAGE_DIRTY     = 1u << 18u;
+static const uint ETERNA_SHADOW_PAGE_HIGH_PRIO = 1u << 19u;
 
 static const uint ETERNA_SHADOW_FLAG_ENABLED = 1u << 0u;
 
@@ -44,8 +45,6 @@ static const uint ETERNA_SHADOW_FILTER_OFF         = 0u;
 static const uint ETERNA_SHADOW_FILTER_BILINEAR1   = 1u;
 static const uint ETERNA_SHADOW_FILTER_PCF4        = 2u;
 static const uint ETERNA_SHADOW_FILTER_PCF8        = 3u;
-static const uint ETERNA_SHADOW_FILTER_PCSS_HIGH   = 4u;
-static const uint ETERNA_SHADOW_FILTER_PCSS_ETERNA = 5u;
 
 static const uint ETERNA_SHADOW_CTR_FREE_COUNT        = 0u;
 static const uint ETERNA_SHADOW_CTR_EVICT_COUNT       = 1u;
@@ -72,7 +71,9 @@ static const uint ETERNA_SHADOW_CTR_SUN_DIRTY_PAGES   = 21u;
 static const uint ETERNA_SHADOW_CTR_LOCAL_CACHED_HITS = 22u;
 static const uint ETERNA_SHADOW_CTR_LOCAL_ALLOC_FAILS = 23u;
 static const uint ETERNA_SHADOW_CTR_LOCAL_DIRTY_VIEWS = 24u;
-static const uint ETERNA_SHADOW_CTR_TOTAL             = 25u;
+static const uint ETERNA_SHADOW_CTR_RECENT_EVICT_COUNT       = 25u;
+static const uint ETERNA_SHADOW_CTR_LOCAL_RECENT_EVICT_COUNT = 26u;
+static const uint ETERNA_SHADOW_CTR_TOTAL                    = 27u;
 
 struct EternaShadowClipmapLevel {
     row_major float4x4 viewProj;
@@ -118,7 +119,7 @@ struct EternaShadowFrameConstants {
     uint            localPhysPageBudget;
     uint            localMarkStridePx;
     uint            localDirtyViewIndicesSrvIndex;
-    uint            localPcssMinVirtualSize;
+    uint            localFilterReserved;
 };
 
 static const float2 kEternaShadowInvPhysicalPoolSize = float2(1.0f / 8192.0f, 1.0f / 7168.0f);
@@ -264,18 +265,19 @@ uint EternaShadowSelectClipmapLevelAndBlend(
     const float baseTexel = max(eternaShadow.clipmaps[0].texelWorldSize, 1e-6f);
     const float distLevel = log2(max(pixelWorld / baseTexel, 1.0f));
 
-    const float lightPlaneMax = max(
-        abs(dot(toWorld, eternaShadow.lightRight.xyz)),
-        abs(dot(toWorld, eternaShadow.lightUp.xyz)));
-    const float baseSafeHalf = 0.22f * max(eternaShadow.clipmaps[0].worldExtent, 1e-4f);
-    const float spatialLevel = log2(max(lightPlaneMax / baseSafeHalf, 1.0f));
+    // Compute spatial level relative to clipmap 0's SNAPPED origin (not unsnapped cameraPos)
+    // so level transitions stay anchored to the actual clipmap grid across snap boundaries.
+    const float4 clip0 = mul(float4(worldPos, 1.0f), eternaShadow.clipmaps[0].viewProj);
+    const float clip0NormMax = max(abs(clip0.x), abs(clip0.y));
+    const float spatialLevel = log2(max(clip0NormMax / 0.44f, 1.0f));
 
     const float continuousLevel = clamp(max(distLevel, spatialLevel), 0.0f, float(activeLevels - 1u));
     const uint level = min(uint(floor(continuousLevel)), activeLevels - 1u);
 
     const float4 clipPos = mul(float4(worldPos, 1.0f), eternaShadow.clipmaps[level].viewProj);
     const float3 ndc = clipPos.xyz;
-    if (max(abs(ndc.x), abs(ndc.y)) > 0.985f) {
+    const float maxAbsNdc = max(abs(ndc.x), abs(ndc.y));
+    if (maxAbsNdc > 0.985f) {
         outClipNdc = float3(0.0f, 0.0f, 0.0f);
         outBlendToNext = 0.0f;
         outContinuousTexel = baseTexel * exp2(continuousLevel);
@@ -284,7 +286,8 @@ uint EternaShadowSelectClipmapLevelAndBlend(
 
     outClipNdc = ndc;
     const float levelFrac = saturate(continuousLevel - float(level));
-    outBlendToNext = (level + 1u < activeLevels) ? smoothstep(0.55f, 1.0f, levelFrac) : 0.0f;
+    const float edgeBlend = smoothstep(0.86f, 0.985f, maxAbsNdc);
+    outBlendToNext = (level + 1u < activeLevels) ? max(smoothstep(0.55f, 1.0f, levelFrac), edgeBlend) : 0.0f;
     outContinuousTexel = baseTexel * exp2(continuousLevel);
     return level;
 }
@@ -492,8 +495,6 @@ float EvaluateEternaShadowLevelPcf(
     const float filterRadiusTexels = min(filterWorld / max(texelWorld, 1e-6f), 11.0f);
     uint tapCount = 8u;
     if (filterMode == ETERNA_SHADOW_FILTER_PCF4) tapCount = 4u;
-    else if (filterMode == ETERNA_SHADOW_FILTER_PCSS_HIGH) tapCount = 12u;
-    else if (filterMode == ETERNA_SHADOW_FILTER_PCSS_ETERNA) tapCount = 16u;
 
     return EvaluateEternaShadowSunDisk(
         pageTable, physPool, cmpSamp, level, centerTexelF, centerVPage, centerPhysOrigin, centerLocalF,
@@ -519,21 +520,46 @@ float EvaluateEternaShadowLevelShadow(
     const float texelWorld = eternaShadow.clipmaps[level].texelWorldSize;
     const float biasTexel = max(texelWorld, continuousTexel);
     const float3 biasedPos = worldPos + worldNormal * (biasTexel * (1.25f + 1.25f * sinTheta));
-    const float4 clipPos = mul(float4(biasedPos, 1.0f), eternaShadow.clipmaps[level].viewProj);
-    const float3 ndc = clipPos.xyz;
-    const float2 uv = EternaShadowNdcToUv(ndc.xy);
-    const float2 centerTexelF = uv * float(ETERNA_SHADOW_VIRTUAL_SIZE);
+    float4 clipPos = mul(float4(biasedPos, 1.0f), eternaShadow.clipmaps[level].viewProj);
+    float3 ndc = clipPos.xyz;
+    float2 uv = EternaShadowNdcToUv(ndc.xy);
+    float2 centerTexelF = uv * float(ETERNA_SHADOW_VIRTUAL_SIZE);
 
-    const int2 centerTexelI = int2(floor(centerTexelF));
-    if (centerTexelI.x < 0 || centerTexelI.y < 0 ||
-        centerTexelI.x >= int(ETERNA_SHADOW_VIRTUAL_SIZE) || centerTexelI.y >= int(ETERNA_SHADOW_VIRTUAL_SIZE)) {
-        outValid = false;
-        outFilterWorld = continuousTexel * 1.5f;
-        return 1.0f;
+    int2 centerTexelI = int2(floor(centerTexelF));
+    int2 centerVPage = centerTexelI >> ETERNA_SHADOW_PAGE_SIZE_SHIFT;
+    uint centerEntry = 0u;
+    bool inBounds =
+        centerTexelI.x >= 0 && centerTexelI.y >= 0 &&
+        centerTexelI.x < int(ETERNA_SHADOW_VIRTUAL_SIZE) && centerTexelI.y < int(ETERNA_SHADOW_VIRTUAL_SIZE);
+    if (inBounds) {
+        centerEntry = pageTable[level * ETERNA_SHADOW_PAGES_PER_LEVEL + uint(centerVPage.y) * ETERNA_SHADOW_PAGES_PER_AXIS + uint(centerVPage.x)];
     }
-    const int2 centerVPage = centerTexelI >> ETERNA_SHADOW_PAGE_SIZE_SHIFT;
-    const uint centerEntry = pageTable[level * ETERNA_SHADOW_PAGES_PER_LEVEL + uint(centerVPage.y) * ETERNA_SHADOW_PAGES_PER_AXIS + uint(centerVPage.x)];
-    if ((centerEntry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u) {
+    // If normal bias stepped across a page boundary into an unmarked page, fall back to the
+    // unbiased worldPos page (which page marking actually requested) before giving up on this level.
+    if (!inBounds || (centerEntry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u) {
+        const float4 unbClip = mul(float4(worldPos, 1.0f), eternaShadow.clipmaps[level].viewProj);
+        const float2 unbUv = EternaShadowNdcToUv(unbClip.xy);
+        const float2 unbTexelF = unbUv * float(ETERNA_SHADOW_VIRTUAL_SIZE);
+        const int2 unbTexelI = int2(floor(unbTexelF));
+        const bool unbInBounds =
+            unbTexelI.x >= 0 && unbTexelI.y >= 0 &&
+            unbTexelI.x < int(ETERNA_SHADOW_VIRTUAL_SIZE) && unbTexelI.y < int(ETERNA_SHADOW_VIRTUAL_SIZE);
+        if (unbInBounds) {
+            const int2 unbVPage = unbTexelI >> ETERNA_SHADOW_PAGE_SIZE_SHIFT;
+            const uint unbEntry = pageTable[level * ETERNA_SHADOW_PAGES_PER_LEVEL + uint(unbVPage.y) * ETERNA_SHADOW_PAGES_PER_AXIS + uint(unbVPage.x)];
+            if ((unbEntry & ETERNA_SHADOW_PAGE_ALLOCATED) != 0u) {
+                clipPos = unbClip;
+                ndc = clipPos.xyz;
+                uv = unbUv;
+                centerTexelF = unbTexelF;
+                centerTexelI = unbTexelI;
+                centerVPage = unbVPage;
+                centerEntry = unbEntry;
+                inBounds = true;
+            }
+        }
+    }
+    if (!inBounds || (centerEntry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u) {
         outValid = false;
         outFilterWorld = continuousTexel * 1.5f;
         return 1.0f;
@@ -546,7 +572,7 @@ float EvaluateEternaShadowLevelShadow(
     const float receiverBias = (biasTexel * 0.75f) / depthRange;
     const float receiverDepth = saturate(ndc.z) + receiverBias;
 
-    // Fast non-PCSS tiers: Low (1-tap hw bilinear), Medium (4-tap Vogel), High (8-tap Vogel)
+    // Shadow filtering tiers: Low (1-tap hw bilinear), Medium (4-tap Vogel), High/Ultra/Eterna (8-tap Vogel)
     if (filterMode == ETERNA_SHADOW_FILTER_BILINEAR1) {
         outFilterWorld = continuousTexel;
         return SampleEternaShadowBilinearShadowCached(
@@ -559,69 +585,11 @@ float EvaluateEternaShadowLevelShadow(
             pageTable, physPool, cmpSamp, level, centerTexelF, centerVPage, centerPhysOrigin, centerLocalF,
             receiverDepth, min(outFilterWorld / max(texelWorld, 1e-6f), 4.0f), sinPhi, cosPhi, 4u);
     }
-    if (filterMode == ETERNA_SHADOW_FILTER_PCF8) {
-        outValid = true;
-        outFilterWorld = continuousTexel * 2.2f;
-        return EvaluateEternaShadowSunDisk(
-            pageTable, physPool, cmpSamp, level, centerTexelF, centerVPage, centerPhysOrigin, centerLocalF,
-            receiverDepth, min(outFilterWorld / max(texelWorld, 1e-6f), 6.0f), sinPhi, cosPhi, 8u);
-    }
-
-    // Contact-hardening PCSS tiers: Ultra (8 blocker / 12 PCF) & Eterna (12 blocker / 16 PCF)
     outValid = true;
-    const float centerDepth = physPool.Load(int3(int2(centerPhysOrigin) + (centerTexelI & int(ETERNA_SHADOW_PAGE_SIZE - 1u)), 0));
-    const float maxSearchWorld = max(eternaShadow.sunSearchMaxWorld, 0.16f);
-    const float searchWorld = clamp(maxSearchWorld, 2.5f * continuousTexel, 8.0f * continuousTexel);
-    const float searchRadiusTexels = min(searchWorld / max(texelWorld, 1e-6f), 11.0f);
-    float blockerDepthSum = (centerDepth > receiverDepth) ? centerDepth : 0.0f;
-    float blockerCount = (centerDepth > receiverDepth) ? 1.0f : 0.0f;
-
-    const bool isEterna = (filterMode == ETERNA_SHADOW_FILTER_PCSS_ETERNA);
-    const uint blockerTaps = isEterna ? 12u : 8u;
-    const float invBlockerTaps = rcp(float(blockerTaps));
-    static const float kGoldenCos = -0.73736888f;
-    static const float kGoldenSin =  0.67549029f;
-    float2 bDir = float2(cosPhi, sinPhi);
-    const bool searchInterior =
-        (min(centerLocalF.x, centerLocalF.y) >= searchRadiusTexels + 1.0f) &&
-        (max(centerLocalF.x, centerLocalF.y) <= float(ETERNA_SHADOW_PAGE_SIZE) - 1.0f - searchRadiusTexels);
-
-    if (searchInterior) {
-        const float2 basePx = float2(centerPhysOrigin) + centerLocalF;
-        [loop]
-        for (uint i = 0u; i < blockerTaps; ++i) {
-            const float r = sqrt((float(i) + 0.5f) * invBlockerTaps) * searchRadiusTexels;
-            const float d = physPool.Load(int3(int2(round(basePx + bDir * r)), 0));
-            if (d > receiverDepth) { blockerDepthSum += d; blockerCount += 1.0f; }
-            bDir = float2(bDir.x * kGoldenCos - bDir.y * kGoldenSin, bDir.x * kGoldenSin + bDir.y * kGoldenCos);
-        }
-    } else {
-        [loop]
-        for (uint i = 0u; i < blockerTaps; ++i) {
-            const float r = sqrt((float(i) + 0.5f) * invBlockerTaps) * searchRadiusTexels;
-            bool valid = false;
-            const float d = SampleEternaShadowPhysicalDepthCached(pageTable, physPool, level, int2(round(centerTexelF + bDir * r)), centerVPage, centerPhysOrigin, valid);
-            if (valid && d > receiverDepth) { blockerDepthSum += d; blockerCount += 1.0f; }
-            bDir = float2(bDir.x * kGoldenCos - bDir.y * kGoldenSin, bDir.x * kGoldenSin + bDir.y * kGoldenCos);
-        }
-    }
-
-    if (blockerCount <= 0.0f) {
-        outFilterWorld = continuousTexel * 1.25f;
-        return 1.0f;
-    }
-
-    const float avgBlockerDepth = blockerDepthSum / blockerCount;
-    const float blockerDistWorld = max(0.0f, (avgBlockerDepth - saturate(ndc.z)) * depthRange);
-    const float penumbraWorld = blockerDistWorld * eternaShadow.twoTanSunRadius;
-    const float minFilterWorld = max(texelWorld * 0.85f, continuousTexel * 1.15f);
-    const float maxFilterWorld = (isEterna ? 9.0f : 7.5f) * continuousTexel;
-    outFilterWorld = clamp(penumbraWorld, minFilterWorld, maxFilterWorld);
-    const float filterRadiusTexels = min(outFilterWorld / max(texelWorld, 1e-6f), 11.0f);
-
+    outFilterWorld = continuousTexel * 2.2f;
     return EvaluateEternaShadowSunDisk(
         pageTable, physPool, cmpSamp, level, centerTexelF, centerVPage, centerPhysOrigin, centerLocalF,
-        receiverDepth, filterRadiusTexels, sinPhi, cosPhi, isEterna ? 16u : 12u);
+        receiverDepth, min(outFilterWorld / max(texelWorld, 1e-6f), 6.0f), sinPhi, cosPhi, 8u);
 }
 
 float EvaluateEternaShadowSunShadow(SceneConstants scene, float3 worldPos, float3 worldNormal, float2 screenPx) {

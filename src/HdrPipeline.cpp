@@ -904,6 +904,44 @@ void HdrPipeline::BindHdrRtv(
     commandList->OMSetRenderTargets(1, &hdrRtv, FALSE, (dsvHandle.ptr != 0) ? &dsvHandle : nullptr);
 }
 
+void HdrPipeline::TransitionHdrToSrv(ID3D12GraphicsCommandList10* commandList) {
+    if (!m_hdrAllocation) {
+        return;
+    }
+    if (m_hdrLayout == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE &&
+        m_hdrSync == D3D12_BARRIER_SYNC_COMPUTE_SHADING &&
+        m_hdrAccess == D3D12_BARRIER_ACCESS_SHADER_RESOURCE) {
+        return;
+    }
+    const D3D12_TEXTURE_BARRIER toHdrSrvBarrier{
+        .SyncBefore = m_hdrSync,
+        .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        .AccessBefore = m_hdrAccess,
+        .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        .LayoutBefore = m_hdrLayout,
+        .LayoutAfter = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        .pResource = m_hdrAllocation->GetResource(),
+        .Subresources = {
+            .IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            .NumMipLevels = 0,
+            .FirstArraySlice = 0,
+            .NumArraySlices = 0,
+            .FirstPlane = 0,
+            .NumPlanes = 0,
+        },
+        .Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    };
+    const D3D12_BARRIER_GROUP barrierGroup{
+        .Type = D3D12_BARRIER_TYPE_TEXTURE,
+        .NumBarriers = 1,
+        .pTextureBarriers = &toHdrSrvBarrier,
+    };
+    commandList->Barrier(1, &barrierGroup);
+    m_hdrLayout = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+    m_hdrSync = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    m_hdrAccess = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+}
+
 void HdrPipeline::ExecuteTonemap(
     ID3D12GraphicsCommandList10* commandList,
     ID3D12RootSignature* rootSignature,

@@ -240,6 +240,10 @@ bool Dx12Context::Initialize(
         Shutdown();
         return false;
     }
+    if (!m_temporalAA.Initialize(*this, width, height)) {
+        Shutdown();
+        return false;
+    }
     if (!m_gpuUploader.Initialize(m_device.Get(), m_allocator.Get())) {
         Shutdown();
         return false;
@@ -302,6 +306,7 @@ void Dx12Context::Shutdown() {
     m_sunAtmosphere.Shutdown(*this);
     m_sceneConstants.Shutdown(*this);
     m_textureManager.Shutdown(*this);
+    m_temporalAA.Shutdown(*this);
     m_hdrPipeline.Shutdown(*this);
     m_debugOverlay.Shutdown(*this);
     m_gpuProfiler.Shutdown(*this);
@@ -887,6 +892,10 @@ bool Dx12Context::Resize(uint32_t width, uint32_t height) {
         m_initialized = false;
         return false;
     }
+    if (!m_temporalAA.Resize(*this, width, height)) {
+        m_initialized = false;
+        return false;
+    }
     if (m_renderPath == RenderPath::EternaPoly && !m_eternaPolyPipeline.Resize(*this, m_depthBuffer, width, height)) {
         m_initialized = false;
         return false;
@@ -933,6 +942,20 @@ bool Dx12Context::RenderFrame(
     static_cast<void>(m_hdrPipeline.ReadExposureTelemetry(backBufferIndex));
 
     const bool isEternaPoly = (m_renderPath == RenderPath::EternaPoly);
+    const auto activeViewMode = static_cast<ViewMode>(debugOptions.viewMode);
+    uint32_t taaDebugMode = 0u;
+    if (activeViewMode == ViewMode::TaaVelocity) {
+        taaDebugMode = 1u;
+    } else if (activeViewMode == ViewMode::TaaHistoryClip) {
+        taaDebugMode = 2u;
+    } else if (activeViewMode == ViewMode::TaaBlendAlpha) {
+        taaDebugMode = 3u;
+    }
+    const bool useTaa = isEternaPoly && debugOptions.taaEnabled && (debugOptions.viewMode == 0u || taaDebugMode != 0u);
+    const uint32_t sceneViewMode = (taaDebugMode != 0u) ? 0u : debugOptions.viewMode;
+    const DirectX::XMFLOAT2 jitterPixels = useTaa
+        ? m_temporalAA.ComputeJitterPixels(m_temporalAA.GetJitterPhaseIndex())
+        : DirectX::XMFLOAT2{ 0.0f, 0.0f };
 
     const EternaPolyRenderOptions eternaPolyOptions{
         .errorThresholdPx = debugOptions.errorThresholdPx,
@@ -945,7 +968,9 @@ bool Dx12Context::RenderFrame(
         .localShadowQuality = debugOptions.localShadowQuality,
         .enableLocalLights = debugOptions.enableLocalLights,
         .enableFlashlight = debugOptions.enableFlashlight,
-        .viewMode = debugOptions.viewMode,
+        .viewMode = sceneViewMode,
+        .jitterPixels = jitterPixels,
+        .hasJitter = useTaa,
     };
 
     OverlayUiData uiData{};
@@ -965,7 +990,6 @@ bool Dx12Context::RenderFrame(
         uiData.localShadowsOn = (eternaPolyOptions.localShadowQuality != ShadowQuality::Off);
         uiData.localLightsEnabled = eternaPolyOptions.enableLocalLights;
         uiData.flashlightEnabled = eternaPolyOptions.enableFlashlight;
-        uiData.pcssEnabled = debugOptions.enablePcss;
         uiData.swRasterSupported = isEternaPoly && m_eternaPolyPipeline.SupportsSwRaster();
         uiData.errorThresholdPx = eternaPolyOptions.errorThresholdPx;
         uiData.viewModeName = GetViewModeName(debugOptions.viewMode);
@@ -973,6 +997,8 @@ bool Dx12Context::RenderFrame(
         uiData.autoExposureEnabled = debugOptions.hdrSettings.autoExposureEnabled;
         uiData.bloomEnabled = debugOptions.hdrSettings.bloomEnabled;
         uiData.exposureCompensationEv = debugOptions.hdrSettings.exposureCompensationEv;
+        uiData.taaEnabled = debugOptions.taaEnabled;
+        uiData.taaSharpen = debugOptions.taaSharpen;
         uiData.cameraAperture = cameraExposure.aperture;
         uiData.cameraShutterSpeed = cameraExposure.shutterSpeed;
         uiData.cameraIso = cameraExposure.iso;
@@ -1058,8 +1084,13 @@ bool Dx12Context::RenderFrame(
         ? m_eternaPolyPipeline.BeginLightingAndShadowFrame(
               backBufferIndex, camera, sunSettings, m_width, m_height,
               debugOptions.sunShadowQuality, debugOptions.localShadowQuality,
-              debugOptions.enableLocalLights, debugOptions.enableFlashlight, debugOptions.deltaSeconds, debugOptions.enablePcss)
+              debugOptions.enableLocalLights, debugOptions.enableFlashlight, debugOptions.deltaSeconds)
         : EternaPolyPipeline::LightingAndShadowBindings{};
+
+    const DirectX::XMMATRIX unjitteredViewProj = camera.GetViewProjectionMatrix();
+    const DirectX::XMMATRIX jitteredViewProj = useTaa
+        ? camera.GetJitteredViewProjectionMatrix(jitterPixels.x, jitterPixels.y, m_width, m_height)
+        : unjitteredViewProj;
 
     m_sceneConstants.Update(
         backBufferIndex,
@@ -1070,7 +1101,8 @@ bool Dx12Context::RenderFrame(
         m_samplerManager.GetDefaultLinearClampIndex(),
         m_sunAtmosphere.GetAtmosphereScales(),
         lightingBindings.eternaShadow,
-        lightingBindings.localLights);
+        lightingBindings.localLights,
+        useTaa ? &jitteredViewProj : nullptr);
 
     HRESULT hr = frame.commandAllocator->Reset();
     if (FAILED(hr)) {
@@ -1111,7 +1143,7 @@ bool Dx12Context::RenderFrame(
         sunSettings);
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterLut);
 
-    const bool skyVisible = IsSkyVisibleInViewMode(debugOptions.viewMode);
+    const bool skyVisible = IsSkyVisibleInViewMode(sceneViewMode);
     const D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle = m_depthBuffer.GetDsvHandle();
 
     const D3D12_VIEWPORT viewport{
@@ -1191,6 +1223,31 @@ bool Dx12Context::RenderFrame(
             debugOptions.cullingEnabled);
     }
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterAlphaBlend);
+
+    if (useTaa) {
+        const TaaSettings taaSettings{
+            .enabled = true,
+            .sharpenEnabled = debugOptions.taaSharpen > 1e-4f,
+            .sharpenStrength = debugOptions.taaSharpen,
+            .debugViewMode = taaDebugMode,
+        };
+        m_temporalAA.Execute(
+            m_commandList.Get(),
+            m_universalRootSignature.Get(),
+            m_hdrPipeline,
+            m_eternaPolyPipeline.GetCulling().GetCurrHzbMip0SrvIndex(),
+            m_samplerManager.GetDefaultLinearClampIndex(),
+            m_samplerManager.GetDefaultPointClampIndex(),
+            backBufferIndex,
+            unjitteredViewProj,
+            jitterPixels,
+            cameraExposure.GetPreExposure(),
+            taaSettings);
+        m_temporalAA.AdvanceJitterPhase();
+    } else {
+        m_temporalAA.ResetHistory();
+    }
+    m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterTaa);
 
     // Tonemap HDR target via cs_6_9 compute (auto-exposure + bloom + tonemap),
     // optionally blend the stats overlay, then copy to the swapchain backbuffer.

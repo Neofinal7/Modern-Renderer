@@ -25,7 +25,7 @@ float3 UnpackOctNormal32(uint packed) {
 
 // -----------------------------------------------------------------------------
 // Isolated Sun Shadow Mask Pass (R8_UNORM, 1 byte/px).
-// Keeps all sun shadow DXIL, page-table loads, and PCF/PCSS registers completely
+// Keeps all sun shadow DXIL, page-table loads, and PCF registers completely
 // out of DeferredLightCS so the local-light loop runs at peak occupancy.
 // -----------------------------------------------------------------------------
 [numthreads(8, 8, 1)]

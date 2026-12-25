@@ -225,10 +225,11 @@ bool GpuProfiler::ReadTimings(uint32_t frameIndex) {
         timings.hzbMs + timings.swDsvMs + timings.eternaShadowMs + timings.visShadeMs;
     timings.skyMs = elapsedMs(SlotAfterOpaque, SlotAfterSky);
     timings.alphaBlendMs = elapsedMs(SlotAfterSky, SlotAfterAlphaBlend);
-    timings.autoExposureMs = elapsedMs(SlotAfterAlphaBlend, SlotAfterAutoExposure);
+    timings.taaMs = elapsedMs(SlotAfterAlphaBlend, SlotAfterTaa);
+    timings.autoExposureMs = elapsedMs(SlotAfterTaa, SlotAfterAutoExposure);
     timings.bloomMs = elapsedMs(SlotAfterAutoExposure, SlotAfterBloom);
     timings.tonemapMs = elapsedMs(SlotAfterBloom, SlotAfterTonemap);
-    timings.postProcessMs = timings.autoExposureMs + timings.bloomMs + timings.tonemapMs;
+    timings.postProcessMs = timings.taaMs + timings.autoExposureMs + timings.bloomMs + timings.tonemapMs;
     timings.overlayMs = elapsedMs(SlotAfterTonemap, SlotAfterOverlay);
     timings.copyEndFrameMs = elapsedMs(SlotAfterOverlay, SlotFrameEnd);
     timings.valid = true;

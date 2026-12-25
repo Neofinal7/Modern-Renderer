@@ -30,6 +30,8 @@ struct EternaPolyRenderOptions {
     bool enableLocalLights = true;
     bool enableFlashlight = false;
     uint32_t viewMode = 0u;
+    DirectX::XMFLOAT2 jitterPixels{ 0.0f, 0.0f };
+    bool hasJitter = false;
 };
 
 struct EternaPolyCullingStats {

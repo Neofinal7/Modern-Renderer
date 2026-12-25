@@ -3,6 +3,7 @@
 #include <DirectXMath.h>
 
 #include <array>
+#include <cstdint>
 
 class Camera final {
 public:
@@ -33,7 +34,17 @@ public:
     [[nodiscard]] DirectX::XMFLOAT3 GetForward() const noexcept;
     [[nodiscard]] DirectX::XMMATRIX GetViewMatrix() const noexcept;
     [[nodiscard]] DirectX::XMMATRIX GetProjectionMatrix() const noexcept;
+    [[nodiscard]] DirectX::XMMATRIX GetJitteredProjectionMatrix(
+        float jitterPixelsX,
+        float jitterPixelsY,
+        uint32_t viewportWidth,
+        uint32_t viewportHeight) const noexcept;
     [[nodiscard]] DirectX::XMMATRIX GetViewProjectionMatrix() const noexcept;
+    [[nodiscard]] DirectX::XMMATRIX GetJitteredViewProjectionMatrix(
+        float jitterPixelsX,
+        float jitterPixelsY,
+        uint32_t viewportWidth,
+        uint32_t viewportHeight) const noexcept;
 
     // Extracts 6 normalized inward-facing frustum planes (ax + by + cz + d >= 0 is inside)
     // matched to the Infinite Reverse-Z projection (near -> 1.0, infinity -> 0.0).

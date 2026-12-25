@@ -88,6 +88,7 @@ private:
     double m_sumMeshletsMs = 0.0;
     double m_sumSkyMs = 0.0;
     double m_sumAlphaBlendMs = 0.0;
+    double m_sumTaaMs = 0.0;
     double m_sumAutoExposureMs = 0.0;
     double m_sumBloomMs = 0.0;
     double m_sumTonemapMs = 0.0;

@@ -136,14 +136,15 @@ void SceneConstants::Update(
     uint32_t linearClampSamplerIndex,
     const DirectX::XMFLOAT3& atmosphereScales,
     const EternaShadowSceneBindings& eternaShadowBindings,
-    const LocalLightsSceneBindings& localLightBindings) noexcept {
+    const LocalLightsSceneBindings& localLightBindings,
+    const DirectX::XMMATRIX* viewProjOverride) noexcept {
     const uint32_t idx = bufferIndex % kBufferCount;
     if (!m_buffers[idx].mapped) {
         return;
     }
 
     SceneConstantsData data{};
-    const DirectX::XMMATRIX viewProjMat = camera.GetViewProjectionMatrix();
+    const DirectX::XMMATRIX viewProjMat = viewProjOverride ? *viewProjOverride : camera.GetViewProjectionMatrix();
     DirectX::XMStoreFloat4x4(&data.viewProj, viewProjMat);
 
     DirectX::XMVECTOR det{};

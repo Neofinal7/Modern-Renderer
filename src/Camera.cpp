@@ -131,8 +131,32 @@ DirectX::XMMATRIX Camera::GetProjectionMatrix() const noexcept {
         0.0f,              0.0f, m_nearZ, 0.0f);
 }
 
+DirectX::XMMATRIX Camera::GetJitteredProjectionMatrix(
+    float jitterPixelsX,
+    float jitterPixelsY,
+    uint32_t viewportWidth,
+    uint32_t viewportHeight) const noexcept {
+    DirectX::XMMATRIX proj = GetProjectionMatrix();
+    if (viewportWidth > 0u && viewportHeight > 0u) {
+        const float offsetX = (2.0f * jitterPixelsX) / static_cast<float>(viewportWidth);
+        const float offsetY = (-2.0f * jitterPixelsY) / static_cast<float>(viewportHeight);
+        proj.r[2] = DirectX::XMVectorSet(offsetX, offsetY, 0.0f, 1.0f);
+    }
+    return proj;
+}
+
 DirectX::XMMATRIX Camera::GetViewProjectionMatrix() const noexcept {
     return DirectX::XMMatrixMultiply(GetViewMatrix(), GetProjectionMatrix());
+}
+
+DirectX::XMMATRIX Camera::GetJitteredViewProjectionMatrix(
+    float jitterPixelsX,
+    float jitterPixelsY,
+    uint32_t viewportWidth,
+    uint32_t viewportHeight) const noexcept {
+    return DirectX::XMMatrixMultiply(
+        GetViewMatrix(),
+        GetJitteredProjectionMatrix(jitterPixelsX, jitterPixelsY, viewportWidth, viewportHeight));
 }
 
 void Camera::ExtractFrustumPlanes(std::array<DirectX::XMFLOAT4, 6>& outPlanes) const noexcept {

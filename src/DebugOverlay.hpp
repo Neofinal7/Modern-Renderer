@@ -24,10 +24,18 @@ struct DebugOverlayRootConstants {
     uint32_t panelWidth;
     uint32_t panelHeight;
     uint32_t panelAlpha;
-    uint32_t reserved[5];
+    uint32_t dstWidth;
+    uint32_t dstHeight;
+    uint32_t reserved[3];
 };
 static_assert(sizeof(DebugOverlayRootConstants) == 16 * sizeof(uint32_t),
     "DebugOverlayRootConstants must match 16 DWORDs.");
+
+enum class HudDensity : uint8_t {
+    Minimal = 0,
+    Compact = 1,
+    Full = 2,
+};
 
 enum class OverlayButtonId : uint8_t {
     None = 0,
@@ -58,7 +66,14 @@ enum class OverlayButtonId : uint8_t {
     CycleLocalShadowQuality,
     ToggleLocalLights,
     ToggleFlashlight,
-    TogglePcss,
+    TaaToggle,
+    TaaSharpenDown,
+    TaaSharpenUp,
+    HudDensityCycle,
+    HudScaleDown,
+    HudScaleUp,
+    HudAlphaDown,
+    HudAlphaUp,
 };
 
 struct OverlayUiData {
@@ -76,8 +91,9 @@ struct OverlayUiData {
     std::string localShadowQualityName;
     bool localLightsEnabled = true;
     bool flashlightEnabled = false;
-    bool pcssEnabled = true;
     bool swRasterSupported = true;
+    bool taaEnabled = true;
+    float taaSharpen = 0.16f;
     float errorThresholdPx = 1.0f;
     std::string viewModeName;
 
@@ -145,17 +161,19 @@ struct OverlayUiData {
     uint32_t localViews128 = 0;
 };
 
-// Renders a structured, interactive stats & controls HUD into an R8G8B8A8
-// texture on the CPU (GDI) and blends it over the LDR target via compute.
+// Renders a structured, interactive stats & controls HUD into a premultiplied
+// B8G8R8A8 texture on the CPU (SDF glass cards + antialiased GDI text) and
+// composites it over the LDR target via a bindless SM 6.9 compute shader.
 class DebugOverlay final {
 public:
     static constexpr uint32_t kWidth = 960;
-    static constexpr uint32_t kHeight = 384;
+    static constexpr uint32_t kHeight = 560;
     static constexpr uint32_t kBytesPerPixel = 4;
     static constexpr uint32_t kRowPitch = (kWidth * kBytesPerPixel + 255u) & ~255u;
     static constexpr uint32_t kUploadBufferCount = 3; // must match Dx12Context::kBackBufferCount
     static constexpr int32_t kOriginX = 16;
     static constexpr int32_t kOriginY = 16;
+    static constexpr uint32_t kHistorySize = 64;
 
     DebugOverlay() = default;
     ~DebugOverlay();
@@ -170,6 +188,18 @@ public:
 
     void SetEnabled(bool enabled) noexcept { m_enabled = enabled; }
     [[nodiscard]] bool IsEnabled() const noexcept { return m_enabled; }
+
+    void SetDensity(HudDensity density) noexcept;
+    [[nodiscard]] HudDensity GetDensity() const noexcept { return m_density; }
+    void CycleDensity() noexcept;
+
+    void SetScale(float scale) noexcept;
+    [[nodiscard]] float GetScale() const noexcept { return m_scale; }
+    void StepScale(int32_t delta) noexcept;
+
+    void SetPanelAlpha(float alpha) noexcept;
+    [[nodiscard]] float GetPanelAlpha() const noexcept { return m_panelAlpha; }
+    void StepPanelAlpha(float delta) noexcept;
 
     [[nodiscard]] OverlayButtonId HitTest(int32_t clientX, int32_t clientY) const noexcept;
     void SetHoveredButton(OverlayButtonId id) noexcept { m_hoveredButton = id; }
@@ -195,7 +225,10 @@ private:
 
     [[nodiscard]] bool CreateResources(Dx12Context& dx12);
     [[nodiscard]] bool CreatePipeline(Dx12Context& dx12);
+    void ReleaseGdiObjects() noexcept;
+    void RebuildStaticBackground(const OverlayUiData& data);
     void DrawUiToDib(const OverlayUiData& data);
+    [[nodiscard]] uint64_t ComputeControlHash(const OverlayUiData& data) const noexcept;
 
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_pipelineState;
     Microsoft::WRL::ComPtr<D3D12MA::Allocation> m_textureAllocation;
@@ -204,20 +237,57 @@ private:
     uint32_t m_srvIndex = UINT32_MAX;
     D3D12_BARRIER_LAYOUT m_layout = D3D12_BARRIER_LAYOUT_UNDEFINED;
 
+    // Main premultiplied BGRA canvas
     HDC m_dc = nullptr;
     HBITMAP m_dib = nullptr;
     HGDIOBJ m_oldDib = nullptr;
+    void* m_dibBits = nullptr;
+
+    // Scratch grayscale text mask DIB (white text on black -> exact coverage)
+    HDC m_textDc = nullptr;
+    HBITMAP m_textDib = nullptr;
+    HGDIOBJ m_oldTextDib = nullptr;
+    void* m_textBits = nullptr;
+
     HFONT m_font = nullptr;
     HFONT m_boldFont = nullptr;
+    HFONT m_titleFont = nullptr;
+    HFONT m_uiFont = nullptr;
+    HFONT m_uiBoldFont = nullptr;
+    HFONT m_smallFont = nullptr;
     HGDIOBJ m_oldFont = nullptr;
-    void* m_dibBits = nullptr;
     int m_lineHeight = 16;
     uint32_t m_panelWidth = 0;
     uint32_t m_panelHeight = 0;
 
+    float m_frameTimeHistory[kHistorySize]{};
+    uint32_t m_historyIndex = 0;
+    uint32_t m_historyCount = 0;
+
     std::vector<ButtonRect> m_buttons;
     OverlayButtonId m_hoveredButton = OverlayButtonId::None;
 
+    // Pre-rendered static background canvas (glass cards, drop shadows, borders,
+    // accent bar, section headers, hairlines, sparkline track, hint pill).
+    std::vector<uint32_t> m_staticBg;
+    bool m_staticBgDirty = true;
+    bool m_staticBgIsEternaPoly = true;
+    HudDensity m_staticBgDensity = HudDensity::Compact;
+    uint32_t m_staticBgWidth = 0;
+    uint32_t m_staticBgHeight = 0;
+    std::string m_staticBgAdapter;
+
+    // Dirty/throttle tracking: redraw immediately on control/hover changes,
+    // otherwise refresh telemetry/sparkline at ~10 Hz and skip redundant GPU uploads.
+    uint64_t m_lastRedrawTickMs = 0;
+    uint64_t m_overlayVersion = 0;
+    uint64_t m_uploadedVersion = 0;
+    uint64_t m_lastControlHash = 0;
+    bool m_hasRenderedOnce = false;
+
+    HudDensity m_density = HudDensity::Compact;
+    float m_scale = 1.0f;
+    float m_panelAlpha = 0.92f;
     bool m_enabled = true;
     bool m_initialized = false;
 };

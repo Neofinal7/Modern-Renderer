@@ -12,6 +12,7 @@
 #include "SceneConstants.hpp"
 #include "ShadowQuality.hpp"
 #include "SunAtmosphere.hpp"
+#include "TemporalAA.hpp"
 #include "TextureManager.hpp"
 #include "ViewModes.hpp"
 
@@ -44,10 +45,11 @@ struct FrameDebugOptions {
     ShadowQuality localShadowQuality = ShadowQuality::High;
     bool enableLocalLights = true;
     bool enableFlashlight = false;
-    bool enablePcss = true;
     float deltaSeconds = 0.0f;
     float errorThresholdPx = 1.0f;
     bool showStatsOverlay = true;
+    bool taaEnabled = true;
+    float taaSharpen = 0.16f;
     float cpuFrameMs = 0.0f;
     float fps = 0.0f;
     float cameraMoveSpeed = 0.0f;
@@ -189,6 +191,7 @@ private:
     DepthBuffer m_depthBuffer;
     GpuUploader m_gpuUploader;
     HdrPipeline m_hdrPipeline;
+    TemporalAA m_temporalAA;
     SamplerManager m_samplerManager;
     TextureManager m_textureManager;
     SceneConstants m_sceneConstants;

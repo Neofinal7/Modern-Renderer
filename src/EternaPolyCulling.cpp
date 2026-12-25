@@ -683,7 +683,9 @@ void EternaPolyCulling::BeginFrame(
     }
 
     const DirectX::XMMATRIX viewMat = camera.GetViewMatrix();
-    const DirectX::XMMATRIX projMat = camera.GetProjectionMatrix();
+    const DirectX::XMMATRIX projMat = options.hasJitter
+        ? camera.GetJitteredProjectionMatrix(options.jitterPixels.x, options.jitterPixels.y, m_width, m_height)
+        : camera.GetProjectionMatrix();
     const DirectX::XMMATRIX vpMat = DirectX::XMMatrixMultiply(viewMat, projMat);
 
     DirectX::XMFLOAT4X4 projFloat{};

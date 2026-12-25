@@ -27,6 +27,7 @@ struct GpuFrameTimings {
     double meshletsMs = 0.0;
     double skyMs = 0.0;
     double alphaBlendMs = 0.0;
+    double taaMs = 0.0;
     double autoExposureMs = 0.0;
     double bloomMs = 0.0;
     double tonemapMs = 0.0;
@@ -60,6 +61,7 @@ public:
         SlotAfterOpaque,
         SlotAfterSky,
         SlotAfterAlphaBlend,
+        SlotAfterTaa,
         SlotAfterAutoExposure,
         SlotAfterBloom,
         SlotAfterTonemap,

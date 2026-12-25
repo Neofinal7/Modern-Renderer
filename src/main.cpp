@@ -53,9 +53,10 @@ struct AppState {
     ShadowQuality localShadowQuality = ShadowQuality::High;
     bool enableLocalLights = true;
     bool enableFlashlight = false;
-    bool enablePcss = true;
     float errorThresholdPx = 1.0f;
     bool showStatsOverlay = true;
+    bool taaEnabled = true;
+    float taaSharpen = 0.16f;
     HdrPostProcessSettings hdrSettings{};
     float smoothedFps = 60.0f;
     float smoothedCpuMs = 16.6f;
@@ -89,8 +90,12 @@ struct CliOptions {
     ShadowQuality localShadowQuality = ShadowQuality::High;
     bool enableLocalLights = true;
     bool enableFlashlight = false;
-    bool enablePcss = true;
     TonemapOperator tonemapOperator = TonemapOperator::AgX;
+    bool taaEnabled = true;
+    float taaSharpen = 0.16f;
+    int hudDensity = -1; // -1 = default
+    float hudScale = -1.0f;
+    float hudAlpha = -1.0f;
     bool autoExposureEnabled = true;
     bool bloomEnabled = true;
     float exposureCompensationEv = 0.0f;
@@ -352,9 +357,30 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             case OverlayButtonId::ToggleFlashlight:
                 app->enableFlashlight = !app->enableFlashlight;
                 break;
-            case OverlayButtonId::TogglePcss:
-                app->enablePcss = !app->enablePcss;
-                std::fprintf(stderr, "[ETERNASHADOW] PCSS: %s\n", app->enablePcss ? "On" : "Off");
+            case OverlayButtonId::TaaToggle:
+                app->taaEnabled = !app->taaEnabled;
+                std::fprintf(stderr, "[TAA] Enabled: %s\n", app->taaEnabled ? "On" : "Off");
+                break;
+            case OverlayButtonId::TaaSharpenDown:
+                app->taaSharpen = std::max(0.0f, app->taaSharpen - 0.05f);
+                break;
+            case OverlayButtonId::TaaSharpenUp:
+                app->taaSharpen = std::min(1.0f, app->taaSharpen + 0.05f);
+                break;
+            case OverlayButtonId::HudDensityCycle:
+                app->dx12.GetDebugOverlay().CycleDensity();
+                break;
+            case OverlayButtonId::HudScaleDown:
+                app->dx12.GetDebugOverlay().StepScale(-1);
+                break;
+            case OverlayButtonId::HudScaleUp:
+                app->dx12.GetDebugOverlay().StepScale(1);
+                break;
+            case OverlayButtonId::HudAlphaDown:
+                app->dx12.GetDebugOverlay().StepPanelAlpha(-0.08f);
+                break;
+            case OverlayButtonId::HudAlphaUp:
+                app->dx12.GetDebugOverlay().StepPanelAlpha(0.08f);
                 break;
             case OverlayButtonId::None:
                 break;
@@ -470,6 +496,19 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == 'V' && (lParam & (1LL << 30)) == 0) {
                 app->showStatsOverlay = !app->showStatsOverlay;
+            }
+            if (wParam == 'N' && (lParam & (1LL << 30)) == 0) {
+                app->taaEnabled = !app->taaEnabled;
+                std::fprintf(stderr, "[TAA] Enabled: %s\n", app->taaEnabled ? "On" : "Off");
+            }
+            if (wParam == VK_TAB && (lParam & (1LL << 30)) == 0) {
+                app->dx12.GetDebugOverlay().CycleDensity();
+            }
+            if (wParam == VK_OEM_4 && (lParam & (1LL << 30)) == 0) {
+                app->dx12.GetDebugOverlay().StepScale(-1);
+            }
+            if (wParam == VK_OEM_6 && (lParam & (1LL << 30)) == 0) {
+                app->dx12.GetDebugOverlay().StepScale(1);
             }
             if (wParam >= '1' && wParam <= '9' && (lParam & (1LL << 30)) == 0) {
                 const uint32_t mode = static_cast<uint32_t>(wParam - '1');
@@ -832,8 +871,43 @@ bool ParseCliArgs(CliOptions& outOptions) {
             outOptions.enableLocalLights = false;
         } else if (arg == L"--flashlight") {
             outOptions.enableFlashlight = true;
-        } else if (arg == L"--no-pcss") {
-            outOptions.enablePcss = false;
+        } else if (arg == L"--no-taa") {
+            outOptions.taaEnabled = false;
+        } else if (arg == L"--taa-sharpen") {
+            if (i + 1 >= argc || !ParseFloatRange(argv[i + 1], 0.0f, 1.0f, outOptions.taaSharpen)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --taa-sharpen (0.0-1.0).\n");
+                return false;
+            }
+            ++i;
+        } else if (arg == L"--hud-density") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[CLI ERROR] Missing value for --hud-density (min|compact|full).\n");
+                return false;
+            }
+            const std::wstring_view dv = argv[i + 1];
+            if (dv == L"min" || dv == L"minimal" || dv == L"0") {
+                outOptions.hudDensity = 0;
+            } else if (dv == L"compact" || dv == L"cmp" || dv == L"1") {
+                outOptions.hudDensity = 1;
+            } else if (dv == L"full" || dv == L"2") {
+                outOptions.hudDensity = 2;
+            } else {
+                std::fprintf(stderr, "[CLI ERROR] Invalid value for --hud-density (min|compact|full).\n");
+                return false;
+            }
+            ++i;
+        } else if (arg == L"--hud-scale") {
+            if (i + 1 >= argc || !ParseFloatRange(argv[i + 1], 0.75f, 1.50f, outOptions.hudScale)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --hud-scale (0.75-1.50).\n");
+                return false;
+            }
+            ++i;
+        } else if (arg == L"--hud-alpha") {
+            if (i + 1 >= argc || !ParseFloatRange(argv[i + 1], 0.35f, 1.0f, outOptions.hudAlpha)) {
+                std::fprintf(stderr, "[CLI ERROR] Invalid or missing value for --hud-alpha (0.35-1.0).\n");
+                return false;
+            }
+            ++i;
         } else if (arg == L"--auto-exposure") {
             outOptions.autoExposureEnabled = true;
             outOptions.explicitAutoExposureCli = true;
@@ -1065,7 +1139,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     app.localShadowQuality = cli.localShadowQuality;
     app.enableLocalLights = cli.enableLocalLights;
     app.enableFlashlight = cli.enableFlashlight;
-    app.enablePcss = cli.enablePcss;
+    app.taaEnabled = cli.taaEnabled;
+    app.taaSharpen = cli.taaSharpen;
     app.errorThresholdPx = cli.errorThresholdPx;
     app.showStatsOverlay = cli.showStatsOverlay;
     app.hdrSettings.tonemapOperator = cli.tonemapOperator;
@@ -1157,8 +1232,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         aspectRatio,
         nearPlane);
     app.camera.SetMoveSpeed(std::max(1.0f, sceneRadius * 2.0f));
+    if (cli.hudDensity >= 0) {
+        app.dx12.GetDebugOverlay().SetDensity(static_cast<HudDensity>(cli.hudDensity));
+    }
+    if (cli.hudScale > 0.0f) {
+        app.dx12.GetDebugOverlay().SetScale(cli.hudScale);
+    }
+    if (cli.hudAlpha > 0.0f) {
+        app.dx12.GetDebugOverlay().SetPanelAlpha(cli.hudAlpha);
+    }
+
     if (cli.hasCamPos && cli.hasCamTarget) {
         app.camera.LookAt(cli.camPos, cli.camTarget);
+    } else if (!cli.forceProcedural && cli.scenePath.filename() == L"bistro.gltf") {
+        // Default Bistro view: matches the iconic Le Petit Coin street perspective
+        // (cafe doorway, blue Vespa, MENU board, streetlamp, archway, brick wall & hedge).
+        app.camera.LookAt(
+            DirectX::XMFLOAT3{ -21.8f, 2.05f, -13.9f },
+            DirectX::XMFLOAT3{ -11.0f, 1.9f, -18.2f });
     } else {
         app.camera.LookAt(
             DirectX::XMFLOAT3{ sceneCenter.x, sceneCenter.y, sceneCenter.z - sceneRadius * 2.5f },
@@ -1241,10 +1332,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             .localShadowQuality = app.localShadowQuality,
             .enableLocalLights = app.enableLocalLights,
             .enableFlashlight = app.enableFlashlight,
-            .enablePcss = app.enablePcss,
             .deltaSeconds = deltaSeconds,
             .errorThresholdPx = app.errorThresholdPx,
             .showStatsOverlay = app.showStatsOverlay,
+            .taaEnabled = app.taaEnabled,
+            .taaSharpen = app.taaSharpen,
             .cpuFrameMs = app.smoothedCpuMs,
             .fps = app.smoothedFps,
             .cameraMoveSpeed = app.camera.GetMoveSpeed(),

@@ -33,7 +33,7 @@ struct CpuLocalLight {
     DirectX::XMFLOAT3 color{ 1.0f, 1.0f, 1.0f };
     float intensity = 100.0f;     // cd for point/spot, nits (cd/m^2) for rect area
     float range = 10.0f;
-    float sourceRadius = 0.08f;   // physical bulb radius (m) for point/spot PCSS & attenuation
+    float sourceRadius = 0.08f;   // physical bulb radius (m) for point/spot attenuation
     float innerConeAngle = 0.35f; // rad
     float outerConeAngle = 0.70f; // rad
     float halfWidth = 0.5f;       // rect area half-width (m)
@@ -388,7 +388,7 @@ public:
         std::array<EternaLocalShadowView, 6>& outViews,
         uint32_t virtualSize = 1024u,
         uint32_t basePageTableOffset = 0u) noexcept {
-        // 94 deg FOV (2 deg guard band per side) eliminates cube-edge PCF/PCSS seams even on 128px/256px mip views.
+        // 94 deg FOV (2 deg guard band per side) eliminates cube-edge PCF seams even on 128px/256px mip views.
         static constexpr float kCubeFovRad = DirectX::XMConvertToRadians(94.0f);
         static constexpr std::array<DirectX::XMFLOAT3, 6> kDirs{{
             {  1.0f,  0.0f,  0.0f }, // +X

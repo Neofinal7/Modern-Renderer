@@ -159,6 +159,7 @@ public:
         D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle);
 
     void TransitionHdrToUav(ID3D12GraphicsCommandList10* commandList);
+    void TransitionHdrToSrv(ID3D12GraphicsCommandList10* commandList);
     void BindHdrRtv(
         ID3D12GraphicsCommandList10* commandList,
         D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle,

@@ -361,13 +361,13 @@ float EvaluateLocalShadow(
         biasedPos = worldPos + geoNormal * normalBiasWorld;
     }
 
-    const float4 clipPos = mul(float4(biasedPos, 1.0f), view.viewProj);
-    const float zBiased = clipPos.w;
+    float4 clipPos = mul(float4(biasedPos, 1.0f), view.viewProj);
+    float zBiased = clipPos.w;
     if (zBiased <= view.lightForwardAndNear.w || zBiased >= view.lightPosAndRange.w) {
         return 1.0f;
     }
-    const float3 ndc = clipPos.xyz / zBiased;
-    const float maxAbsNdc = max(abs(ndc.x), abs(ndc.y));
+    float3 ndc = clipPos.xyz / zBiased;
+    float maxAbsNdc = max(abs(ndc.x), abs(ndc.y));
     if (maxAbsNdc > 0.999f || ndc.z <= 0.0f || ndc.z >= 1.0f) {
         return 1.0f;
     }
@@ -380,21 +380,52 @@ float EvaluateLocalShadow(
 
     const int pagesPerAxis = int(EternaShadowLocalPagesPerAxis(view));
     const uint ptBase = ETERNA_SHADOW_LOCAL_PAGE_OFFSET + EternaShadowLocalPageTableOffset(view);
-    const float2 uv = EternaShadowNdcToUv(ndc.xy);
-    const float2 centerTexelF = uv * float(viewVirtualSize);
-    const int2 centerTexelI = int2(floor(centerTexelF));
+    float2 uv = EternaShadowNdcToUv(ndc.xy);
+    float2 centerTexelF = uv * float(viewVirtualSize);
+    int2 centerTexelI = int2(floor(centerTexelF));
     if (centerTexelI.x < 0 || centerTexelI.y < 0 ||
         centerTexelI.x >= viewVirtualSize || centerTexelI.y >= viewVirtualSize) {
         return 1.0f;
     }
 
     StructuredBuffer<uint> pageTable = ResourceDescriptorHeap[scene.eternaShadowPageTableSrvIndex];
-    const int2 centerVPage = centerTexelI >> ETERNA_SHADOW_PAGE_SIZE_SHIFT;
-    const uint centerVIdx = ptBase + uint(centerVPage.y) * uint(pagesPerAxis) + uint(centerVPage.x);
+    int2 centerVPage = centerTexelI >> ETERNA_SHADOW_PAGE_SIZE_SHIFT;
+    uint centerVIdx = ptBase + uint(centerVPage.y) * uint(pagesPerAxis) + uint(centerVPage.x);
     if (centerVIdx >= ETERNA_SHADOW_TOTAL_VIRTUAL_PAGES) {
         return 1.0f;
     }
-    const uint centerEntry = pageTable[centerVIdx];
+    uint centerEntry = pageTable[centerVIdx];
+    // If normal bias stepped across a page boundary into an unallocated page, fall back to
+    // the unbiased worldPos page (which page marking actually requested) instead of snapping to 1.0.
+    if ((centerEntry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u) {
+        const float4 unbClip = mul(float4(worldPos, 1.0f), view.viewProj);
+        if (unbClip.w > view.lightForwardAndNear.w && unbClip.w < view.lightPosAndRange.w) {
+            const float3 unbNdc = unbClip.xyz / unbClip.w;
+            if (max(abs(unbNdc.x), abs(unbNdc.y)) <= 0.999f && unbNdc.z > 0.0f && unbNdc.z < 1.0f) {
+                const float2 unbUv = EternaShadowNdcToUv(unbNdc.xy);
+                const float2 unbTexelF = unbUv * float(viewVirtualSize);
+                const int2 unbTexelI = int2(floor(unbTexelF));
+                if (unbTexelI.x >= 0 && unbTexelI.y >= 0 && unbTexelI.x < viewVirtualSize && unbTexelI.y < viewVirtualSize) {
+                    const int2 unbVPage = unbTexelI >> ETERNA_SHADOW_PAGE_SIZE_SHIFT;
+                    const uint unbVIdx = ptBase + uint(unbVPage.y) * uint(pagesPerAxis) + uint(unbVPage.x);
+                    if (unbVIdx < ETERNA_SHADOW_TOTAL_VIRTUAL_PAGES) {
+                        const uint unbEntry = pageTable[unbVIdx];
+                        if ((unbEntry & ETERNA_SHADOW_PAGE_ALLOCATED) != 0u) {
+                            clipPos = unbClip;
+                            zBiased = unbClip.w;
+                            ndc = unbNdc;
+                            uv = unbUv;
+                            centerTexelF = unbTexelF;
+                            centerTexelI = unbTexelI;
+                            centerVPage = unbVPage;
+                            centerVIdx = unbVIdx;
+                            centerEntry = unbEntry;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if ((centerEntry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u) {
         return 1.0f;
     }
@@ -410,19 +441,15 @@ float EvaluateLocalShadow(
     const float biasNdc = biasWorld * (view.depthB / max(zBiased * zBiased, 1e-4f));
     const float receiverDepth = saturate(ndc.z + biasNdc);
 
-    // Quality-, resolution-, & contribution-adaptive filtering (never skips shadows -> zero light leaks!):
-    // pcssMinVirtualSize is driven by ShadowQuality (High: 1024, Ultra: 512, Eterna: 256, Low/Med/PCSS Off: 0).
+    // Quality-, resolution-, & contribution-adaptive PCF filtering (never skips shadows -> zero light leaks!).
     uint effFilter = filterMode;
 #if defined(ALPHA_BLEND_LIT_ONLY) || defined(ALPHA_BLEND)
     effFilter = ETERNA_SHADOW_FILTER_BILINEAR1;
 #else
     if (viewVirtualSize <= 128 || lightBrightness < 0.003f) {
         effFilter = ETERNA_SHADOW_FILTER_BILINEAR1;
-    } else if (effFilter > ETERNA_SHADOW_FILTER_PCF4) {
-        const uint pcssMinSize = eternaShadow.localPcssMinVirtualSize;
-        if (pcssMinSize == 0u || uint(viewVirtualSize) < pcssMinSize || lightBrightness < 0.015f) {
-            effFilter = ETERNA_SHADOW_FILTER_PCF4;
-        }
+    } else if (effFilter > ETERNA_SHADOW_FILTER_PCF4 && (viewVirtualSize < 512 || lightBrightness < 0.015f)) {
+        effFilter = ETERNA_SHADOW_FILTER_PCF4;
     }
 #endif
 
@@ -451,79 +478,10 @@ float EvaluateLocalShadow(
             rawShadow = EvaluateLocalShadowTapDisk(
                 pageTable, physPool, cmpSamp, ptBase, pagesPerAxis, viewVirtualSize, centerTexelF, centerVPage, centerPhysOrigin,
                 centerLocalF, receiverDepth, 1.35f, sinPhi, cosPhi, 4u);
-        } else if (effFilter == ETERNA_SHADOW_FILTER_PCF8) {
+        } else {
             rawShadow = EvaluateLocalShadowTapDisk(
                 pageTable, physPool, cmpSamp, ptBase, pagesPerAxis, viewVirtualSize, centerTexelF, centerVPage, centerPhysOrigin,
                 centerLocalF, receiverDepth, 2.0f, sinPhi, cosPhi, 8u);
-        } else {
-            // Physically accurate contact-hardening PCSS with LINEAR view-space blocker depth averaging
-            // and exact emitter-plane penumbra ratio for area lights (accounts for backOffset!).
-            const bool isFullEterna = (effFilter == ETERNA_SHADOW_FILTER_PCSS_ETERNA) && (viewVirtualSize >= 1024);
-            const uint blockerTaps = isFullEterna ? 8u : 6u;
-            const uint pcfTaps = isFullEterna ? 12u : 8u;
-            const float invBlockerTaps = rcp(float(blockerTaps));
-            const float lightWorldSize = view.lightUpAndPenumbraScale.w;
-            const float searchRadiusTexels = clamp((lightWorldSize * 0.5f) / max(texelWorld, 1e-4f), 1.5f, 8.0f);
-            const float depthA = view.depthA;
-            const float depthB = view.depthB;
-
-            const float centerDepth = physPool.Load(int3(int2(centerPhysOrigin) + (centerTexelI & int(ETERNA_SHADOW_PAGE_SIZE - 1u)), 0));
-            float blockerZSum = 0.0f;
-            float blockerCnt = 0.0f;
-            if (centerDepth > receiverDepth) {
-                blockerZSum += depthB / max(centerDepth - depthA, 1e-5f);
-                blockerCnt += 1.0f;
-            }
-
-            static const float kGoldenCos = -0.73736888f;
-            static const float kGoldenSin =  0.67549029f;
-            float2 bDir = float2(cosPhi, sinPhi);
-            const bool searchInterior =
-                (min(centerLocalF.x, centerLocalF.y) >= searchRadiusTexels + 1.0f) &&
-                (max(centerLocalF.x, centerLocalF.y) <= float(ETERNA_SHADOW_PAGE_SIZE) - 1.0f - searchRadiusTexels);
-            if (searchInterior) {
-                const float2 basePx = float2(centerPhysOrigin) + centerLocalF;
-                [loop]
-                for (uint i = 0u; i < blockerTaps; ++i) {
-                    const float r = sqrt((float(i) + 0.5f) * invBlockerTaps) * searchRadiusTexels;
-                    const float d = physPool.Load(int3(int2(floor(basePx + bDir * r)), 0));
-                    if (d > receiverDepth) {
-                        blockerZSum += depthB / max(d - depthA, 1e-5f);
-                        blockerCnt += 1.0f;
-                    }
-                    bDir = float2(bDir.x * kGoldenCos - bDir.y * kGoldenSin, bDir.x * kGoldenSin + bDir.y * kGoldenCos);
-                }
-            } else {
-                int2 cachedVPage = int2(-1, -1);
-                uint2 cachedPhysOrigin = uint2(0u, 0u);
-                [loop]
-                for (uint i = 0u; i < blockerTaps; ++i) {
-                    const float r = sqrt((float(i) + 0.5f) * invBlockerTaps) * searchRadiusTexels;
-                    bool v = false;
-                    const float d = SampleLocalShadowPhysicalDepthCached(pageTable, physPool, ptBase, pagesPerAxis, viewVirtualSize, int2(floor(centerTexelF + bDir * r)), centerVPage, centerPhysOrigin, cachedVPage, cachedPhysOrigin, v);
-                    if (v && d > receiverDepth) {
-                        blockerZSum += depthB / max(d - depthA, 1e-5f);
-                        blockerCnt += 1.0f;
-                    }
-                    bDir = float2(bDir.x * kGoldenCos - bDir.y * kGoldenSin, bDir.x * kGoldenSin + bDir.y * kGoldenCos);
-                }
-            }
-
-            if (blockerCnt <= 0.0f) {
-                rawShadow = 1.0f;
-            } else {
-                const float avgBlockerZ = blockerZSum / blockerCnt;
-                // Measure penumbra denominator from the physical emitter plane (subtracting area light backOffset).
-                const float blockerDenom = isArea
-                    ? max(avgBlockerZ - view.backOffset, 0.05f)
-                    : max(avgBlockerZ, view.lightForwardAndNear.w);
-                const float penumbraRatio = max(0.0f, zBiased - avgBlockerZ) / blockerDenom;
-                const float penumbraWorld = lightWorldSize * penumbraRatio;
-                const float filterRadiusTexels = clamp(penumbraWorld / max(texelWorld, 1e-4f), 0.75f, 7.0f);
-                rawShadow = EvaluateLocalShadowTapDisk(
-                    pageTable, physPool, cmpSamp, ptBase, pagesPerAxis, viewVirtualSize, centerTexelF, centerVPage, centerPhysOrigin,
-                    centerLocalF, receiverDepth, filterRadiusTexels, sinPhi, cosPhi, pcfTaps);
-            }
         }
     }
 

@@ -21,8 +21,6 @@ enum ShadowFilterMode : uint32_t {
     kShadowFilterBilinear1 = 1u,
     kShadowFilterPcf4 = 2u,
     kShadowFilterPcf8 = 3u,
-    kShadowFilterPcssHigh = 4u,
-    kShadowFilterPcssEterna = 5u,
 };
 
 struct SunShadowTierConfig {
@@ -51,7 +49,7 @@ struct LocalShadowTierConfig {
     uint32_t max1024Views = 0u;
     uint32_t max512Views = 0u;
     uint32_t max256Views = 0u;
-    uint32_t pcssMinVirtualSize = 0u;
+    uint32_t reservedFilter = 0u;
 };
 
 [[nodiscard]] inline const char* GetShadowQualityName(ShadowQuality quality) noexcept {
@@ -86,15 +84,15 @@ struct LocalShadowTierConfig {
         // Off
         {  0u,  0.0f, 0.0f,  0,    0u, kShadowFilterOff,        0.0f,  0.0f  },
         // Low: 8 clipmaps (~2048m total / ~1024m half), 1-tap hw 2x2 PCF, safe 512-page budget & margin
-        {  8u, 16.0f, 3.25f, 3,  512u, kShadowFilterBilinear1,  0.84f, 0.0f  },
+        {  8u, 16.0f, 3.25f, 6,  512u, kShadowFilterBilinear1,  0.84f, 0.0f  },
         // Medium: 9 clipmaps (~3072m total / ~1536m half), 4-tap rotated Vogel PCF
-        {  9u, 12.0f, 2.75f, 4,  768u, kShadowFilterPcf4,       0.86f, 0.0f  },
+        {  9u, 12.0f, 2.75f, 8,  768u, kShadowFilterPcf4,       0.86f, 0.0f  },
         // High: 10 clipmaps (~5120m total / ~2560m half), 8-tap rotated Vogel PCF
-        { 10u, 10.0f, 2.0f,  6, 1024u, kShadowFilterPcf8,       0.88f, 0.0f  },
-        // Ultra: 11 clipmaps (~8192m total / ~4096m half), contact-hardening PCSS (8 blocker / 12 PCF)
-        { 11u,  8.0f, 1.35f, 8, 1536u, kShadowFilterPcssHigh,   0.90f, 0.22f },
-        // Eterna: 12 clipmaps (~16384m total / ~8192m half), full PCSS (12 blocker / 16 PCF)
-        { 12u,  8.0f, 1.0f, 12, 2048u, kShadowFilterPcssEterna, 0.92f, 0.30f },
+        { 10u, 10.0f, 2.0f,  8, 1024u, kShadowFilterPcf8,       0.88f, 0.0f  },
+        // Ultra: 11 clipmaps (~8192m total / ~4096m half), 8-tap rotated Vogel PCF
+        { 11u,  8.0f, 1.35f, 10, 1536u, kShadowFilterPcf8,       0.90f, 0.0f  },
+        // Eterna: 12 clipmaps (~16384m total / ~8192m half), 8-tap rotated Vogel PCF
+        { 12u,  8.0f, 1.0f, 14, 2048u, kShadowFilterPcf8,        0.92f, 0.0f  },
     }};
     const uint32_t idx = std::min(static_cast<uint32_t>(quality), static_cast<uint32_t>(ShadowQuality::Count) - 1u);
     return kTiers[idx];
@@ -105,15 +103,15 @@ struct LocalShadowTierConfig {
         // Off
         {   0u,    0.0f, 0.0f,  0.0f, 0,    0u, kShadowFilterOff,        4u,  0.0f,  0.0f,  0.0f,  0u,  0u,   0u,    0u },
         // Low: up to 192 views (~32 point lights), 256->128 virtual res, 1-tap hw 2x2 PCF, 200m reach
-        { 192u,  200.0f, 0.84f, 4.0f, 2,  512u, kShadowFilterBilinear1,  4u,  0.0f,  0.0f, 16.0f,  0u,  0u,  32u,    0u },
+        { 192u,  200.0f, 0.84f, 4.0f, 2,  512u, kShadowFilterBilinear1,  2u,  0.0f,  0.0f, 16.0f,  0u,  0u,  32u,    0u },
         // Medium: up to 288 views (~48 point lights), 512->256->128, 4-tap rotated Vogel PCF, 320m reach
-        { 288u,  320.0f, 0.86f, 3.0f, 3,  768u, kShadowFilterPcf4,       3u,  0.0f, 18.0f, 36.0f,  0u, 18u,  54u,    0u },
-        // High: up to 432 views (~72 point lights), 1024/512/256/128, PCSS on 1024px hero views (PCF4 below), 480m reach
-        { 432u,  480.0f, 0.88f, 2.25f, 4, 1152u, kShadowFilterPcssHigh,  2u, 12.0f, 28.0f, 52.0f, 12u, 24u,  72u, 1024u },
-        // Ultra: up to 528 views (~88 point lights), 1024/512/256/128, PCSS on >=512px views, 700m reach
-        { 528u,  700.0f, 0.90f, 1.5f, 5, 1344u, kShadowFilterPcssHigh,   2u, 16.0f, 34.0f, 64.0f, 18u, 36u,  96u,  512u },
-        // Eterna: up to 576 views (all 96 Bistro point lights!), 1024/512/256/128, full PCSS on >=256px views, 1024m reach
-        { 576u, 1024.0f, 0.92f, 1.15f, 6, 1536u, kShadowFilterPcssEterna, 2u, 20.0f, 42.0f, 76.0f, 24u, 48u, 120u,  256u },
+        { 288u,  320.0f, 0.86f, 3.0f, 3,  768u, kShadowFilterPcf4,       2u,  0.0f, 18.0f, 36.0f,  0u, 18u,  54u,    0u },
+        // High: up to 432 views (~72 point lights), 1024/512/256/128, PCF8 on >=512px views (PCF4 below), 480m reach
+        { 432u,  480.0f, 0.88f, 2.25f, 4, 1152u, kShadowFilterPcf8,      2u, 12.0f, 28.0f, 52.0f, 12u, 24u,  72u, 0u },
+        // Ultra: up to 528 views (~88 point lights), 1024/512/256/128, PCF8 on >=512px views, 700m reach
+        { 528u,  700.0f, 0.90f, 1.5f, 5, 1344u, kShadowFilterPcf8,       1u, 16.0f, 34.0f, 64.0f, 18u, 36u,  96u, 0u },
+        // Eterna: up to 576 views (all 96 Bistro point lights!), 1024/512/256/128, PCF8 on >=512px views, 1024m reach
+        { 576u, 1024.0f, 0.92f, 1.15f, 6, 1536u, kShadowFilterPcf8,      1u, 20.0f, 42.0f, 76.0f, 24u, 48u, 120u, 0u },
     }};
     const uint32_t idx = std::min(static_cast<uint32_t>(quality), static_cast<uint32_t>(ShadowQuality::Count) - 1u);
     return kTiers[idx];

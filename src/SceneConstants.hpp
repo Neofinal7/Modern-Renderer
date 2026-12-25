@@ -259,7 +259,8 @@ public:
         uint32_t linearClampSamplerIndex = 1,
         const DirectX::XMFLOAT3& atmosphereScales = { 1.0f, 1.0f, 1.0f },
         const EternaShadowSceneBindings& eternaShadowBindings = {},
-        const LocalLightsSceneBindings& localLightBindings = {}) noexcept;
+        const LocalLightsSceneBindings& localLightBindings = {},
+        const DirectX::XMMATRIX* viewProjOverride = nullptr) noexcept;
 
     [[nodiscard]] uint32_t GetBindlessCbvIndex(uint32_t bufferIndex) const noexcept {
         return m_cbvIndices[bufferIndex % kBufferCount];

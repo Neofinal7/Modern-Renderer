@@ -99,8 +99,7 @@ EternaPolyPipeline::LightingAndShadowBindings EternaPolyPipeline::BeginLightingA
     ShadowQuality localShadowQuality,
     bool enableLocalLights,
     bool enableFlashlight,
-    float deltaSeconds,
-    bool enablePcss) {
+    float deltaSeconds) {
     LightingAndShadowBindings out{};
     if (!m_initialized) {
         return out;
@@ -131,8 +130,7 @@ EternaPolyPipeline::LightingAndShadowBindings EternaPolyPipeline::BeginLightingA
         effectiveLocalShadowQuality,
         localShadowViewsSrv,
         activeLocalViews,
-        localInvalidateAll,
-        enablePcss);
+        localInvalidateAll);
     return out;
 }
 

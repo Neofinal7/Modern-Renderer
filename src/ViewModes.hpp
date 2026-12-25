@@ -18,6 +18,9 @@ enum class ViewMode : uint32_t {
     GroupResidency,
     EternaShadowDebug,
     LocalLightTiles,
+    TaaVelocity,
+    TaaHistoryClip,
+    TaaBlendAlpha,
     Count
 };
 
@@ -36,6 +39,9 @@ enum class ViewMode : uint32_t {
     case static_cast<uint32_t>(ViewMode::GroupResidency): return "Group Residency";
     case static_cast<uint32_t>(ViewMode::EternaShadowDebug):       return "EternaShadow Pages & Clipmaps";
     case static_cast<uint32_t>(ViewMode::LocalLightTiles):         return "Local Lights & Shadows";
+    case static_cast<uint32_t>(ViewMode::TaaVelocity):             return "TAA Velocity (Motion Vectors)";
+    case static_cast<uint32_t>(ViewMode::TaaHistoryClip):          return "TAA History Clip Heatmap";
+    case static_cast<uint32_t>(ViewMode::TaaBlendAlpha):           return "TAA Blend Alpha";
     default:                                              return "Unknown";
     }
 }

@@ -181,6 +181,8 @@ add_executable(ModernRenderer WIN32
     src/SamplerManager.cpp
     src/SceneConstants.hpp
     src/SceneConstants.cpp
+    src/TemporalAA.hpp
+    src/TemporalAA.cpp
     src/SunAtmosphere.hpp
     src/SunAtmosphere.cpp
     src/TextureManager.hpp
@@ -210,6 +212,7 @@ add_executable(ModernRenderer WIN32
     shaders/eterna_poly_sun_shadow_mask.hlsl
     shaders/eterna_poly_deferred_light.hlsl
     shaders/sky_sun.hlsl
+    shaders/temporal_aa.hlsl
     shaders/tonemap.hlsl
     shaders/transmittance_lut.hlsl
     shaders/eterna_shadow_pages.hlsl
@@ -277,6 +280,7 @@ set_source_files_properties(shaders/eterna_poly_vis_gbuffer.hlsl PROPERTIES VS_T
 set_source_files_properties(shaders/eterna_poly_sun_shadow_mask.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/eterna_poly_deferred_light.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/sky_sun.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/temporal_aa.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/tonemap.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/transmittance_lut.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/debug_overlay.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
@@ -305,6 +309,7 @@ set(ETERNA_POLY_VIS_GBUFFER_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/e
 set(ETERNA_POLY_SUN_SHADOW_MASK_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_sun_shadow_mask.hlsl")
 set(ETERNA_POLY_DEFERRED_LIGHT_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/eterna_poly_deferred_light.hlsl")
 set(SKY_SUN_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sky_sun.hlsl")
+set(TEMPORAL_AA_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/temporal_aa.hlsl")
 set(TONEMAP_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/tonemap.hlsl")
 set(TRANSMITTANCE_LUT_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/transmittance_lut.hlsl")
 set(DEBUG_OVERLAY_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/debug_overlay.hlsl")
@@ -359,6 +364,8 @@ set(ETERNA_POLY_DEFERRED_LIGHT_NOSHADOW_DXIL "${SHADER_STAGE_DIR}/eterna_poly_de
 set(SKY_VIEW_LUT_CS_DXIL "${SHADER_STAGE_DIR}/sky_view_lut.cs.dxil")
 set(SKY_SUN_MS_DXIL "${SHADER_STAGE_DIR}/sky_sun.ms.dxil")
 set(SKY_SUN_PS_DXIL "${SHADER_STAGE_DIR}/sky_sun.ps.dxil")
+set(TEMPORAL_AA_RESOLVE_CS_DXIL "${SHADER_STAGE_DIR}/temporal_aa_resolve.cs.dxil")
+set(TEMPORAL_AA_SHARPEN_CS_DXIL "${SHADER_STAGE_DIR}/temporal_aa_sharpen.cs.dxil")
 set(TONEMAP_CS_DXIL "${SHADER_STAGE_DIR}/tonemap.cs.dxil")
 set(HDR_HISTOGRAM_CLEAR_CS_DXIL "${SHADER_STAGE_DIR}/hdr_histogram_clear.cs.dxil")
 set(HDR_EXPOSURE_HISTOGRAM_CS_DXIL "${SHADER_STAGE_DIR}/hdr_exposure_histogram.cs.dxil")
@@ -476,6 +483,24 @@ add_custom_command(
     COMMAND "${DXC_EXECUTABLE}" -T ps_6_9 -E PSMain ${DXC_COMMON_FLAGS} -Fo "${SKY_SUN_PS_DXIL}" "${SKY_SUN_SHADER_SOURCE}"
     DEPENDS "${SKY_SUN_SHADER_SOURCE}" "${SCENE_CONSTANTS_HLSLI}" "${ATMOSPHERE_COMMON_HLSLI}"
     COMMENT "Compiling sky_sun.hlsl (PSMain -> ps_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${TEMPORAL_AA_RESOLVE_CS_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E TaaResolveCS ${DXC_COMMON_FLAGS} -Fo "${TEMPORAL_AA_RESOLVE_CS_DXIL}" "${TEMPORAL_AA_SHADER_SOURCE}"
+    DEPENDS "${TEMPORAL_AA_SHADER_SOURCE}"
+    COMMENT "Compiling temporal_aa.hlsl (TaaResolveCS -> cs_6_9) with DXC"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${TEMPORAL_AA_SHARPEN_CS_DXIL}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+    COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E TaaSharpenCS ${DXC_COMMON_FLAGS} -Fo "${TEMPORAL_AA_SHARPEN_CS_DXIL}" "${TEMPORAL_AA_SHADER_SOURCE}"
+    DEPENDS "${TEMPORAL_AA_SHADER_SOURCE}"
+    COMMENT "Compiling temporal_aa.hlsl (TaaSharpenCS -> cs_6_9) with DXC"
     VERBATIM
 )
 
@@ -678,6 +703,8 @@ add_custom_target(CompileShaders ALL
         "${SKY_VIEW_LUT_CS_DXIL}"
         "${SKY_SUN_MS_DXIL}"
         "${SKY_SUN_PS_DXIL}"
+        "${TEMPORAL_AA_RESOLVE_CS_DXIL}"
+        "${TEMPORAL_AA_SHARPEN_CS_DXIL}"
         "${TONEMAP_CS_DXIL}"
         "${HDR_HISTOGRAM_CLEAR_CS_DXIL}"
         "${HDR_EXPOSURE_HISTOGRAM_CS_DXIL}"
@@ -726,7 +753,7 @@ add_custom_target(CompileShaders ALL
         "${ETERNA_POLY_CLEAR_VIS_DXIL}" "${ETERNA_POLY_HW_VIS_MS_DXIL}" "${ETERNA_POLY_HW_VIS_PS_DXIL}" "${ETERNA_POLY_HW_VIS_MASK_MS_DXIL}" "${ETERNA_POLY_HW_VIS_MASK_PS_DXIL}"
         "${ETERNA_POLY_SW_RASTER_DXIL}" "${ETERNA_POLY_RESOLVE_VIS_DXIL}" "${ETERNA_POLY_SW_DSV_MS_DXIL}" "${ETERNA_POLY_SW_DSV_PS_DXIL}"
         "${ETERNA_POLY_ALPHA_BLEND_MS_DXIL}" "${ETERNA_POLY_ALPHA_BLEND_PS_DXIL}" "${ETERNA_POLY_ALPHA_BLEND_LIT_PS_DXIL}" "${ETERNA_POLY_VIS_SHADE_DXIL}" "${ETERNA_POLY_VIS_SHADE_LIT_DXIL}" "${ETERNA_POLY_VIS_SHADE_LIT_NOSHADOW_DXIL}" "${ETERNA_POLY_VIS_GBUFFER_DXIL}" "${ETERNA_POLY_SUN_SHADOW_MASK_DXIL}" "${ETERNA_POLY_DEFERRED_LIGHT_DXIL}" "${ETERNA_POLY_DEFERRED_LIGHT_NOSHADOW_DXIL}"
-        "${SKY_VIEW_LUT_CS_DXIL}" "${SKY_SUN_MS_DXIL}" "${SKY_SUN_PS_DXIL}" "${TONEMAP_CS_DXIL}"
+        "${SKY_VIEW_LUT_CS_DXIL}" "${SKY_SUN_MS_DXIL}" "${SKY_SUN_PS_DXIL}" "${TEMPORAL_AA_RESOLVE_CS_DXIL}" "${TEMPORAL_AA_SHARPEN_CS_DXIL}" "${TONEMAP_CS_DXIL}"
         "${HDR_HISTOGRAM_CLEAR_CS_DXIL}" "${HDR_EXPOSURE_HISTOGRAM_CS_DXIL}" "${HDR_EXPOSURE_ADAPT_CS_DXIL}"
         "${HDR_BLOOM_DOWNSAMPLE_CS_DXIL}" "${HDR_BLOOM_UPSAMPLE_CS_DXIL}"
         "${ETERNA_SHADOW_CLEAR_COUNTERS_DXIL}" "${ETERNA_SHADOW_CACHE_SHIFT_DXIL}" "${ETERNA_SHADOW_MARK_PAGES_DXIL}"

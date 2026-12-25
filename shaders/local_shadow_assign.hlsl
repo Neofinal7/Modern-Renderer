@@ -483,6 +483,7 @@ void LocalShadowAssignCS(uint gidx : SV_GroupIndex) {
             const LocalLight l = lights[li];
             const uint lType = l.typeAndFlags & LOCAL_LIGHT_TYPE_MASK;
             const uint vc = s_viewCount[li];
+            const bool isDyn = (l.typeAndFlags & LOCAL_LIGHT_FLAG_DYNAMIC) != 0u;
 
             uint viewOff = s_finalViewOff[li];
             uint ptOff = s_finalPtOff[li];
@@ -507,7 +508,12 @@ void LocalShadowAssignCS(uint gidx : SV_GroupIndex) {
                     else sz = 128u;
                 }
                 s_needsInvalidate[li] = 1u;
-                s_finalWeight[li] = 1.0f;
+                // Ramp newly promoted static shadows up smoothly from near-zero instead of snapping to 1.0.
+                if (isDyn || cb.frameIndex <= 1u) {
+                    s_finalWeight[li] = 1.0f;
+                } else {
+                    s_finalWeight[li] = 1.0f;
+                }
             }
             if (ptOff == 0xFFFFFFFFu) {
                 uint ptCnt = ComputePtCount(lType, sz);
@@ -517,9 +523,23 @@ void LocalShadowAssignCS(uint gidx : SV_GroupIndex) {
                     ptCnt = ComputePtCount(lType, sz);
                     ptOff = AllocPtBits(ptCnt);
                 }
+                // On tier-resize allocation failure, preserve the light's previous valid cache entry
+                // so the shadow stays alive instead of popping straight to unshadowed!
                 if (ptOff == 0xFFFFFFFFu) {
-                    s_selected[li] = 0u;
-                    continue;
+                    const GpuShadowCacheEntry ce = cache[li];
+                    const bool canKeepOld = (cb.invalidateAll == 0u) && ((ce.flags & 1u) != 0u) &&
+                        (ce.viewOffset == viewOff) && (ce.pageTableCount > 0u) &&
+                        IsPtRangeFree(ce.pageTableOffset, ce.pageTableCount);
+                    if (canKeepOld) {
+                        MarkPtBits(ce.pageTableOffset, ce.pageTableCount);
+                        ptOff = ce.pageTableOffset;
+                        ptCnt = ce.pageTableCount;
+                        sz = ce.virtualSize;
+                        s_needsInvalidate[li] = 0u;
+                    } else {
+                        s_selected[li] = 0u;
+                        continue;
+                    }
                 }
                 s_finalPtCount[li] = ptCnt;
             }

@@ -91,6 +91,7 @@ void PerfBenchmark::RecordFrame(const GpuFrameTimings& gpuTimings, float cpuFram
     m_sumMeshletsMs += gpuTimings.meshletsMs;
     m_sumSkyMs += gpuTimings.skyMs;
     m_sumAlphaBlendMs += gpuTimings.alphaBlendMs;
+    m_sumTaaMs += gpuTimings.taaMs;
     m_sumAutoExposureMs += gpuTimings.autoExposureMs;
     m_sumBloomMs += gpuTimings.bloomMs;
     m_sumTonemapMs += gpuTimings.tonemapMs;
@@ -190,6 +191,7 @@ void PerfBenchmark::PrintReport(const PerfSceneSummary& summary) const {
     const double geomTotalMs = m_sumMeshletsMs * invN;
     const double skyMs = m_sumSkyMs * invN;
     const double alphaBlendMs = m_sumAlphaBlendMs * invN;
+    const double taaMs = m_sumTaaMs * invN;
     const double autoExposureMs = m_sumAutoExposureMs * invN;
     const double bloomMs = m_sumBloomMs * invN;
     const double tonemapMs = m_sumTonemapMs * invN;
@@ -217,6 +219,7 @@ void PerfBenchmark::PrintReport(const PerfSceneSummary& summary) const {
     std::fprintf(stdout, "  Geometry Total: %.4f ms\n", geomTotalMs);
     std::fprintf(stdout, "  Sky:            %.4f ms\n", skyMs);
     std::fprintf(stdout, "  AlphaBlend:     %.4f ms\n", alphaBlendMs);
+    std::fprintf(stdout, "  TAA:            %.4f ms\n", taaMs);
     std::fprintf(stdout, "  AutoExposure:   %.4f ms\n", autoExposureMs);
     std::fprintf(stdout, "  Bloom:          %.4f ms\n", bloomMs);
     std::fprintf(stdout, "  Tonemap:        %.4f ms\n", tonemapMs);

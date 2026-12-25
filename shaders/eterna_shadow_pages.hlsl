@@ -322,32 +322,32 @@ void EternaShadowMarkPagesCS(uint3 dtid : SV_DispatchThreadID) {
 // 3b. Mark visible local light shadow pages from resolved depth + 3D cluster masks
 //     Uses 2x2 quad coalescing when localMarkStridePx == 1 so thin lamps/rails never miss pages.
 // -----------------------------------------------------------------------------
-void MarkLocalPageIfValid(RWStructuredBuffer<uint> pageTable, uint ptBase, int pagesPerAxis, int px, int py) {
+void MarkLocalPageIfValid(RWStructuredBuffer<uint> pageTable, uint ptBase, int pagesPerAxis, int px, int py, uint reqBits) {
     if (px < 0 || py < 0 || px >= pagesPerAxis || py >= pagesPerAxis) {
         return;
     }
     const uint vIdx = ptBase + uint(py) * uint(pagesPerAxis) + uint(px);
-    if (vIdx >= ETERNA_SHADOW_TOTAL_VIRTUAL_PAGES || (pageTable[vIdx] & ETERNA_SHADOW_PAGE_REQUESTED) != 0u) {
+    if (vIdx >= ETERNA_SHADOW_TOTAL_VIRTUAL_PAGES || (pageTable[vIdx] & reqBits) == reqBits) {
         return;
     }
     uint dummy;
-    InterlockedOr(pageTable[vIdx], ETERNA_SHADOW_PAGE_REQUESTED, dummy);
+    InterlockedOr(pageTable[vIdx], reqBits, dummy);
 }
 
-void MarkLocalPageCoalesced(RWStructuredBuffer<uint> currPageTable, uint vIdx) {
+void MarkLocalPageCoalesced(RWStructuredBuffer<uint> currPageTable, uint vIdx, uint reqBits) {
     if (vIdx >= ETERNA_SHADOW_TOTAL_VIRTUAL_PAGES) {
         return;
     }
-    if (WaveActiveAllEqual(vIdx)) {
-        if (WaveIsFirstLane() && (currPageTable[vIdx] & ETERNA_SHADOW_PAGE_REQUESTED) == 0u) {
+    if (WaveActiveAllEqual(vIdx) && WaveActiveAllEqual(reqBits)) {
+        if (WaveIsFirstLane() && (currPageTable[vIdx] & reqBits) != reqBits) {
             uint dummy;
-            InterlockedOr(currPageTable[vIdx], ETERNA_SHADOW_PAGE_REQUESTED, dummy);
+            InterlockedOr(currPageTable[vIdx], reqBits, dummy);
         }
         return;
     }
-    if ((currPageTable[vIdx] & ETERNA_SHADOW_PAGE_REQUESTED) == 0u) {
+    if ((currPageTable[vIdx] & reqBits) != reqBits) {
         uint dummy;
-        InterlockedOr(currPageTable[vIdx], ETERNA_SHADOW_PAGE_REQUESTED, dummy);
+        InterlockedOr(currPageTable[vIdx], reqBits, dummy);
     }
 }
 
@@ -361,8 +361,9 @@ void MarkLocalViewAtWorldPos(
     if ((view.flags & ETERNA_SHADOW_LOCAL_VIEW_ACTIVE) == 0u) {
         return;
     }
-    // Tag priority on the page table entry using ETERNA_SHADOW_PAGE_REQUESTED only;
-    // AssignPagesCS checks the view's priority flag directly via view lookup.
+    const uint reqBits = ((view.flags & ETERNA_SHADOW_LOCAL_VIEW_HIGH_PRIORITY) != 0u)
+        ? (ETERNA_SHADOW_PAGE_REQUESTED | ETERNA_SHADOW_PAGE_HIGH_PRIO)
+        : ETERNA_SHADOW_PAGE_REQUESTED;
     const float4 clipPos = mul(float4(worldPos, 1.0f), view.viewProj);
     if (clipPos.w <= 1e-5f) {
         return;
@@ -381,18 +382,18 @@ void MarkLocalViewAtWorldPos(
 
     const uint primaryVIdx = ptBase + uint(vPage.y) * uint(pagesPerAxis) + uint(vPage.x);
     if (priorityPass != 0u) {
-        MarkLocalPageCoalesced(currPageTable, primaryVIdx);
-    } else if (primaryVIdx < ETERNA_SHADOW_TOTAL_VIRTUAL_PAGES && (currPageTable[primaryVIdx] & ETERNA_SHADOW_PAGE_REQUESTED) == 0u) {
+        MarkLocalPageCoalesced(currPageTable, primaryVIdx, reqBits);
+    } else if (primaryVIdx < ETERNA_SHADOW_TOTAL_VIRTUAL_PAGES && (currPageTable[primaryVIdx] & reqBits) != reqBits) {
         uint dummy;
-        InterlockedOr(currPageTable[primaryVIdx], ETERNA_SHADOW_PAGE_REQUESTED, dummy);
+        InterlockedOr(currPageTable[primaryVIdx], reqBits, dummy);
     }
 
     if (pagesPerAxis > 1) {
         const int dx = (localPx.x < margin) ? -1 : ((localPx.x >= int(ETERNA_SHADOW_PAGE_SIZE) - margin) ? 1 : 0);
         const int dy = (localPx.y < margin) ? -1 : ((localPx.y >= int(ETERNA_SHADOW_PAGE_SIZE) - margin) ? 1 : 0);
-        if (dx != 0) MarkLocalPageIfValid(currPageTable, ptBase, pagesPerAxis, vPage.x + dx, vPage.y);
-        if (dy != 0) MarkLocalPageIfValid(currPageTable, ptBase, pagesPerAxis, vPage.x, vPage.y + dy);
-        if (dx != 0 && dy != 0) MarkLocalPageIfValid(currPageTable, ptBase, pagesPerAxis, vPage.x + dx, vPage.y + dy);
+        if (dx != 0) MarkLocalPageIfValid(currPageTable, ptBase, pagesPerAxis, vPage.x + dx, vPage.y, reqBits);
+        if (dy != 0) MarkLocalPageIfValid(currPageTable, ptBase, pagesPerAxis, vPage.x, vPage.y + dy, reqBits);
+        if (dx != 0 && dy != 0) MarkLocalPageIfValid(currPageTable, ptBase, pagesPerAxis, vPage.x + dx, vPage.y + dy, reqBits);
     }
 }
 
@@ -456,7 +457,7 @@ void MarkLocalPagesForWorldPos(
                     const float az = abs(toWorld.z);
                     const float major = max(ax, max(ay, az));
                     if (major > 1e-4f) {
-                        const float edgeThresh = major * 0.90f;
+                        const float edgeThresh = major * 0.95f;
                         if (face > 1u && ax >= edgeThresh) {
                             const uint nf = light.shadowViewOffset + ((toWorld.x >= 0.0f) ? 0u : 1u);
                             if (nf < eternaShadow.activeLocalViewCount && nf < ETERNA_SHADOW_MAX_LOCAL_VIEWS) {
@@ -597,9 +598,16 @@ void EternaShadowBuildFreeListCS(uint3 dtid : SV_DispatchThreadID) {
             meta.lastUsedFrame = eternaShadow.frameId;
             physMeta[physIdx] = meta;
         } else {
-            uint idx;
-            InterlockedAdd(counters[ETERNA_SHADOW_CTR_EVICT_COUNT], 1u, idx);
-            evictList[idx] = physIdx;
+            const uint age = eternaShadow.frameId - meta.lastUsedFrame;
+            if (age >= 60u) {
+                uint idx;
+                InterlockedAdd(counters[ETERNA_SHADOW_CTR_EVICT_COUNT], 1u, idx);
+                evictList[idx] = physIdx;
+            } else {
+                uint rIdx;
+                InterlockedAdd(counters[ETERNA_SHADOW_CTR_RECENT_EVICT_COUNT], 1u, rIdx);
+                evictList[sunBudget - 1u - rIdx] = physIdx;
+            }
         }
     } else {
         const uint localSlot = physIdx - ETERNA_SHADOW_LOCAL_PHYS_PAGE_OFFSET;
@@ -622,9 +630,16 @@ void EternaShadowBuildFreeListCS(uint3 dtid : SV_DispatchThreadID) {
             meta.lastUsedFrame = eternaShadow.frameId;
             physMeta[physIdx] = meta;
         } else {
-            uint idx;
-            InterlockedAdd(counters[ETERNA_SHADOW_CTR_LOCAL_EVICT_COUNT], 1u, idx);
-            evictList[ETERNA_SHADOW_LOCAL_PHYS_PAGE_OFFSET + idx] = physIdx;
+            const uint age = eternaShadow.frameId - meta.lastUsedFrame;
+            if (age >= 60u) {
+                uint idx;
+                InterlockedAdd(counters[ETERNA_SHADOW_CTR_LOCAL_EVICT_COUNT], 1u, idx);
+                evictList[ETERNA_SHADOW_LOCAL_PHYS_PAGE_OFFSET + idx] = physIdx;
+            } else {
+                uint rIdx;
+                InterlockedAdd(counters[ETERNA_SHADOW_CTR_LOCAL_RECENT_EVICT_COUNT], 1u, rIdx);
+                evictList[ETERNA_SHADOW_LOCAL_PHYS_PAGE_OFFSET + localBudget - 1u - rIdx] = physIdx;
+            }
         }
     }
 }
@@ -657,19 +672,18 @@ void EternaShadowAssignPagesCS(uint3 dtid : SV_DispatchThreadID) {
     }
 
     // Priority filter for local pages (sun always runs in pass 0):
-    // Pass 0 claims single-page (128px) base shadows and hero views; pass 1 claims remaining 256/512 pages.
+    // Pass 0 claims single-page (128px) base shadows, 1024px hero views, and dynamic lights
+    // (tagged with ETERNA_SHADOW_PAGE_HIGH_PRIO during MarkLocalPagesCS); pass 1 claims remaining 256/512 pages.
     if (isLocal) {
         // Deferring already-allocated pages to pass 0 ensures cached hits are always counted once.
         if (isPass1 != 0u && (entry & ETERNA_SHADOW_PAGE_ALLOCATED) != 0u) {
             return;
         }
-        // Unallocated local pages: split deterministically across pass 0 / pass 1 by virtual slot
-        // (128px/1024px views already claim priority via cache shift + low-index allocation in LocalLightSystem).
-        const bool fastPathPrio = (dtid.x < ETERNA_SHADOW_LOCAL_PAGE_OFFSET + 4096u);
-        if (isPass1 == 0u && (entry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u && !fastPathPrio) {
+        const bool isHighPrio = (entry & ETERNA_SHADOW_PAGE_HIGH_PRIO) != 0u;
+        if (isPass1 == 0u && (entry & ETERNA_SHADOW_PAGE_ALLOCATED) == 0u && !isHighPrio) {
             return;
         }
-        if (isPass1 != 0u && vIdx < ETERNA_SHADOW_LOCAL_PAGE_OFFSET + 4096u) {
+        if (isPass1 != 0u && isHighPrio) {
             return;
         }
     }
@@ -687,13 +701,19 @@ void EternaShadowAssignPagesCS(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
+    ConstantBuffer<EternaShadowFrameConstants> eternaShadow = ResourceDescriptorHeap[eternaShadowCbvIndex];
     const uint freeCtr = isLocal ? ETERNA_SHADOW_CTR_LOCAL_FREE_COUNT : ETERNA_SHADOW_CTR_FREE_COUNT;
     const uint evictCtr = isLocal ? ETERNA_SHADOW_CTR_LOCAL_EVICT_COUNT : ETERNA_SHADOW_CTR_EVICT_COUNT;
+    const uint recentEvictCtr = isLocal ? ETERNA_SHADOW_CTR_LOCAL_RECENT_EVICT_COUNT : ETERNA_SHADOW_CTR_RECENT_EVICT_COUNT;
     const uint cursorCtr = isLocal ? ETERNA_SHADOW_CTR_LOCAL_ALLOC_CURSOR : ETERNA_SHADOW_CTR_ALLOC_CURSOR;
     const uint listOffset = isLocal ? ETERNA_SHADOW_LOCAL_PHYS_PAGE_OFFSET : 0u;
+    const uint budget = isLocal
+        ? min(eternaShadow.localPhysPageBudget, ETERNA_SHADOW_LOCAL_MAX_PHYS_PAGES)
+        : min(eternaShadow.sunPhysPageBudget, ETERNA_SHADOW_SUN_MAX_PHYS_PAGES);
 
     const uint freeCount = counters[freeCtr];
-    const uint evictCount = counters[evictCtr];
+    const uint staleEvictCount = counters[evictCtr];
+    const uint recentEvictCount = counters[recentEvictCtr];
     uint cursor;
     InterlockedAdd(counters[cursorCtr], 1u, cursor);
 
@@ -703,13 +723,24 @@ void EternaShadowAssignPagesCS(uint3 dtid : SV_DispatchThreadID) {
         physIdx = freeList[listOffset + cursor];
     } else {
         const uint evictCursor = cursor - freeCount;
-        if (evictCursor < evictCount) {
+        if (evictCursor < staleEvictCount) {
             RWStructuredBuffer<uint> evictList = ResourceDescriptorHeap[evictListUavIndex];
             RWStructuredBuffer<EternaShadowPhysicalPageMeta> physMeta = ResourceDescriptorHeap[physMetaUavIndex];
             physIdx = evictList[listOffset + evictCursor];
             const uint oldOwner = physMeta[physIdx].ownerVirtualIdx;
             if (oldOwner < ETERNA_SHADOW_TOTAL_VIRTUAL_PAGES) {
                 currPageTable[oldOwner] = 0u;
+            }
+        } else {
+            const uint recentCursor = evictCursor - staleEvictCount;
+            if (recentCursor < recentEvictCount) {
+                RWStructuredBuffer<uint> evictList = ResourceDescriptorHeap[evictListUavIndex];
+                RWStructuredBuffer<EternaShadowPhysicalPageMeta> physMeta = ResourceDescriptorHeap[physMetaUavIndex];
+                physIdx = evictList[listOffset + budget - 1u - recentCursor];
+                const uint oldOwner = physMeta[physIdx].ownerVirtualIdx;
+                if (oldOwner < ETERNA_SHADOW_TOTAL_VIRTUAL_PAGES) {
+                    currPageTable[oldOwner] = 0u;
+                }
             }
         }
     }
@@ -721,7 +752,6 @@ void EternaShadowAssignPagesCS(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
-    ConstantBuffer<EternaShadowFrameConstants> eternaShadow = ResourceDescriptorHeap[eternaShadowCbvIndex];
     RWStructuredBuffer<EternaShadowPhysicalPageMeta> physMeta = ResourceDescriptorHeap[physMetaUavIndex];
     RWStructuredBuffer<uint> dirtyPages = ResourceDescriptorHeap[dirtyPagesUavIndex];
 
