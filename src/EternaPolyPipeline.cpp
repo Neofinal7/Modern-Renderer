@@ -303,6 +303,7 @@ void EternaPolyPipeline::RenderVisibilityAndShade(
         .sunDirY = sunDirection.y,
         .sunDirZ = sunDirection.z,
         .enableAo = aoSettings ? aoSettings->enableAo : true,
+        .aoResShift = aoSettings ? aoSettings->aoResShift : 0u,
         .aoRadius = aoSettings ? aoSettings->aoRadius : 1.25f,
         .aoIntensity = aoSettings ? aoSettings->aoIntensity : 1.35f,
         .aoThickness = aoSettings ? aoSettings->aoThickness : 0.45f,

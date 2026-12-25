@@ -504,9 +504,11 @@ void ScreenSpaceAoShadows::Render(
         return;
     }
 
-    if (params.resetHistory) {
+    const uint32_t resShift = std::min(params.aoResShift, 2u);
+    if (params.resetHistory || resShift != m_lastAoResShift || !params.enableAo) {
         m_historyValid = false;
     }
+    m_lastAoResShift = resShift;
 
     const DirectX::XMMATRIX view = camera.GetViewMatrix();
     const DirectX::XMMATRIX proj = camera.GetProjectionMatrix();
@@ -625,6 +627,11 @@ void ScreenSpaceAoShadows::Render(
             commandList->Barrier(1, &preGroup);
         }
 
+        const uint32_t resMask = (1u << resShift) - 1u;
+        const uint32_t aoW = std::max(1u, (m_width + resMask) >> resShift);
+        const uint32_t aoH = std::max(1u, (m_height + resMask) >> resShift);
+        const uint32_t halfResFlag = resShift;
+
         const ScreenSpaceAoRootConstants mainRc{
             .aoCbvIndex = m_aoCbvIndices[slot],
             .depthSrvIndex = depthSrvIndex,
@@ -637,11 +644,11 @@ void ScreenSpaceAoShadows::Render(
             .linearClampSamplerIndex = linearClampSamplerIndex,
             .screenWidth = m_width,
             .screenHeight = m_height,
-            .reserved = { 0u, 0u, 0u, 0u, 0u },
+            .reserved = { halfResFlag, 0u, 0u, 0u, 0u },
         };
         commandList->SetPipelineState(m_vbaoMainPso.Get());
         commandList->SetComputeRoot32BitConstants(0, 16, &mainRc, 0);
-        commandList->Dispatch(ComputeGroups8(m_width), ComputeGroups8(m_height), 1u);
+        commandList->Dispatch(ComputeGroups8(aoW), ComputeGroups8(aoH), 1u);
         if (profiler) {
             profiler->Timestamp(commandList, GpuProfiler::SlotAfterVbaoMain);
         }
@@ -678,7 +685,7 @@ void ScreenSpaceAoShadows::Render(
             .linearClampSamplerIndex = linearClampSamplerIndex,
             .screenWidth = m_width,
             .screenHeight = m_height,
-            .reserved = { 0u, 0u, 0u, 0u, 0u },
+            .reserved = { halfResFlag, 0u, 0u, 0u, 0u },
         };
         commandList->SetPipelineState(m_vbaoDenoisePso.Get());
         commandList->SetComputeRoot32BitConstants(0, 16, &denoiseRc, 0);

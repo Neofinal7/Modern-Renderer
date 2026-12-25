@@ -1061,6 +1061,7 @@ uint64_t DebugOverlay::ComputeControlHash(const OverlayUiData& data) const noexc
     HashValue(h, data.taaFeedbackMax);
     HashValue(h, data.taaVarianceGamma);
     HashValue(h, data.enableAo);
+    HashValue(h, data.aoResShift);
     HashValue(h, data.aoRadius);
     HashValue(h, data.aoIntensity);
     HashValue(h, data.aoThickness);
@@ -2158,7 +2159,16 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "Max Blend") + 5;
         bx += drawStepper(OverlayButtonId::TaaFeedbackMaxDown, OverlayButtonId::TaaFeedbackMaxUp, bx, cy, kBtnH, 46, maxBuf) + 12;
         bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "Clamp Gamma") + 5;
-        drawStepper(OverlayButtonId::TaaVarianceGammaDown, OverlayButtonId::TaaVarianceGammaUp, bx, cy, kBtnH, 46, gammaBuf);
+        bx += drawStepper(OverlayButtonId::TaaVarianceGammaDown, OverlayButtonId::TaaVarianceGammaUp, bx, cy, kBtnH, 46, gammaBuf) + 18;
+        if (data.isEternaPoly) {
+            const char* aoResText = (data.aoResShift == 0u) ? "AO Res: FULL"
+                                  : (data.aoResShift == 1u) ? "AO Res: HALF"
+                                                            : "AO Res: QTR";
+            drawButton(
+                OverlayButtonId::AoHalfResToggle, bx, cy, 118, kBtnH,
+                (data.aoResShift == 0u) ? ButtonStyle::ActiveOn : ButtonStyle::AccentInfo,
+                aoResText);
+        }
     }
 
     // Flush ALL batched GDI text spans in a single GdiFlush() + fast integer blend pass

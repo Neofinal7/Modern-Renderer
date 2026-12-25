@@ -1238,6 +1238,7 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
             } else if (aoShadowCtx->screenSpace && aoShadowCtx->screenSpace->IsInitialized()) {
                 ScreenSpaceAoShadowParams ssParams{};
                 ssParams.enableAo = aoShadowCtx->enableAo;
+                ssParams.aoResShift = aoShadowCtx->aoResShift;
                 ssParams.aoRadius = aoShadowCtx->aoRadius;
                 ssParams.aoIntensity = aoShadowCtx->aoIntensity;
                 ssParams.aoThickness = aoShadowCtx->aoThickness;
@@ -1264,10 +1265,14 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
                     profiler);
                 aoTimestampsEmitted = true;
 
-                aoSrvIndex = (viewMode == static_cast<uint32_t>(ViewMode::AmbientOcclusionRaw))
-                    ? aoShadowCtx->screenSpace->GetRawAoSrvIndex()
-                    : aoShadowCtx->screenSpace->GetAoSrvIndex();
-                contactShadowSrvIndex = aoShadowCtx->screenSpace->GetContactShadowSrvIndex();
+                if (aoShadowCtx->enableAo) {
+                    aoSrvIndex = (viewMode == static_cast<uint32_t>(ViewMode::AmbientOcclusionRaw))
+                        ? aoShadowCtx->screenSpace->GetRawAoSrvIndex()
+                        : aoShadowCtx->screenSpace->GetAoSrvIndex();
+                }
+                if (aoShadowCtx->enableContactShadows) {
+                    contactShadowSrvIndex = aoShadowCtx->screenSpace->GetContactShadowSrvIndex();
+                }
             }
         }
         if (!aoTimestampsEmitted && profiler) {

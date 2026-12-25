@@ -15,6 +15,7 @@ class GpuProfiler;
 struct ScreenSpaceAoShadowParams {
     // VBAO settings
     bool enableAo = true;
+    uint32_t aoResShift = 0u;        // 0 = Full-Res (default), 1 = Half-Res, 2 = Quarter-Res
     float aoRadius = 1.25f;          // World-space radius (meters)
     float aoIntensity = 1.35f;       // Power curve exponent (1.0 = linear)
     float aoThickness = 0.45f;       // Assumed occluder thickness for bitmask arc (meters)
@@ -213,5 +214,6 @@ private:
     uint32_t m_width = 0u;
     uint32_t m_height = 0u;
     bool m_historyValid = false;
+    uint32_t m_lastAoResShift = 0u;
     bool m_initialized = false;
 };

@@ -1003,6 +1003,7 @@ bool Dx12Context::RenderFrame(
         uiData.taaFeedbackMax = debugOptions.taaFeedbackMax;
         uiData.taaVarianceGamma = debugOptions.taaVarianceGamma;
         uiData.enableAo = debugOptions.enableAo;
+        uiData.aoResShift = debugOptions.aoResShift;
         uiData.aoRadius = debugOptions.aoRadius;
         uiData.aoIntensity = debugOptions.aoIntensity;
         uiData.aoThickness = debugOptions.aoThickness;
@@ -1191,6 +1192,7 @@ bool Dx12Context::RenderFrame(
         static uint32_t s_aoFrameIndex = 0u;
         const EternaPolyAoShadowContext aoSettings{
             .enableAo = debugOptions.enableAo,
+            .aoResShift = debugOptions.aoResShift,
             .aoRadius = debugOptions.aoRadius,
             .aoIntensity = debugOptions.aoIntensity,
             .aoThickness = debugOptions.aoThickness,
@@ -1265,6 +1267,18 @@ bool Dx12Context::RenderFrame(
             debugOptions.cullingEnabled);
     }
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterAlphaBlend);
+
+    static bool s_prevEnableAo = true;
+    static uint32_t s_prevAoResShift = 0u;
+    static bool s_prevEnableCs = true;
+    if (debugOptions.enableAo != s_prevEnableAo ||
+        debugOptions.aoResShift != s_prevAoResShift ||
+        debugOptions.enableContactShadows != s_prevEnableCs) {
+        m_temporalAA.ResetHistory();
+        s_prevEnableAo = debugOptions.enableAo;
+        s_prevAoResShift = debugOptions.aoResShift;
+        s_prevEnableCs = debugOptions.enableContactShadows;
+    }
 
     if (useTaa) {
         const TaaSettings taaSettings{

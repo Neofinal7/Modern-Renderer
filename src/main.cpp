@@ -66,6 +66,7 @@ struct AppState {
     float taaFeedbackMax = 0.45f;
     float taaVarianceGamma = 1.50f;
     bool enableAo = true;
+    uint32_t aoResShift = 0u; // 0 = Full, 1 = Half, 2 = Quarter
     float aoRadius = 1.25f;
     float aoIntensity = 1.35f;
     float aoThickness = 0.45f;
@@ -435,6 +436,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 break;
             case OverlayButtonId::AoToggle:
                 app->enableAo = !app->enableAo;
+                break;
+            case OverlayButtonId::AoHalfResToggle:
+                app->aoResShift = (app->aoResShift + 1u) % 3u;
+                std::fprintf(stderr, "[VBAO] Resolution: %s\n",
+                    (app->aoResShift == 0u) ? "Full" : (app->aoResShift == 1u ? "Half" : "Quarter"));
                 break;
             case OverlayButtonId::AoRadiusDown:
                 app->aoRadius = std::max(0.10f, app->aoRadius - 0.15f);
@@ -1530,6 +1536,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             .taaFeedbackMax = app.taaFeedbackMax,
             .taaVarianceGamma = app.taaVarianceGamma,
             .enableAo = app.enableAo,
+            .aoResShift = app.aoResShift,
             .aoRadius = app.aoRadius,
             .aoIntensity = app.aoIntensity,
             .aoThickness = app.aoThickness,

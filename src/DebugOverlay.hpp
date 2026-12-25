@@ -76,6 +76,7 @@ enum class OverlayButtonId : uint8_t {
     TaaVarianceGammaDown,
     TaaVarianceGammaUp,
     AoToggle,
+    AoHalfResToggle,
     AoRadiusDown,
     AoRadiusUp,
     AoIntensityDown,
@@ -116,6 +117,7 @@ struct OverlayUiData {
     float taaFeedbackMax = 0.45f;
     float taaVarianceGamma = 1.50f;
     bool enableAo = true;
+    uint32_t aoResShift = 0u; // 0 = Full, 1 = Half, 2 = Quarter
     float aoRadius = 1.25f;
     float aoIntensity = 1.35f;
     float aoThickness = 0.45f;
