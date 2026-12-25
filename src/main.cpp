@@ -273,6 +273,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_LBUTTONDOWN: {
+        if (app && app->initializing && app->loadingScreen) {
+            app->loadingScreen->HandleClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+        }
         if (app && !app->initializing && app->showStatsOverlay) {
             const int32_t x = GET_X_LPARAM(lParam);
             const int32_t y = GET_Y_LPARAM(lParam);
@@ -443,6 +447,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_MOUSEMOVE: {
+        if (app && app->initializing && app->loadingScreen) {
+            app->loadingScreen->HandleMouseMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+        }
         if (app && !app->initializing) {
             const bool ctrlLActive = app->sunCtrlHeld && app->sunLHeld &&
                 ((GetKeyState(VK_CONTROL) & 0x8000) != 0) &&
@@ -520,6 +528,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->running = false;
             } else {
                 DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+        if (app && app->initializing && app->loadingScreen) {
+            if ((lParam & (1LL << 30)) == 0) {
+                app->loadingScreen->HandleKeyDown(wParam);
             }
             return 0;
         }
@@ -1237,7 +1251,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         loadingScreen.Begin(hwnd);
         app.initializing = true;
         app.loadingScreen = &loadingScreen;
-        SetTimer(hwnd, kLoadingTimerId, 33, nullptr);
+        SetTimer(hwnd, kLoadingTimerId, 16, nullptr);
 
         const LoadingProgressFn progressCb(
             [&loadingScreen](float p, const char* stage) { loadingScreen.Update(p, stage); });

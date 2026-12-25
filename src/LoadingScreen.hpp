@@ -5,12 +5,18 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <random>
 #include <string>
+#include <vector>
 
 using LoadingProgressFn = std::function<void(float progress, const char* stage)>;
 
-// Displays a responsive Win32 GDI loading screen with progress bar, stage label,
-// and live elapsed timer while DX12 and scene assets initialize on a worker thread.
+// Displays an interactive, animated Win32 GDI loading screen with:
+//  - scrolling perspective grid & twinkling parallax starfield
+//  - rotating 3D wireframe icosphere reacting to cursor & clicks
+//  - shimmering progress bar, live stage text, elapsed timer, and rotating quips
+//  - playable "Meshlet Pop" mini-game (click glowing meshlets, SPACE for pulse wave)
+// while DX12 and scene assets initialize on a worker thread.
 class LoadingScreen final {
 public:
     ~LoadingScreen();
@@ -20,23 +26,136 @@ public:
     void Update(float progress, const char* stage);
     // Main-thread only: handles WM_PAINT via BeginPaint/EndPaint.
     void HandlePaint();
-    // Main-thread only: repaints the loading screen (e.g. from WM_TIMER).
+    // Main-thread only: advances animation/game simulation and repaints (e.g. from WM_TIMER).
     void Refresh();
+    // Main-thread only: interactive mouse & keyboard hooks while loading.
+    void HandleMouseMove(int x, int y);
+    void HandleClick(int x, int y);
+    void HandleKeyDown(WPARAM key);
     void End() noexcept;
 
     bool IsActive() const noexcept { return m_active; }
 
 private:
+    struct Star {
+        float x = 0.0f;       // normalized [0, 1]
+        float y = 0.0f;       // normalized [0, 1]
+        float depth = 0.5f;   // [0.2, 1.0]
+        float phase = 0.0f;
+        float speed = 1.0f;
+    };
+
+    enum class TargetKind : uint8_t {
+        Standard = 0,
+        Speedster = 1,
+        Golden = 2,
+    };
+
+    struct Target {
+        float x = 0.0f;
+        float y = 0.0f;
+        float vx = 0.0f;
+        float vy = 0.0f;
+        float radius = 20.0f;
+        float angle = 0.0f;
+        float spin = 1.0f;
+        float life = 0.0f;
+        float maxLife = 8.0f;
+        TargetKind kind = TargetKind::Standard;
+        COLORREF color = RGB(56, 189, 248);
+        uint8_t sides = 6;
+    };
+
+    struct Particle {
+        float x = 0.0f;
+        float y = 0.0f;
+        float vx = 0.0f;
+        float vy = 0.0f;
+        float age = 0.0f;
+        float maxAge = 0.6f;
+        float size = 3.0f;
+        COLORREF color = RGB(255, 255, 255);
+    };
+
+    struct Ring {
+        float x = 0.0f;
+        float y = 0.0f;
+        float age = 0.0f;
+        float maxAge = 0.45f;
+        float startRadius = 8.0f;
+        float endRadius = 80.0f;
+        COLORREF color = RGB(56, 189, 248);
+        int thickness = 2;
+    };
+
+    struct FloatingText {
+        float x = 0.0f;
+        float y = 0.0f;
+        float vy = -48.0f;
+        float age = 0.0f;
+        float maxAge = 0.9f;
+        COLORREF color = RGB(255, 255, 255);
+        std::wstring text;
+    };
+
     void PaintToDc(HDC targetDc, int width, int height);
+    void UpdateSimulation(float dt, int width, int height);
+    void SpawnTarget(int width, int height, const RECT& cardRect);
+    void PopTarget(size_t index, int width, int height, bool fromPulse);
+    void TriggerPulse(int width, int height);
+    void SpawnBurst(float x, float y, COLORREF color, int count, float minSpeed, float maxSpeed);
+    void SpawnRing(float x, float y, COLORREF color, float startR, float endR, float maxAge, int thickness);
+    void SpawnPopup(float x, float y, const std::wstring& text, COLORREF color);
+    void InitStars();
+    void DrawBackgroundGrid(HDC dc, int w, int h, float elapsedSec) const;
+    void DrawIcosphere(HDC dc, float cx, float cy, float radius, float elapsedSec, float flare) const;
     void ReleaseFonts() noexcept;
+    RECT ComputeCardRect(int w, int h) const noexcept;
+    float RandomFloat(float lo, float hi);
 
     HWND m_hwnd = nullptr;
     LARGE_INTEGER m_freq{};
     LARGE_INTEGER m_startCounter{};
+    LARGE_INTEGER m_lastFrameCounter{};
     HFONT m_titleFont = nullptr;
     HFONT m_bodyFont = nullptr;
+    HFONT m_smallFont = nullptr;
+    HFONT m_hudFont = nullptr;
+    HFONT m_popupFont = nullptr;
+
     mutable std::mutex m_mutex;
     float m_progress = 0.0f;
     std::string m_stage = "Starting...";
+
+    // Animation & interactive game state (main-thread only).
     bool m_active = false;
+    float m_displayProgress = 0.0f;
+    float m_elapsedSec = 0.0f;
+    float m_spawnTimer = 0.0f;
+    float m_shakeIntensity = 0.0f;
+    float m_sphereSpinBoost = 0.0f;
+    float m_sphereFlare = 0.0f;
+    float m_sphereAngleY = 0.0f;
+    float m_sphereAngleX = 0.35f;
+    float m_trailTimer = 0.0f;
+
+    int m_lastW = 1280;
+    int m_lastH = 720;
+    int m_cursorX = 640;
+    int m_cursorY = 360;
+    bool m_hasCursor = false;
+
+    uint32_t m_score = 0;
+    uint32_t m_bestScore = 0;
+    uint32_t m_combo = 0;
+    float m_comboTimer = 0.0f;
+    uint32_t m_poppedCount = 0;
+    float m_pulseCooldown = 0.0f;
+
+    std::mt19937 m_rng{};
+    std::vector<Star> m_stars;
+    std::vector<Target> m_targets;
+    std::vector<Particle> m_particles;
+    std::vector<Ring> m_rings;
+    std::vector<FloatingText> m_popups;
 };
