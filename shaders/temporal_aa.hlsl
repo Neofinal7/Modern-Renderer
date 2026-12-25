@@ -1,3 +1,5 @@
+#include "hdr_common.hlsli"
+
 cbuffer TaaRootConstants : register(b0) {
     uint  cbvIndex;
     uint  currHdrSrvIndex;
@@ -18,13 +20,18 @@ cbuffer TaaRootConstants : register(b0) {
 };
 
 struct TemporalAAConstants {
+    row_major float4x4 viewProj;         // Unjittered current viewProj
     row_major float4x4 invViewProj;      // Unjittered current invViewProj
     row_major float4x4 prevViewProj;     // Unjittered previous viewProj
+    row_major float4x4 prevInvViewProj;  // Unjittered previous invViewProj
     float2             jitterUv;         // Current jitter in UV space (pixels / resolution)
+    float2             prevJitterUv;     // Previous jitter in UV space (pixels / resolution)
     float2             invResolution;
     float2             resolution;
     float              preExposure;
-    float              pad;
+    float              manualExposure;
+    uint               prevDepthSrvIndex;
+    uint               exposureSrvIndex;
 };
 
 static const uint  TAA_FLAG_HISTORY_VALID  = 1u << 0u;
@@ -96,17 +103,31 @@ float3 YCoCgToRgb(float3 c) {
     return float3(t + c.y, c.x + c.z, t - c.y);
 }
 
-// Karis/Reinhard tone-weighted compression using Max3 so even highly saturated HDR
-// emissives stay strictly bounded in [0, 1) and never blow up during inverse mapping.
-float3 CompressHdr(float3 c) {
-    const float m = Max3(c);
-    return c * rcp(1.0f + m);
+float LoadDisplayExposure(ConstantBuffer<TemporalAAConstants> tc) {
+    float expMult = tc.manualExposure;
+    if (tc.exposureSrvIndex != 0xFFFFFFFFu) {
+        StructuredBuffer<GpuExposureState> exposureBuf = ResourceDescriptorHeap[tc.exposureSrvIndex];
+        const GpuExposureState st = exposureBuf[0];
+        if (st.initialized != 0u && isfinite(st.exposureMultiplier) && st.exposureMultiplier > 0.0f) {
+            expMult = st.exposureMultiplier;
+        }
+    }
+    return clamp(expMult, 1e-4f, 65536.0f);
 }
 
-float3 DecompressHdr(float3 c) {
+// Karis/Reinhard tone-weighted compression in display-exposed space using Max3 so
+// both dark night scenes and bright HDR emissives stay perceptually normalized in [0, 1).
+float3 CompressHdr(float3 c, float exposure) {
+    const float3 exposed = max(c * exposure, 0.0f);
+    const float m = Max3(exposed);
+    return exposed * rcp(1.0f + m);
+}
+
+float3 DecompressHdr(float3 c, float invExposure) {
     const float3 clamped = clamp(c, 0.0f, kMaxCompressed);
     const float m = Max3(clamped);
-    return min(clamped * rcp(max(1.0f - m, kInvFp16SafeMax)), kFp16SafeMax);
+    const float3 exposed = clamped * rcp(max(1.0f - m, kInvFp16SafeMax));
+    return min(exposed * invExposure, kFp16SafeMax);
 }
 
 // 5-tap optimized Catmull-Rom filter (Filmic SMAA / Jorge Jimenez / Unreal).
@@ -136,12 +157,22 @@ float3 SampleHistoryCatmullRom(
     const float2 texPos3  = clamp((texPos1 + 2.0f) * invTexSize, uvMin, uvMax);
     const float2 texPos12 = clamp((texPos1 + offset12) * invTexSize, uvMin, uvMax);
 
+    const float wTop    = w12.x * w0.y;
+    const float wLeft   = w0.x  * w12.y;
+    const float wCenter = w12.x * w12.y;
+    const float wRight  = w3.x  * w12.y;
+    const float wBottom = w12.x * w3.y;
+
     float3 result = 0.0f;
-    result += tex.SampleLevel(linearClamp, float2(texPos12.x, texPos0.y),  0.0f).rgb * (w12.x * w0.y);
-    result += tex.SampleLevel(linearClamp, float2(texPos0.x,  texPos12.y), 0.0f).rgb * (w0.x  * w12.y);
-    result += tex.SampleLevel(linearClamp, float2(texPos12.x, texPos12.y), 0.0f).rgb * (w12.x * w12.y);
-    result += tex.SampleLevel(linearClamp, float2(texPos3.x,  texPos12.y), 0.0f).rgb * (w3.x  * w12.y);
-    result += tex.SampleLevel(linearClamp, float2(texPos12.x, texPos3.y),  0.0f).rgb * (w12.x * w3.y);
+    result += tex.SampleLevel(linearClamp, float2(texPos12.x, texPos0.y),  0.0f).rgb * wTop;
+    result += tex.SampleLevel(linearClamp, float2(texPos0.x,  texPos12.y), 0.0f).rgb * wLeft;
+    result += tex.SampleLevel(linearClamp, float2(texPos12.x, texPos12.y), 0.0f).rgb * wCenter;
+    result += tex.SampleLevel(linearClamp, float2(texPos3.x,  texPos12.y), 0.0f).rgb * wRight;
+    result += tex.SampleLevel(linearClamp, float2(texPos12.x, texPos3.y),  0.0f).rgb * wBottom;
+
+    // Normalize by the 5-tap weight sum (missing corners drop up to ~1.56% energy per frame).
+    const float wSum = wTop + wLeft + wCenter + wRight + wBottom;
+    result *= rcp(max(wSum, 1e-5f));
 
     // Suppress negative Catmull-Rom lobes and NaN/Inf edge values.
     return clamp(result, 0.0f, kFp16SafeMax);
@@ -160,39 +191,6 @@ float3 ClipToAabb(float3 aabbMin, float3 aabbMax, float3 history, out float clip
     }
     clipAmount = 0.0f;
     return history;
-}
-
-float2 ComputeCameraVelocityUv(
-    ConstantBuffer<TemporalAAConstants> tc,
-    float2 jitteredUv,
-    float depth)
-{
-    // Depth buffer was rasterized with Camera::GetJitteredProjectionMatrix:
-    //   proj.r[2] = (+2*jx/w, -2*jy/h, 0, 1)
-    //   => uv_jittered = uv_unjittered + jitterUv
-    // Remove jitterUv before unprojecting with the UNJITTERED invViewProj.
-    const float2 unjitteredUv = jitteredUv - tc.jitterUv;
-    const float2 ndc = float2(unjitteredUv.x * 2.0f - 1.0f, 1.0f - unjitteredUv.y * 2.0f);
-
-    float4 prevClip;
-    if (depth <= 1e-6f) {
-        // Infinite Reverse-Z far plane (sky): reproject ray direction only (rotation, no translation).
-        const float4 farH = mul(float4(ndc, 0.0f, 1.0f), tc.invViewProj);
-        const float3 rayDir = normalize(farH.xyz);
-        prevClip = mul(float4(rayDir, 0.0f), tc.prevViewProj);
-    } else {
-        const float4 worldH = mul(float4(ndc, depth, 1.0f), tc.invViewProj);
-        const float invW = rcp(max(abs(worldH.w), 1e-6f)) * (worldH.w >= 0.0f ? 1.0f : -1.0f);
-        const float3 worldPos = worldH.xyz * invW;
-        prevClip = mul(float4(worldPos, 1.0f), tc.prevViewProj);
-    }
-
-    if (prevClip.w <= 1e-6f) {
-        return float2(10.0f, 10.0f); // Force off-screen / disocclusion reset
-    }
-    const float2 prevNdc = prevClip.xy * rcp(prevClip.w);
-    const float2 prevUv = float2(prevNdc.x * 0.5f + 0.5f, 0.5f - prevNdc.y * 0.5f);
-    return unjitteredUv - prevUv;
 }
 
 // -----------------------------------------------------------------------------
@@ -232,12 +230,18 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
     Texture2D<float4> prevHistoryTex = ResourceDescriptorHeap[prevHistorySrvIndex];
     SamplerState linearClamp = SamplerDescriptorHeap[linearClampSamplerIndex];
 
-    // 1. Seed closest-depth, 3x3 box, and 5-tap cross stats with the center pixel.
-    const float centerDepth = depthTex.Load(int3(px, 0));
-    float closestDepth = centerDepth;
-    int2 closestPx = px;
+    const float taaExposure = LoadDisplayExposure(tc);
+    const float invTaaExposure = rcp(taaExposure);
 
-    const float3 centerComp = CompressHdr(currRaw);
+    // 1. Gather 3x3 neighborhood stats in display-exposed compressed YCoCg space
+    //    and capture the 4 cross depths for tangent-plane slope estimation.
+    const float centerDepth = depthTex.Load(int3(px, 0));
+    float dLeft = centerDepth;
+    float dRight = centerDepth;
+    float dUp = centerDepth;
+    float dDown = centerDepth;
+
+    const float3 centerComp = CompressHdr(currRaw, taaExposure);
     const float3 centerYCoCg = RgbToYCoCg(centerComp);
     float3 m1 = centerYCoCg;
     float3 m2 = centerYCoCg * centerYCoCg;
@@ -255,13 +259,13 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
             }
             const int2 sPx = clamp(px + int2(ox, oy), int2(0, 0), maxPx);
             const float d = depthTex.Load(int3(sPx, 0));
-            if (d > closestDepth) {
-                closestDepth = d;
-                closestPx = sPx;
-            }
+            if (oy == 0 && ox == -1) dLeft = d;
+            if (oy == 0 && ox ==  1) dRight = d;
+            if (oy == -1 && ox == 0) dUp = d;
+            if (oy ==  1 && ox == 0) dDown = d;
 
             const float3 rgb = clamp(currHdrTex.Load(int3(sPx, 0)).rgb, 0.0f, kFp16SafeMax);
-            const float3 comp = CompressHdr(rgb);
+            const float3 comp = CompressHdr(rgb, taaExposure);
             const float3 ycocg = RgbToYCoCg(comp);
 
             m1 += ycocg;
@@ -276,15 +280,50 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
-    // 2. Reproject using closest-depth pixel's UV (unjittered inside ComputeCameraVelocityUv).
-    // History lives in unjittered pixel space (pixel px == unjittered UV uv), so prevUv = uv - velocityUv.
-    // Subtracting tc.jitterUv here injects +/-0.5 px Halton wobble into history on every moving frame.
+    // 2. Reproject using exact per-pixel centerDepth (no foreground velocity dilation).
+    //    Remove jitterUv before unprojecting with UNJITTERED invViewProj.
     const float2 uv = (float2(px) + 0.5f) * tc.invResolution;
-    const float2 closestUv = (float2(closestPx) + 0.5f) * tc.invResolution;
-    const float2 velocityUv = ComputeCameraVelocityUv(tc, closestUv, closestDepth);
-    const float2 prevUv = uv - velocityUv;
+    const float2 unjitteredUv = uv - tc.jitterUv;
+    const float2 ndc = float2(unjitteredUv.x * 2.0f - 1.0f, 1.0f - unjitteredUv.y * 2.0f);
 
-    if (any(prevUv < 0.0f) || any(prevUv > 1.0f)) {
+    float4 prevClip;
+    float expectedPrevDepth;
+    if (centerDepth <= 1e-6f) {
+        // Infinite Reverse-Z far plane (sky): reproject ray direction only (rotation, no translation).
+        const float4 farH = mul(float4(ndc, 0.0f, 1.0f), tc.invViewProj);
+        const float3 rayDir = normalize(farH.xyz);
+        prevClip = mul(float4(rayDir, 0.0f), tc.prevViewProj);
+        expectedPrevDepth = 0.0f;
+    } else {
+        const float4 worldH = mul(float4(ndc, centerDepth, 1.0f), tc.invViewProj);
+        const float invW = rcp(max(abs(worldH.w), 1e-6f)) * (worldH.w >= 0.0f ? 1.0f : -1.0f);
+        const float3 worldPos = worldH.xyz * invW;
+        prevClip = mul(float4(worldPos, 1.0f), tc.prevViewProj);
+        expectedPrevDepth = (prevClip.w > 1e-6f) ? saturate(prevClip.z * rcp(prevClip.w)) : 0.0f;
+    }
+
+    if (prevClip.w <= 1e-6f) {
+        historyOut[px] = float4(currRaw, 1.0f);
+        if (debugViewMode != TAA_DEBUG_NONE) {
+            RWTexture2D<float4> debugOut = ResourceDescriptorHeap[outputHdrUavIndex];
+            if (debugViewMode == TAA_DEBUG_VELOCITY) {
+                debugOut[px] = float4(VisualizeVelocity(float2(10.0f, 10.0f) * tc.resolution), 1.0f);
+            } else if (debugViewMode == TAA_DEBUG_HISTORY_CLIP) {
+                debugOut[px] = float4(VisualizeHistoryClip(1.0f), 1.0f);
+            } else {
+                debugOut[px] = float4(VisualizeBlendAlpha(1.0f), 1.0f);
+            }
+        }
+        return;
+    }
+
+    const float2 prevNdc = prevClip.xy * rcp(prevClip.w);
+    const float2 prevUv = float2(prevNdc.x * 0.5f + 0.5f, 0.5f - prevNdc.y * 0.5f);
+    const float2 velocityUv = unjitteredUv - prevUv;
+    // History lives in unjittered pixel space (pixel px == unjittered UV uv), so historyPrevUv = uv - velocityUv.
+    const float2 historyPrevUv = uv - velocityUv;
+
+    if (any(historyPrevUv < 0.0f) || any(historyPrevUv > 1.0f)) {
         historyOut[px] = float4(currRaw, 1.0f);
         if (debugViewMode != TAA_DEBUG_NONE) {
             RWTexture2D<float4> debugOut = ResourceDescriptorHeap[outputHdrUavIndex];
@@ -301,16 +340,88 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
 
     const float2 velPx = velocityUv * tc.resolution;
     const float motionPx = length(velPx);
+
+    // 3. Depth-based motion-gated disocclusion test against previous frame's full-res depth buffer.
+    //    Prevents newly uncovered sky/background pixels behind moving foreground meshes from
+    //    reusing stale foreground history (even when background/sky velocity itself is ~0).
+    float disocclusion = 0.0f;
+    if (tc.prevDepthSrvIndex != 0xFFFFFFFFu) {
+        const float2 prevDepthUv = historyPrevUv + tc.prevJitterUv;
+        if (any(prevDepthUv < 0.0f) || any(prevDepthUv > 1.0f)) {
+            disocclusion = 1.0f;
+        } else {
+            Texture2D<float> prevDepthTex = ResourceDescriptorHeap[tc.prevDepthSrvIndex];
+            SamplerState pointClamp = SamplerDescriptorHeap[pointClampSamplerIndex];
+            const float2 uvMin = 0.5f * tc.invResolution;
+            const float2 uvMax = 1.0f - uvMin;
+            const float4 prevDepths = prevDepthTex.GatherRed(pointClamp, clamp(prevDepthUv, uvMin, uvMax));
+
+            // Tangent-plane depth slope from current 4 cross neighbors (immune to one-sided silhouettes).
+            const float ddxDepth = min(abs(dRight - centerDepth), abs(centerDepth - dLeft));
+            const float ddyDepth = min(abs(dDown  - centerDepth), abs(centerDepth - dUp));
+            const float relSlope = (centerDepth > 1e-6f) ? min((ddxDepth + ddyDepth) * rcp(centerDepth), 0.12f) : 0.0f;
+            const float depthTol = max(expectedPrevDepth * (0.03f + 2.5f * relSlope), 1e-6f);
+
+            const float maxPrevDepth = max(max(prevDepths.x, prevDepths.y), max(prevDepths.z, prevDepths.w));
+            const float minDiff = min(
+                min(abs(prevDepths.x - expectedPrevDepth), abs(prevDepths.y - expectedPrevDepth)),
+                min(abs(prevDepths.z - expectedPrevDepth), abs(prevDepths.w - expectedPrevDepth)));
+
+            if (maxPrevDepth > expectedPrevDepth + depthTol) {
+                // Case A: Foreground occluder covered or straddled historyPrevUv in frame t-1.
+                // Forward-reproject the occluder depth to measure its motion in pixels.
+                const float2 occPrevNdc = float2(historyPrevUv.x * 2.0f - 1.0f, 1.0f - historyPrevUv.y * 2.0f);
+                const float4 occWorldH = mul(float4(occPrevNdc, maxPrevDepth, 1.0f), tc.prevInvViewProj);
+                const float occInvW = rcp(max(abs(occWorldH.w), 1e-6f)) * (occWorldH.w >= 0.0f ? 1.0f : -1.0f);
+                const float3 occWorldPos = occWorldH.xyz * occInvW;
+                const float4 occCurrClip = mul(float4(occWorldPos, 1.0f), tc.viewProj);
+
+                float occMotionPx = 100.0f;
+                if (occCurrClip.w > 1e-6f) {
+                    const float2 occCurrNdc = occCurrClip.xy * rcp(occCurrClip.w);
+                    const float2 occCurrUv = float2(occCurrNdc.x * 0.5f + 0.5f, 0.5f - occCurrNdc.y * 0.5f);
+                    occMotionPx = length((occCurrUv - historyPrevUv) * tc.resolution);
+                }
+
+                const float depthSeverity = saturate(((maxPrevDepth - expectedPrevDepth) - depthTol) * rcp(max(depthTol, 1e-5f)));
+                const float occMotionGate = smoothstep(0.20f, 0.85f, occMotionPx);
+                disocclusion = max(disocclusion, depthSeverity * occMotionGate);
+            } else if (minDiff > depthTol) {
+                // Case B: Current foreground pixel had only background in all 4 previous depth taps.
+                const float depthSeverity = saturate((minDiff - depthTol) * rcp(max(depthTol, 1e-5f)));
+                const float selfMotionGate = smoothstep(0.35f, 1.25f, motionPx);
+                disocclusion = max(disocclusion, depthSeverity * selfMotionGate);
+            }
+        }
+    }
+
+    // Fast-path: completely disoccluded pixel skips Catmull-Rom history sampling entirely.
+    if (disocclusion >= 0.999f) {
+        historyOut[px] = float4(currRaw, 1.0f);
+        if (debugViewMode != TAA_DEBUG_NONE) {
+            RWTexture2D<float4> debugOut = ResourceDescriptorHeap[outputHdrUavIndex];
+            if (debugViewMode == TAA_DEBUG_VELOCITY) {
+                debugOut[px] = float4(VisualizeVelocity(velPx), 1.0f);
+            } else if (debugViewMode == TAA_DEBUG_HISTORY_CLIP) {
+                debugOut[px] = float4(VisualizeHistoryClip(1.0f), 1.0f);
+            } else {
+                debugOut[px] = float4(VisualizeBlendAlpha(1.0f), 1.0f);
+            }
+        }
+        return;
+    }
+
     // Smoothly ramp motion factor over several pixels/frame so slow camera movement keeps
     // strong temporal accumulation instead of immediately triggering aggressive rejection.
     const float motionFactor = saturate((motionPx - 0.15f) * 0.25f);
     const float stationaryMask = 1.0f - saturate((motionPx - 0.05f) * 2.0f);
 
-    // 3. Variance box in compressed YCoCg:
+    // 4. Variance box in display-exposed compressed YCoCg:
     //    - In motion: keep a healthy variance gamma bounded by the 3x3 AABB (not squeezed
     //      into the 5-tap cross, which clips textured bricks/foliage every single frame).
     //    - Stationary: relax toward the full 3x3 [nMin, nMax] with a tiny hysteresis pad so
     //      1-px thin objects integrate all 16 Halton jitter phases instead of strobing.
+    //    - Disocclusion: disable stationary relaxation and hysteresis padding.
     const float3 mean = m1 * (1.0f / 9.0f);
     const float3 variance = max(m2 * (1.0f / 9.0f) - mean * mean, 0.0f);
     const float3 stdDev = sqrt(variance);
@@ -319,32 +430,29 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
     const float3 varMin = max(nMin, mean - adaptiveGamma * stdDev);
     const float3 varMax = min(nMax, mean + adaptiveGamma * stdDev);
 
-    const float stationaryRelax = stationaryMask * stationaryMask;
+    const float stationaryRelax = stationaryMask * stationaryMask * (1.0f - disocclusion);
     const float3 hystPad = float3(0.0015f, 0.0008f, 0.0008f) * stationaryRelax;
     const float3 clipMin = lerp(varMin, nMin, stationaryRelax * 0.85f) - hystPad;
     const float3 clipMax = lerp(varMax, nMax, stationaryRelax * 0.85f) + hystPad;
 
-    // 4. Sample history: single exact Load when truly stationary (Catmull-Rom reduces to
+    // 5. Sample history: single exact Load when truly stationary (Catmull-Rom reduces to
     //    identity at exact texel centers, so there is no discontinuity).
     float3 historyRgb;
     if (motionPx < 1e-3f) {
         historyRgb = clamp(prevHistoryTex.Load(int3(px, 0)).rgb, 0.0f, kFp16SafeMax);
     } else {
         historyRgb = SampleHistoryCatmullRom(
-            prevHistoryTex, linearClamp, prevUv, tc.resolution, tc.invResolution);
+            prevHistoryTex, linearClamp, historyPrevUv, tc.resolution, tc.invResolution);
     }
     historyRgb = clamp(historyRgb * preExposureRatio, 0.0f, kFp16SafeMax);
 
-    const float3 historyComp = CompressHdr(historyRgb);
+    const float3 historyComp = CompressHdr(historyRgb, taaExposure);
     const float3 historyYCoCg = RgbToYCoCg(historyComp);
     float clipAmount = 0.0f;
     const float3 historyClippedYCoCg = ClipToAabb(clipMin, clipMax, historyYCoCg, clipAmount);
     const float3 historyClippedComp = clamp(YCoCgToRgb(historyClippedYCoCg), 0.0f, kMaxCompressed);
 
-    // 5. Anti-flicker and smooth motion blend:
-    //    History is already clipped to the current neighborhood AABB, so only boost blend
-    //    alpha toward feedbackMax on strong clipping (genuine disocclusion), never overriding
-    //    feedbackMax or jumping to 0.85 on normal high-frequency textures.
+    // 6. Anti-flicker, smooth motion blend, and disocclusion reset:
     const float currLumaC = max(centerYCoCg.x, 0.0f);
     const float histLumaC = max(historyClippedYCoCg.x, 0.0f);
     const float lumaDiff = abs(currLumaC - histLumaC);
@@ -355,12 +463,15 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
     const float motionBaseAlpha = lerp(feedbackMin, 0.10f, motionFactor);
     const float baseAlpha = lerp(stationaryAlpha, motionBaseAlpha, motionFactor);
     const float clipBoost = smoothstep(0.25f, 0.85f, clipAmount);
-    const float blendAlpha = saturate(lerp(baseAlpha, feedbackMax, clipBoost * motionFactor));
+    const float stationaryClipBoost = smoothstep(0.45f, 0.92f, clipAmount);
+    const float effectiveClipBoost = max(clipBoost * motionFactor, stationaryClipBoost * 0.75f);
+    const float normalAlpha = saturate(lerp(baseAlpha, feedbackMax, effectiveClipBoost));
+    const float blendAlpha = lerp(normalAlpha, 1.0f, disocclusion);
 
     const float3 filteredCurrComp = centerWeighted * rcp(weightSum);
-    const float3 currComp = lerp(centerComp, filteredCurrComp, motionFactor * 0.35f);
+    const float3 currComp = lerp(centerComp, filteredCurrComp, motionFactor * 0.35f * (1.0f - disocclusion));
     const float3 resolvedComp = lerp(historyClippedComp, currComp, blendAlpha);
-    const float3 resolvedHdr = DecompressHdr(resolvedComp);
+    const float3 resolvedHdr = DecompressHdr(resolvedComp, invTaaExposure);
 
     historyOut[px] = float4(resolvedHdr, 1.0f);
 
@@ -369,7 +480,7 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
         if (debugViewMode == TAA_DEBUG_VELOCITY) {
             debugOut[px] = float4(VisualizeVelocity(velPx), 1.0f);
         } else if (debugViewMode == TAA_DEBUG_HISTORY_CLIP) {
-            debugOut[px] = float4(VisualizeHistoryClip(clipAmount), 1.0f);
+            debugOut[px] = float4(VisualizeHistoryClip(max(clipAmount, disocclusion)), 1.0f);
         } else if (debugViewMode == TAA_DEBUG_BLEND_ALPHA) {
             debugOut[px] = float4(VisualizeBlendAlpha(blendAlpha), 1.0f);
         }
@@ -402,21 +513,24 @@ void TaaSharpenCS(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
+    ConstantBuffer<TemporalAAConstants> tc = ResourceDescriptorHeap[cbvIndex];
+    const float taaExposure = LoadDisplayExposure(tc);
+
     const int2 maxPx = int2(int(width) - 1, int(height) - 1);
     const float3 n = clamp(srcTex.Load(int3(clamp(px + int2( 0, -1), int2(0, 0), maxPx), 0)).rgb, 0.0f, kFp16SafeMax);
     const float3 s = clamp(srcTex.Load(int3(clamp(px + int2( 0,  1), int2(0, 0), maxPx), 0)).rgb, 0.0f, kFp16SafeMax);
     const float3 w = clamp(srcTex.Load(int3(clamp(px + int2(-1,  0), int2(0, 0), maxPx), 0)).rgb, 0.0f, kFp16SafeMax);
     const float3 e = clamp(srcTex.Load(int3(clamp(px + int2( 1,  0), int2(0, 0), maxPx), 0)).rgb, 0.0f, kFp16SafeMax);
 
-    // Scalar CAS weight computed from Reinhard-compressed luma (strictly in [0, 1)).
-    const float lc = Luma(c); const float tc = lc * rcp(1.0f + lc);
-    const float ln = Luma(n); const float tn = ln * rcp(1.0f + ln);
-    const float ls = Luma(s); const float ts = ls * rcp(1.0f + ls);
-    const float lw = Luma(w); const float tw = lw * rcp(1.0f + lw);
-    const float le = Luma(e); const float te = le * rcp(1.0f + le);
+    // Scalar CAS weight computed from display-exposed Reinhard-compressed luma (strictly in [0, 1)).
+    const float lc = Luma(c) * taaExposure; const float tcL = lc * rcp(1.0f + lc);
+    const float ln = Luma(n) * taaExposure; const float tn = ln * rcp(1.0f + ln);
+    const float ls = Luma(s) * taaExposure; const float ts = ls * rcp(1.0f + ls);
+    const float lw = Luma(w) * taaExposure; const float tw = lw * rcp(1.0f + lw);
+    const float le = Luma(e) * taaExposure; const float te = le * rcp(1.0f + le);
 
-    const float minT = min(tc, min(min(tn, ts), min(tw, te)));
-    const float maxT = max(tc, max(max(tn, ts), max(tw, te)));
+    const float minT = min(tcL, min(min(tn, ts), min(tw, te)));
+    const float maxT = max(tcL, max(max(tn, ts), max(tw, te)));
 
     const float peak = -rcp(lerp(8.0f, 5.0f, saturate(sharpenStrength)));
     const float amp = saturate(min(minT, 2.0f - maxT) * rcp(max(maxT, 1e-4f)));

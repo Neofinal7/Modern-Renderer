@@ -1295,12 +1295,14 @@ bool Dx12Context::RenderFrame(
             m_universalRootSignature.Get(),
             m_hdrPipeline,
             m_eternaPolyPipeline.GetCulling().GetCurrHzbMip0SrvIndex(),
+            m_eternaPolyPipeline.GetCulling().GetPrevHzbMip0SrvIndex(),
             m_samplerManager.GetDefaultLinearClampIndex(),
             m_samplerManager.GetDefaultPointClampIndex(),
             backBufferIndex,
             unjitteredViewProj,
             jitterPixels,
             cameraExposure.GetPreExposure(),
+            std::exp2(debugOptions.hdrSettings.exposureCompensationEv),
             taaSettings);
         m_temporalAA.AdvanceJitterPhase();
     } else {

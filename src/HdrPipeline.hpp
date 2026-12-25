@@ -169,6 +169,10 @@ public:
     [[nodiscard]] bool ReadExposureTelemetry(uint32_t frameSlot) noexcept;
     [[nodiscard]] const HdrExposureTelemetry& GetExposureTelemetry() const noexcept { return m_lastExposureTelemetry; }
 
+    // Transitions the persistent GpuExposureState buffer to COMPUTE_SHADING / SHADER_RESOURCE
+    // if initialized from a prior HDR frame, and returns its bindless SRV index (or UINT32_MAX if not yet valid).
+    [[nodiscard]] uint32_t PrepareExposureForComputeRead(ID3D12GraphicsCommandList10* commandList);
+
     // Runs histogram auto-exposure, optional multi-mip compute bloom, and tone mapping -> LDR (compute).
     // Leaves LDR in UNORDERED_ACCESS layout.
     void ExecuteTonemap(

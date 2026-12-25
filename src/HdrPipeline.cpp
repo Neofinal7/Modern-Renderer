@@ -818,6 +818,37 @@ bool HdrPipeline::ReadExposureTelemetry(uint32_t frameSlot) noexcept {
     return true;
 }
 
+uint32_t HdrPipeline::PrepareExposureForComputeRead(ID3D12GraphicsCommandList10* commandList) {
+    if (!m_initialized || !commandList || !m_exposureAllocation ||
+        m_exposureSrvIndex == Dx12Context::kInvalidDescriptorIndex ||
+        m_exposureResetPending || m_exposureSync == D3D12_BARRIER_SYNC_NONE) {
+        return UINT32_MAX;
+    }
+
+    if (m_exposureSync != D3D12_BARRIER_SYNC_COMPUTE_SHADING ||
+        m_exposureAccess != D3D12_BARRIER_ACCESS_SHADER_RESOURCE) {
+        const D3D12_BUFFER_BARRIER barrier{
+            .SyncBefore = m_exposureSync,
+            .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            .AccessBefore = m_exposureAccess,
+            .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            .pResource = m_exposureAllocation->GetResource(),
+            .Offset = 0,
+            .Size = UINT64_MAX,
+        };
+        const D3D12_BARRIER_GROUP group{
+            .Type = D3D12_BARRIER_TYPE_BUFFER,
+            .NumBarriers = 1,
+            .pBufferBarriers = &barrier,
+        };
+        commandList->Barrier(1, &group);
+        m_exposureSync = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        m_exposureAccess = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+    }
+
+    return m_exposureSrvIndex;
+}
+
 void HdrPipeline::BeginScenePass(
     ID3D12GraphicsCommandList10* commandList,
     D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle) {

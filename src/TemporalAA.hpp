@@ -44,13 +44,18 @@ static_assert(sizeof(TaaRootConstants) == 16 * sizeof(uint32_t),
     "TaaRootConstants must match 16 DWORDs.");
 
 struct alignas(16) TemporalAAConstantsData {
+    DirectX::XMFLOAT4X4 viewProj;
     DirectX::XMFLOAT4X4 invViewProj;
     DirectX::XMFLOAT4X4 prevViewProj;
+    DirectX::XMFLOAT4X4 prevInvViewProj;
     DirectX::XMFLOAT2 jitterUv;
+    DirectX::XMFLOAT2 prevJitterUv;
     DirectX::XMFLOAT2 invResolution;
     DirectX::XMFLOAT2 resolution;
     float preExposure;
-    float pad;
+    float manualExposure;
+    uint32_t prevDepthSrvIndex;
+    uint32_t exposureSrvIndex;
 };
 static_assert((sizeof(TemporalAAConstantsData) % 16) == 0,
     "TemporalAAConstantsData must be 16-byte aligned.");
@@ -88,12 +93,14 @@ public:
         ID3D12RootSignature* rootSignature,
         HdrPipeline& hdrPipeline,
         uint32_t depthSrvIndex,
+        uint32_t prevDepthSrvIndex,
         uint32_t linearClampSamplerIndex,
         uint32_t pointClampSamplerIndex,
         uint32_t backBufferIndex,
         const DirectX::XMMATRIX& unjitteredViewProj,
         const DirectX::XMFLOAT2& jitterPixels,
         float currPreExposure,
+        float manualExposure,
         const TaaSettings& settings);
 
     [[nodiscard]] bool IsHistoryValid() const noexcept { return m_historyValid; }
@@ -135,6 +142,8 @@ private:
     std::array<uint32_t, kFrameCount> m_cbvIndices{};
 
     DirectX::XMFLOAT4X4 m_prevUnjitteredViewProj{};
+    DirectX::XMFLOAT4X4 m_prevUnjitteredInvViewProj{};
+    DirectX::XMFLOAT2 m_prevJitterUv{ 0.0f, 0.0f };
     float m_prevPreExposure = 1.0f;
     uint32_t m_currHistoryIndex = 0u;
     uint32_t m_jitterPhase = 0u;

@@ -498,12 +498,14 @@ void TemporalAA::Execute(
     ID3D12RootSignature* rootSignature,
     HdrPipeline& hdrPipeline,
     uint32_t depthSrvIndex,
+    uint32_t prevDepthSrvIndex,
     uint32_t linearClampSamplerIndex,
     uint32_t pointClampSamplerIndex,
     uint32_t backBufferIndex,
     const DirectX::XMMATRIX& unjitteredViewProj,
     const DirectX::XMFLOAT2& jitterPixels,
     float currPreExposure,
+    float manualExposure,
     const TaaSettings& settings) {
     if (!m_initialized || !commandList || !rootSignature || !settings.enabled ||
         m_width == 0u || m_height == 0u || depthSrvIndex == UINT32_MAX) {
@@ -515,14 +517,20 @@ void TemporalAA::Execute(
         return;
     }
 
+    const uint32_t exposureSrvIndex = hdrPipeline.PrepareExposureForComputeRead(commandList);
+
     DirectX::XMVECTOR det{};
     const DirectX::XMMATRIX invViewProj = DirectX::XMMatrixInverse(&det, unjitteredViewProj);
 
     TemporalAAConstantsData cb{};
+    DirectX::XMStoreFloat4x4(&cb.viewProj, unjitteredViewProj);
     DirectX::XMStoreFloat4x4(&cb.invViewProj, invViewProj);
-    cb.prevViewProj = m_historyValid ? m_prevUnjitteredViewProj : DirectX::XMFLOAT4X4{};
-    if (!m_historyValid) {
+    if (m_historyValid) {
+        cb.prevViewProj = m_prevUnjitteredViewProj;
+        cb.prevInvViewProj = m_prevUnjitteredInvViewProj;
+    } else {
         DirectX::XMStoreFloat4x4(&cb.prevViewProj, unjitteredViewProj);
+        DirectX::XMStoreFloat4x4(&cb.prevInvViewProj, invViewProj);
     }
     cb.invResolution = DirectX::XMFLOAT2{
         1.0f / static_cast<float>(m_width),
@@ -536,8 +544,11 @@ void TemporalAA::Execute(
         jitterPixels.x * cb.invResolution.x,
         jitterPixels.y * cb.invResolution.y,
     };
+    cb.prevJitterUv = m_historyValid ? m_prevJitterUv : cb.jitterUv;
     cb.preExposure = std::max(currPreExposure, 1e-12f);
-    cb.pad = 0.0f;
+    cb.manualExposure = std::max(manualExposure, 1e-4f);
+    cb.prevDepthSrvIndex = m_historyValid ? prevDepthSrvIndex : UINT32_MAX;
+    cb.exposureSrvIndex = exposureSrvIndex;
     std::memcpy(m_cbMapped[slot], &cb, sizeof(cb));
 
     const float safePrevExp = std::max(m_prevPreExposure, 1e-12f);
@@ -650,8 +661,10 @@ void TemporalAA::Execute(
     commandList->SetComputeRoot32BitConstants(0, 16, &sharpenRc, 0);
     commandList->Dispatch(ComputeThreadGroups(m_width), ComputeThreadGroups(m_height), 1);
 
-    // Store unjittered VP and exposure for next frame, flip ping-pong index.
+    // Store unjittered VP, invVP, jitter, and exposure for next frame, flip ping-pong index.
     DirectX::XMStoreFloat4x4(&m_prevUnjitteredViewProj, unjitteredViewProj);
+    DirectX::XMStoreFloat4x4(&m_prevUnjitteredInvViewProj, invViewProj);
+    m_prevJitterUv = cb.jitterUv;
     m_prevPreExposure = cb.preExposure;
     m_historyValid = true;
     m_currHistoryIndex = 1u - m_currHistoryIndex;

@@ -136,6 +136,14 @@ public:
     [[nodiscard]] uint32_t GetCurrHzbMip0SrvIndex() const noexcept {
         return m_hzbPyramids[m_currHzbIdx].mipSrvIndices.empty() ? UINT32_MAX : m_hzbPyramids[m_currHzbIdx].mipSrvIndices[0];
     }
+    [[nodiscard]] bool HasValidPrevHzb() const noexcept { return m_hasValidPrevHzb; }
+    [[nodiscard]] uint32_t GetPrevHzbMip0SrvIndex() const noexcept {
+        if (!m_hasValidPrevHzb) {
+            return UINT32_MAX;
+        }
+        const auto& srvs = m_hzbPyramids[1u - m_currHzbIdx].mipSrvIndices;
+        return srvs.empty() ? UINT32_MAX : srvs[0];
+    }
     [[nodiscard]] uint32_t GetCurrHzbMipSrvIndex(uint32_t mip) const noexcept {
         const auto& srvs = m_hzbPyramids[m_currHzbIdx].mipSrvIndices;
         return (mip < srvs.size()) ? srvs[mip] : UINT32_MAX;
