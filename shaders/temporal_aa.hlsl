@@ -243,8 +243,6 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
     float3 m2 = centerYCoCg * centerYCoCg;
     float3 nMin = centerYCoCg;
     float3 nMax = centerYCoCg;
-    float3 crossMin = centerYCoCg;
-    float3 crossMax = centerYCoCg;
     float3 centerWeighted = centerComp * 2.0f;
     float weightSum = 2.0f;
 
@@ -272,11 +270,6 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
             nMax = max(nMax, ycocg);
 
             const bool isCross = (ox == 0 || oy == 0);
-            if (isCross) {
-                crossMin = min(crossMin, ycocg);
-                crossMax = max(crossMax, ycocg);
-            }
-
             const float w = isCross ? 1.0f : 0.5f;
             centerWeighted += comp * w;
             weightSum += w;
@@ -284,12 +277,12 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
     }
 
     // 2. Reproject using closest-depth pixel's UV (unjittered inside ComputeCameraVelocityUv).
+    // History lives in unjittered pixel space (pixel px == unjittered UV uv), so prevUv = uv - velocityUv.
+    // Subtracting tc.jitterUv here injects +/-0.5 px Halton wobble into history on every moving frame.
     const float2 uv = (float2(px) + 0.5f) * tc.invResolution;
     const float2 closestUv = (float2(closestPx) + 0.5f) * tc.invResolution;
     const float2 velocityUv = ComputeCameraVelocityUv(tc, closestUv, closestDepth);
-    // Use unjittered UV so prevUv is strictly in unjittered history space (no jitter leak while walking).
-    const float2 unjitteredUv = uv - tc.jitterUv;
-    const float2 prevUv = unjitteredUv - velocityUv;
+    const float2 prevUv = uv - velocityUv;
 
     if (any(prevUv < 0.0f) || any(prevUv > 1.0f)) {
         historyOut[px] = float4(currRaw, 1.0f);
@@ -308,34 +301,33 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
 
     const float2 velPx = velocityUv * tc.resolution;
     const float motionPx = length(velPx);
-    // Separate truly stationary pixels (for thin-object supersampling) from moving pixels
-    // (tight anti-ghosting box) so walking never leaves trailing duplicates.
-    const float motionFactor = saturate((motionPx - 0.12f) * 0.65f);
-    const float stationaryMask = 1.0f - saturate((motionPx - 0.05f) * 4.0f);
+    // Smoothly ramp motion factor over several pixels/frame so slow camera movement keeps
+    // strong temporal accumulation instead of immediately triggering aggressive rejection.
+    const float motionFactor = saturate((motionPx - 0.15f) * 0.25f);
+    const float stationaryMask = 1.0f - saturate((motionPx - 0.05f) * 2.0f);
 
-    // 3. Dual-neighborhood variance box in compressed YCoCg:
-    //    - In motion: tighten strictly to variance box + 5-tap cross bounds to kill ghosting.
+    // 3. Variance box in compressed YCoCg:
+    //    - In motion: keep a healthy variance gamma bounded by the 3x3 AABB (not squeezed
+    //      into the 5-tap cross, which clips textured bricks/foliage every single frame).
     //    - Stationary: relax toward the full 3x3 [nMin, nMax] with a tiny hysteresis pad so
     //      1-px thin objects integrate all 16 Halton jitter phases instead of strobing.
     const float3 mean = m1 * (1.0f / 9.0f);
     const float3 variance = max(m2 * (1.0f / 9.0f) - mean * mean, 0.0f);
     const float3 stdDev = sqrt(variance);
-    const float adaptiveGamma = lerp(varianceGamma * 1.40f, 0.90f, motionFactor);
+    const float adaptiveGamma = lerp(varianceGamma * 1.40f, varianceGamma, motionFactor);
 
     const float3 varMin = max(nMin, mean - adaptiveGamma * stdDev);
     const float3 varMax = min(nMax, mean + adaptiveGamma * stdDev);
 
     const float stationaryRelax = stationaryMask * stationaryMask;
-    const float3 motionBoxMin = max(varMin, lerp(varMin, crossMin, 0.50f));
-    const float3 motionBoxMax = min(varMax, lerp(varMax, crossMax, 0.50f));
     const float3 hystPad = float3(0.0015f, 0.0008f, 0.0008f) * stationaryRelax;
-    const float3 clipMin = lerp(motionBoxMin, nMin, stationaryRelax * 0.85f) - hystPad;
-    const float3 clipMax = lerp(motionBoxMax, nMax, stationaryRelax * 0.85f) + hystPad;
+    const float3 clipMin = lerp(varMin, nMin, stationaryRelax * 0.85f) - hystPad;
+    const float3 clipMax = lerp(varMax, nMax, stationaryRelax * 0.85f) + hystPad;
 
-    // 4. Sample history: single exact Load when stationary (zero filter blur),
-    //    5-tap Catmull-Rom when moving.
+    // 4. Sample history: single exact Load when truly stationary (Catmull-Rom reduces to
+    //    identity at exact texel centers, so there is no discontinuity).
     float3 historyRgb;
-    if (motionPx < 0.05f) {
+    if (motionPx < 1e-3f) {
         historyRgb = clamp(prevHistoryTex.Load(int3(px, 0)).rgb, 0.0f, kFp16SafeMax);
     } else {
         historyRgb = SampleHistoryCatmullRom(
@@ -349,7 +341,10 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
     const float3 historyClippedYCoCg = ClipToAabb(clipMin, clipMax, historyYCoCg, clipAmount);
     const float3 historyClippedComp = clamp(YCoCgToRgb(historyClippedYCoCg), 0.0f, kMaxCompressed);
 
-    // 5. Anti-flicker when stationary, aggressive anti-ghosting when moving:
+    // 5. Anti-flicker and smooth motion blend:
+    //    History is already clipped to the current neighborhood AABB, so only boost blend
+    //    alpha toward feedbackMax on strong clipping (genuine disocclusion), never overriding
+    //    feedbackMax or jumping to 0.85 on normal high-frequency textures.
     const float currLumaC = max(centerYCoCg.x, 0.0f);
     const float histLumaC = max(historyClippedYCoCg.x, 0.0f);
     const float lumaDiff = abs(currLumaC - histLumaC);
@@ -357,14 +352,13 @@ void TaaResolveCS(uint3 dtid : SV_DispatchThreadID) {
     const float antiFlicker = (1.0f - unbiasedDiff) * (1.0f - unbiasedDiff);
 
     const float stationaryAlpha = lerp(feedbackMin * 0.5f, feedbackMin, antiFlicker);
-    // In motion, ramp alpha quickly so disoccluded/moving silhouettes clear in 1-2 frames.
-    const float motionBaseAlpha = lerp(feedbackMin, 0.25f, motionFactor);
-    const float clipResetAlpha = saturate(clipAmount * 1.15f);
-    const float movingAlpha = max(motionBaseAlpha, lerp(motionBaseAlpha, max(feedbackMax, 0.85f), clipResetAlpha));
-    const float blendAlpha = saturate(lerp(stationaryAlpha, movingAlpha, motionFactor));
+    const float motionBaseAlpha = lerp(feedbackMin, 0.10f, motionFactor);
+    const float baseAlpha = lerp(stationaryAlpha, motionBaseAlpha, motionFactor);
+    const float clipBoost = smoothstep(0.25f, 0.85f, clipAmount);
+    const float blendAlpha = saturate(lerp(baseAlpha, feedbackMax, clipBoost * motionFactor));
 
     const float3 filteredCurrComp = centerWeighted * rcp(weightSum);
-    const float3 currComp = lerp(centerComp, filteredCurrComp, motionFactor);
+    const float3 currComp = lerp(centerComp, filteredCurrComp, motionFactor * 0.35f);
     const float3 resolvedComp = lerp(historyClippedComp, currComp, blendAlpha);
     const float3 resolvedHdr = DecompressHdr(resolvedComp);
 
