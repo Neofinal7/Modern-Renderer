@@ -55,12 +55,17 @@ struct FrameDebugOptions {
     float taaVarianceGamma = 1.50f;
     bool enableAo = true;
     uint32_t aoResShift = 0u; // 0 = Full, 1 = Half, 2 = Quarter
-    float aoRadius = 1.25f;
-    float aoIntensity = 1.35f;
-    float aoThickness = 0.45f;
+    float aoRadius = 1.65f;
+    float aoIntensity = 1.45f;
+    float aoThickness = 0.70f;
     bool enableContactShadows = true;
     float contactShadowDistance = 1.75f;
-    float contactShadowThickness = 0.25f;
+    float contactShadowThickness = 0.40f;
+    bool enableRestirGi = true;
+    bool enableRestirReflections = true;
+    uint32_t restirResShift = 1u; // 1 = Half-Res (default), 0 = Full-Res
+    float restirGiIntensity = 1.0f;
+    float restirReflIntensity = 1.0f;
     float cpuFrameMs = 0.0f;
     float fps = 0.0f;
     float cameraMoveSpeed = 0.0f;

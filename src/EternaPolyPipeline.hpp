@@ -7,6 +7,7 @@
 #include "EternaPolyVisibility.hpp"
 #include "EternaShadowMap.hpp"
 #include "LocalLightSystem.hpp"
+#include "RestirGiReflections.hpp"
 #include "ScreenSpaceAoShadows.hpp"
 
 #include <DirectXMath.h>
@@ -95,6 +96,16 @@ public:
         uint32_t sceneCbvIndex,
         const EternaPolyRenderOptions& options);
 
+    void CapturePrevFrameRadiance(
+        ID3D12GraphicsCommandList10* commandList,
+        ID3D12RootSignature* rootSignature,
+        HdrPipeline& hdrPipeline,
+        const DirectX::XMMATRIX& viewProj,
+        float currentPreExposure);
+
+    [[nodiscard]] bool SetRestirResolutionShift(Dx12Context& dx12, uint32_t resShift);
+    [[nodiscard]] bool IsDxrActive() const noexcept { return m_dxrAoShadows.IsAvailable(); }
+
     void EndFrame(
         ID3D12GraphicsCommandList10* commandList,
         uint32_t backBufferIndex,
@@ -118,5 +129,6 @@ private:
     LocalLightSystem m_localLights;
     ScreenSpaceAoShadows m_ssAoShadows;
     DxrAoShadows m_dxrAoShadows;
+    RestirGiReflections m_restirGiRefl;
     bool m_initialized = false;
 };

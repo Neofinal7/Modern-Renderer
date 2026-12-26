@@ -83,6 +83,11 @@ private:
     double m_sumEternaShadowMs = 0.0;
     double m_sumVisGbufferMs = 0.0;
     double m_sumSunShadowMaskMs = 0.0;
+    double m_sumVbaoMainMs = 0.0;
+    double m_sumVbaoDenoiseMs = 0.0;
+    double m_sumContactShadowsMs = 0.0;
+    double m_sumRestirGiMs = 0.0;
+    double m_sumRestirReflMs = 0.0;
     double m_sumDeferredLightMs = 0.0;
     double m_sumVisShadeMs = 0.0;
     double m_sumMeshletsMs = 0.0;

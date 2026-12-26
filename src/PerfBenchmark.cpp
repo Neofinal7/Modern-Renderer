@@ -48,6 +48,11 @@ void PerfBenchmark::Configure(bool enabled, uint32_t warmupFrames) noexcept {
     m_sumEternaShadowMs = 0.0;
     m_sumVisGbufferMs = 0.0;
     m_sumSunShadowMaskMs = 0.0;
+    m_sumVbaoMainMs = 0.0;
+    m_sumVbaoDenoiseMs = 0.0;
+    m_sumContactShadowsMs = 0.0;
+    m_sumRestirGiMs = 0.0;
+    m_sumRestirReflMs = 0.0;
     m_sumDeferredLightMs = 0.0;
     m_sumVisShadeMs = 0.0;
     m_sumMeshletsMs = 0.0;
@@ -86,6 +91,11 @@ void PerfBenchmark::RecordFrame(const GpuFrameTimings& gpuTimings, float cpuFram
     m_sumEternaShadowMs += gpuTimings.eternaShadowMs;
     m_sumVisGbufferMs += gpuTimings.visGbufferMs;
     m_sumSunShadowMaskMs += gpuTimings.sunShadowMaskMs;
+    m_sumVbaoMainMs += gpuTimings.vbaoMainMs;
+    m_sumVbaoDenoiseMs += gpuTimings.vbaoDenoiseMs;
+    m_sumContactShadowsMs += gpuTimings.contactShadowsMs;
+    m_sumRestirGiMs += gpuTimings.restirGiMs;
+    m_sumRestirReflMs += gpuTimings.restirReflMs;
     m_sumDeferredLightMs += gpuTimings.deferredLightMs;
     m_sumVisShadeMs += gpuTimings.visShadeMs;
     m_sumMeshletsMs += gpuTimings.meshletsMs;
@@ -214,8 +224,10 @@ void PerfBenchmark::PrintReport(const PerfSceneSummary& summary) const {
     std::fprintf(stdout, "  SwDepth->DSV:   %.4f ms\n", swDsvMs);
     std::fprintf(stdout, "  EternaShadow:   %.4f ms  (Cull: %.4f | ShadowMap: %.4f)\n",
         eternaShadowMs, m_sumLocalLightCullMs * invN, m_sumEternaShadowOnlyMs * invN);
-    std::fprintf(stdout, "  Opaque/Shade:   %.4f ms  (Gbuf: %.4f | SunMask: %.4f | DefLight: %.4f)\n",
-        visShadeMs, m_sumVisGbufferMs * invN, m_sumSunShadowMaskMs * invN, m_sumDeferredLightMs * invN);
+    std::fprintf(stdout, "  Opaque/Shade:   %.4f ms  (Gbuf: %.4f | SunMask: %.4f | VBAO: %.4f+%.4f | CS: %.4f | GI: %.4f | Refl: %.4f | DefLight: %.4f)\n",
+        visShadeMs, m_sumVisGbufferMs * invN, m_sumSunShadowMaskMs * invN,
+        m_sumVbaoMainMs * invN, m_sumVbaoDenoiseMs * invN, m_sumContactShadowsMs * invN,
+        m_sumRestirGiMs * invN, m_sumRestirReflMs * invN, m_sumDeferredLightMs * invN);
     std::fprintf(stdout, "  Geometry Total: %.4f ms\n", geomTotalMs);
     std::fprintf(stdout, "  Sky:            %.4f ms\n", skyMs);
     std::fprintf(stdout, "  AlphaBlend:     %.4f ms\n", alphaBlendMs);

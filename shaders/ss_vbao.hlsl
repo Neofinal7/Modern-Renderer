@@ -83,10 +83,15 @@ uint2 DecodeMorton2D(uint code) {
     return uint2(x, y);
 }
 
-// Spatiotemporal interleaved gradient noise in [0, 1).
+// Spatiotemporal R2-animated interleaved gradient noise in [0, 1).
 float InterleavedGradientNoise(float2 px, uint frameIndex) {
-    const float2 p = px + float(frameIndex & 63u) * float2(5.588238f, 5.588238f);
-    return frac(52.9829189f * frac(dot(p, float2(0.06711056f, 0.00583715f))));
+    const float ign = frac(52.9829189f * frac(dot(px, float2(0.06711056f, 0.00583715f))));
+    return frac(ign + float(frameIndex & 1023u) * 0.754877666f);
+}
+
+float InterleavedGradientNoiseStep(float2 px, uint frameIndex) {
+    const float ign = frac(52.9829189f * frac(dot(px + float2(17.0f, 31.0f), float2(0.06711056f, 0.00583715f))));
+    return frac(ign + float(frameIndex & 1023u) * 0.569840291f);
 }
 
 float3 ReconstructWorldPos(float2 uv, float reverseZDepth, row_major float4x4 invViewProj) {
@@ -120,17 +125,16 @@ uint ComputeArcBitmask(float frontAngle, float backAngle) {
     return spanMask << bitLo;
 }
 
-// Branchless atan2(t, n) mapped directly to [0, 32] bitmask units.
-// Clamps n <= 0 naturally to the grazing horizon (0.002 / 31.998).
-// Max error vs exact atan2: 0.000192 rad (0.00196 bits out of 32).
-float AngleToBit32(float t, float n) {
-    const float at = abs(t);
-    const float an = max(n, 0.0f);
-    const float denom = an + at;
-    const float w = (denom > 0.0f) ? (at * rcp(denom) - 0.5f) : -0.5f;
-    const float w2 = w * w;
-    const float halfBit = 8.0f + w * ((((-53.177720f * w2 + 48.541979f) * w2 - 26.258894f) * w2) + 20.357833f);
-    return (t >= 0.0f) ? (16.0f + halfBit) : (16.0f - halfBit);
+// Cosine-weighted visibility bitmask projection: maps sin(theta) = t / length(t, n)
+// directly to [0, 32] bit units (16.0 = normal, 0.0 = -PI/2, 32.0 = +PI/2).
+// Because d(sin(theta)) = cos(theta) d(theta), countbits(occMask)/32 evaluates exact
+// cosine-weighted Lambertian occlusion in the slice plane with fewer ALU ops than atan2.
+float SinToBit32(float t, float n) {
+    if (n <= 0.0f) {
+        return (t >= 0.0f) ? 32.0f : 0.0f;
+    }
+    const float s = clamp(t * rsqrt(max(t * t + n * n, 1e-10f)), -1.0f, 1.0f);
+    return 16.0f + 16.0f * s;
 }
 
 // Inputs are in [0, 32] bitmask units (16.0 = normal, 0.0 = -PI/2, 32.0 = +PI/2).
@@ -147,6 +151,30 @@ uint ComputeArcBitmaskFromBits(float frontBit, float backBit) {
     }
     const uint bitCount = bitHi - bitLo; // strictly in [1, 32]
     return (0xFFFFFFFFu >> (32u - bitCount)) << bitLo;
+}
+
+uint ComputeSampleBitmask(
+    float3 deltaFront,
+    float3 nSlice,
+    float3 tSlice,
+    float backOffsetN,
+    float backOffsetT,
+    float fade) {
+    const float frontN = dot(deltaFront, nSlice);
+    const float frontT = dot(deltaFront, tSlice);
+    const float backN = frontN - backOffsetN;
+    const float backT = frontT - backOffsetT;
+    if (frontN <= 1e-4f && backN <= 1e-4f) {
+        return 0u;
+    }
+    float frontBit = SinToBit32(frontT, frontN);
+    float backBit = SinToBit32(backT, backN);
+    if (fade < 1.0f) {
+        const float horizonBit = ((frontN > 0.0f ? frontT : backT) >= 0.0f) ? 32.0f : 0.0f;
+        frontBit = lerp(horizonBit, frontBit, fade);
+        backBit = lerp(horizonBit, backBit, fade);
+    }
+    return ComputeArcBitmaskFromBits(frontBit, backBit);
 }
 
 float SampleDepthHzb(
@@ -228,21 +256,20 @@ void VbaoMainCS(
     const float tanHalfFovY = max(cb.camUp.w, 1e-4f);
     const float pixelsPerMeter = (0.5f * res.y) / (linearZ * tanHalfFovY);
     const float radius = cb.radius;
-    const float screenRadiusPx = clamp(radius * pixelsPerMeter, 4.0f, 160.0f);
+    const float screenRadiusPx = clamp(radius * pixelsPerMeter, 4.0f, 140.0f);
 
     const uint sliceCount = max(cb.sliceCount, 1u);
     const uint stepsPerSide = max(cb.stepsPerSide, 1u);
     const float phiScale = PI / float(sliceCount);
     const float invStepsPerSide = 1.0f / float(stepsPerSide);
     const float noiseAngle = InterleavedGradientNoise(float2(outPx), cb.frameIndex);
-    const float noiseStep = InterleavedGradientNoise(float2(outPx) + float2(17.0f, 31.0f), cb.frameIndex + 7u);
+    const float noiseStep = InterleavedGradientNoiseStep(float2(outPx), cb.frameIndex);
 
     const float radiusSq = radius * radius;
     const float falloffStartDist = radius * saturate(cb.falloffStart);
     const float falloffStartDistSq = falloffStartDist * falloffStartDist;
     const float invFalloffRange = 1.0f / max(radius - falloffStartDist, 1e-4f);
-    const float thickness = max(cb.thickness, 0.02f);
-    const float3 backOffset = viewDir * thickness;
+    const float baseThickness = max(cb.thickness, 0.02f);
     const int2 maxPx = int2(int(screenWidth) - 1, int(screenHeight) - 1);
 
     const float3 rayStepX = camRightScaled * (2.0f * invRes.x);
@@ -275,9 +302,9 @@ void VbaoMainCS(
         // Orthonormal tangent inside the slice plane perpendicular to nSlice.
         const float3 tSlice = normalize(cross(orthoDirW, nSlice));
 
-        // Pre-project assumed slab thickness offset onto the slice basis.
-        const float backOffsetN = dot(backOffset, nSlice);
-        const float backOffsetT = dot(backOffset, tSlice);
+        // Pre-project unit view-space slab direction onto the slice basis for distance-adaptive thickness.
+        const float viewN = dot(viewDir, nSlice);
+        const float viewT = dot(viewDir, tSlice);
 
         uint occMask = 0u;
 
@@ -291,8 +318,9 @@ void VbaoMainCS(
         [loop]
         for (uint stepIdx = 0u; stepIdx < stepsPerSide; ++stepIdx) {
             const float u = (float(stepIdx) + noiseStep) * invStepsPerSide;
-            // Quadratic concentration near center captures thin geometry (chair legs, railings).
-            const float stepPx = max(1.0f, screenRadiusPx * (u * u));
+            // Balanced linear-quadratic distribution captures thin contact geometry near center
+            // without leaving wide outer gaps that cause vertical banding on flat walls.
+            const float stepPx = max(1.0f, screenRadiusPx * lerp(u, u * u, 0.55f));
             const float2 offsetPx = sliceDirPx * stepPx;
 
             const float2 posPxF = pxCenter + offsetPx;
@@ -337,30 +365,15 @@ void VbaoMainCS(
                 const float3 deltaFront = (centerRay + posRayOffset) * sampleZ - worldPosRel;
                 const float distSq = dot(deltaFront, deltaFront);
                 if (distSq >= 1e-6f && distSq <= radiusSq) {
+                    const float dist = distSq * rsqrt(distSq);
                     float fade = 1.0f;
                     if (distSq > falloffStartDistSq) {
-                        const float dist = distSq * rsqrt(distSq);
-                        fade = saturate((radius - dist) * invFalloffRange);
+                        const float t = saturate((radius - dist) * invFalloffRange);
+                        fade = t * t * (3.0f - 2.0f * t);
                     }
                     if (fade > 1e-3f) {
-                        const float frontN = dot(deltaFront, nSlice);
-                        const float frontT = dot(deltaFront, tSlice);
-                        const float backN = frontN - backOffsetN;
-                        const float backT = frontT - backOffsetT;
-                        if (frontN > 1e-4f || backN > 1e-4f) {
-                            float frontBit = (frontN > 0.0f)
-                                ? AngleToBit32(frontT, frontN)
-                                : ((backT >= 0.0f) ? 32.0f : 0.0f);
-                            float backBit = (backN > 0.0f)
-                                ? AngleToBit32(backT, backN)
-                                : ((frontT >= 0.0f) ? 32.0f : 0.0f);
-                            if (fade < 1.0f) {
-                                const float horizonBit = ((frontN > 0.0f ? frontT : backT) >= 0.0f) ? 32.0f : 0.0f;
-                                frontBit = lerp(horizonBit, frontBit, fade);
-                                backBit = lerp(horizonBit, backBit, fade);
-                            }
-                            occMask |= ComputeArcBitmaskFromBits(frontBit, backBit);
-                        }
+                        const float thick = baseThickness * lerp(0.55f, 1.35f, saturate(dist / max(radius, 1e-4f)));
+                        occMask |= ComputeSampleBitmask(deltaFront, nSlice, tSlice, viewN * thick, viewT * thick, fade);
                     }
                 }
             }
@@ -372,30 +385,15 @@ void VbaoMainCS(
                 const float3 deltaFront = (centerRay + negRayOffset) * sampleZ - worldPosRel;
                 const float distSq = dot(deltaFront, deltaFront);
                 if (distSq >= 1e-6f && distSq <= radiusSq) {
+                    const float dist = distSq * rsqrt(distSq);
                     float fade = 1.0f;
                     if (distSq > falloffStartDistSq) {
-                        const float dist = distSq * rsqrt(distSq);
-                        fade = saturate((radius - dist) * invFalloffRange);
+                        const float t = saturate((radius - dist) * invFalloffRange);
+                        fade = t * t * (3.0f - 2.0f * t);
                     }
                     if (fade > 1e-3f) {
-                        const float frontN = dot(deltaFront, nSlice);
-                        const float frontT = dot(deltaFront, tSlice);
-                        const float backN = frontN - backOffsetN;
-                        const float backT = frontT - backOffsetT;
-                        if (frontN > 1e-4f || backN > 1e-4f) {
-                            float frontBit = (frontN > 0.0f)
-                                ? AngleToBit32(frontT, frontN)
-                                : ((backT >= 0.0f) ? 32.0f : 0.0f);
-                            float backBit = (backN > 0.0f)
-                                ? AngleToBit32(backT, backN)
-                                : ((frontT >= 0.0f) ? 32.0f : 0.0f);
-                            if (fade < 1.0f) {
-                                const float horizonBit = ((frontN > 0.0f ? frontT : backT) >= 0.0f) ? 32.0f : 0.0f;
-                                frontBit = lerp(horizonBit, frontBit, fade);
-                                backBit = lerp(horizonBit, backBit, fade);
-                            }
-                            occMask |= ComputeArcBitmaskFromBits(frontBit, backBit);
-                        }
+                        const float thick = baseThickness * lerp(0.55f, 1.35f, saturate(dist / max(radius, 1e-4f)));
+                        occMask |= ComputeSampleBitmask(deltaFront, nSlice, tSlice, viewN * thick, viewT * thick, fade);
                     }
                 }
             }
@@ -410,15 +408,16 @@ void VbaoMainCS(
     aoRawOut[outPx] = saturate(pow(rawVisibility, max(cb.intensity, 0.1f)));
 }
 
-groupshared float sTileZ[10][10];
-groupshared float sTileAo[10][10];
-groupshared float sTileNx[10][10];
-groupshared float sTileNy[10][10];
-groupshared float sTileNz[10][10];
+groupshared float sTileZ[12][12];
+groupshared float sTileAo[12][12];
+groupshared float sTileNx[12][12];
+groupshared float sTileNy[12][12];
+groupshared float sTileNz[12][12];
 
 // -----------------------------------------------------------------------------
 // Entry 2: Depth- & Normal-Aware Bilateral Spatial + Temporal AO Filter
-// Uses a 10x10 groupshared SoA tile (bit-exact, ~5.76x fewer texture loads).
+// Uses a 12x12 groupshared SoA tile for a wide 5x5 full-res filter that eliminates
+// banding/striping with zero extra per-neighbor texture loads.
 // -----------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
 void VbaoDenoiseCS(
@@ -445,16 +444,16 @@ void VbaoDenoiseCS(
     const uint2 px = gid.xy * 8u + gtid.xy;
 
     if (resShift == 0u) {
-        // Full-res path: cooperatively load 10x10 tile (100 entries across 64 threads, max 2 iterations/thread).
-        const int2 tileOrigin = int2(gid.xy * 8u) - int2(1, 1);
-        [unroll(2)]
-        for (uint iter = 0u; iter < 2u; ++iter) {
+        // Full-res path: cooperatively load 12x12 tile (144 entries across 64 threads, max 3 iterations/thread).
+        const int2 tileOrigin = int2(gid.xy * 8u) - int2(2, 2);
+        [unroll(3)]
+        for (uint iter = 0u; iter < 3u; ++iter) {
             const uint i = gidx + iter * 64u;
-            if (i >= 100u) {
+            if (i >= 144u) {
                 break;
             }
-            const uint ty = i / 10u;
-            const uint tx = i - ty * 10u;
+            const uint ty = i / 12u;
+            const uint tx = i - ty * 12u;
             const int2 spx = clamp(tileOrigin + int2(int(tx), int(ty)), int2(0, 0), maxPx);
 
             const float sDepth = depthTex.Load(int3(spx, 0));
@@ -480,8 +479,8 @@ void VbaoDenoiseCS(
             return;
         }
 
-        const int cx = int(gtid.x) + 1;
-        const int cy = int(gtid.y) + 1;
+        const int cx = int(gtid.x) + 2;
+        const int cy = int(gtid.y) + 2;
         centerZ = sTileZ[cy][cx];
         if (WaveActiveAllTrue(centerZ <= 0.0f) || centerZ <= 0.0f) {
             aoOut[px] = 1.0f;
@@ -491,43 +490,51 @@ void VbaoDenoiseCS(
         const float3 centerN = float3(sTileNx[cy][cx], sTileNy[cy][cx], sTileNz[cy][cx]);
         const float centerAo = sTileAo[cy][cx];
 
-        float sumAo = centerAo * 2.0f;
-        float sumWeight = 2.0f;
+        float sumAo = centerAo;
+        float sumWeight = 1.0f;
         minAo = centerAo;
         maxAo = centerAo;
 
-        const float zSigma = max(0.03f * centerZ, 0.05f);
+        const float zSigma = max(0.028f * centerZ, 0.04f);
         const float negInvTwoZSigmaSqLog2e = (-0.5f * kLog2E) / (zSigma * zSigma);
+        const float spatialSigma = 1.85f;
+        const float negInvTwoSpatialSigmaSqLog2e = (-0.5f * kLog2E) / (spatialSigma * spatialSigma);
 
-        // 3x3 edge-preserving bilateral filter reading purely from LDS.
+        // Fast 13-tap sparse-5x5 edge-preserving bilateral filter (3x3 core + 4 axial +/-2 taps)
+        // reading purely from LDS: eliminates banding like 5x5 at ~2x lower ALU cost.
+        static const int2 kKernel12[12] = {
+            int2(-1, -1), int2( 0, -1), int2( 1, -1),
+            int2(-1,  0),               int2( 1,  0),
+            int2(-1,  1), int2( 0,  1), int2( 1,  1),
+            int2(-2,  0), int2( 2,  0), int2( 0, -2), int2( 0,  2)
+        };
         [unroll]
-        for (int dy = -1; dy <= 1; ++dy) {
-            [unroll]
-            for (int dx = -1; dx <= 1; ++dx) {
-                if (dx == 0 && dy == 0) {
-                    continue;
-                }
-                const int tx = cx + dx;
-                const int ty = cy + dy;
-                const float sZ = sTileZ[ty][tx];
-                if (sZ <= 0.0f) {
-                    continue;
-                }
+        for (uint k = 0u; k < 12u; ++k) {
+            const int dx = kKernel12[k].x;
+            const int dy = kKernel12[k].y;
+            const int tx = cx + dx;
+            const int ty = cy + dy;
+            const float sZ = sTileZ[ty][tx];
+            if (sZ <= 0.0f) {
+                continue;
+            }
 
-                const float dz = sZ - centerZ;
-                const float wDepth = exp2(dz * dz * negInvTwoZSigmaSqLog2e);
+            const float dz = sZ - centerZ;
+            const float wDepth = exp2(dz * dz * negInvTwoZSigmaSqLog2e);
 
-                const float3 sN = float3(sTileNx[ty][tx], sTileNy[ty][tx], sTileNz[ty][tx]);
-                const float ndot = saturate(dot(centerN, sN));
-                const float ndot2 = ndot * ndot;
-                const float wNormal = ndot2 * ndot2;
+            const float3 sN = float3(sTileNx[ty][tx], sTileNy[ty][tx], sTileNz[ty][tx]);
+            const float ndot = saturate(dot(centerN, sN));
+            const float ndot2 = ndot * ndot;
+            const float wNormal = ndot2 * ndot2;
 
-                const float wSpatial = (dx == 0 || dy == 0) ? 1.0f : 0.7071f;
-                const float w = wSpatial * wDepth * wNormal;
+            const float dist2 = float(dx * dx + dy * dy);
+            const float wSpatial = exp2(dist2 * negInvTwoSpatialSigmaSqLog2e);
+            const float w = wSpatial * wDepth * wNormal;
 
-                const float sAo = sTileAo[ty][tx];
-                sumAo += sAo * w;
-                sumWeight += w;
+            const float sAo = sTileAo[ty][tx];
+            sumAo += sAo * w;
+            sumWeight += w;
+            if (k < 8u && wDepth > 0.05f && ndot > 0.85f) {
                 minAo = min(minAo, sAo);
                 maxAo = max(maxAo, sAo);
             }
@@ -588,7 +595,7 @@ void VbaoDenoiseCS(
         const float zSigma = max(0.035f * centerZ, 0.05f);
         const float negInvTwoZSigmaSqLog2e = (-0.5f * kLog2E) / (zSigma * zSigma);
         // Smooth Gaussian spatial kernel in low-res texel units centered at exact representative pixels.
-        const float sigmaLow = 0.85f;
+        const float sigmaLow = 1.15f;
         const float negInvTwoSpatialSigmaSqLog2e = (-0.5f * kLog2E) / (sigmaLow * sigmaLow);
 
         float sumAo = 0.0f;

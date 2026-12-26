@@ -134,6 +134,16 @@ void ComputeWaveUniformSunData(
     outSunCos = WaveReadLaneFirst(sCos);
 }
 
+// Jimenez et al. (2016) Practical Realtime Strategies for Accurate Indirect Occlusion:
+// Colored multi-bounce AO approximation preserves chromatic saturation inside occluded corners.
+float3 MultiBounceAo(float visibility, float3 albedo) {
+    const float v = saturate(visibility);
+    const float3 a =  2.0404f * albedo - 0.3324f;
+    const float3 b = -4.7951f * albedo + 0.6417f;
+    const float3 c =  2.7552f * albedo + 0.6903f;
+    return max(float3(v, v, v), ((v * a + b) * v + c) * v);
+}
+
 float3 EvaluateEternaPolyPbrLitWithSunShadow(
     SceneConstants scene,
     float3 diffuseBase,
@@ -150,7 +160,13 @@ float3 EvaluateEternaPolyPbrLitWithSunShadow(
     float sunSin,
     float sunCos,
     float sunShadow,
-    float ambientOcclusion = 1.0f)
+    float ambientOcclusion = 1.0f,
+    bool hasRestirGi = false,
+    float3 restirGiPreExp = float3(0.0f, 0.0f, 0.0f),
+    bool hasRestirRefl = false,
+    float4 restirReflPreExp = float4(0.0f, 0.0f, 0.0f, 0.0f),
+    uint contactDepthSrvIndex = 0xFFFFFFFFu,
+    uint2 screenDims = uint2(0u, 0u))
 {
     const float ndotl = max(dot(shadedNormal, lightDir), 0.0f);
     const float3 toCam = scene.cameraPos.xyz - worldPos;
@@ -190,14 +206,16 @@ float3 EvaluateEternaPolyPbrLitWithSunShadow(
         directLight = (diffuse + specular) * sunIlluminance * ndotl * sunShadow;
     }
 
-    // Add tiled local lights (Point, Spot, Rect Area) with unified EternaShadow VSM shadows.
+    // Add tiled local lights (Point, Spot, Rect Area) with unified EternaShadow VSM + screen-space contact shadows.
     directLight += EvaluateAllLocalLights(
-        scene, diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, screenPx);
+        scene, diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, screenPx,
+        contactDepthSrvIndex, screenDims);
 
-    const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f);
+    const float sunLuxScale = clamp(max(scene.sun.sunIlluminanceLux, 0.0f) * (1.0f / 120000.0f), 0.0f, 2.0f);
+    const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f) * sunLuxScale;
     const float3 groundAmbientNits = float3(1600.0f, 1800.0f, 2000.0f) * sunHeightFactor;
     const float3 skyAmbientNits = float3(3600.0f, 4500.0f, 6000.0f) * sunHeightFactor;
-    const float3 ambientEnv = lerp(groundAmbientNits, skyAmbientNits, shadedNormal.y * 0.5f + 0.5f);
+    const float3 ambientEnvPreExp = lerp(groundAmbientNits, skyAmbientNits, shadedNormal.y * 0.5f + 0.5f) * scene.preExposure;
 
     const float3 FssEss = f0 * dfg.x + f90 * dfg.y;
     const float Ems = saturate(1.0f - (dfg.x + dfg.y));
@@ -206,11 +224,28 @@ float3 EvaluateEternaPolyPbrLitWithSunShadow(
     const float3 kS_env = FssEss + FmsEms;
     const float3 kD_env = saturate(1.0f - kS_env);
     const float ao = saturate(ambientOcclusion);
+    const float3 mbAo = MultiBounceAo(ao, diffuseBase);
     // Frostbite specular micro-occlusion (Lagarde & de Rousiers) so raw diffuse AO does not kill metal reflections.
     const float specAo = saturate(pow(max(ndotv + ao, 0.0f), exp2(-16.0f * roughness - 1.0f)) - 1.0f + ao);
-    const float3 ambient = (kD_env * diffuseBase * ao + kS_env * specAo) * ambientEnv;
 
-    const float3 litColor = (directLight + ambient + emissive) * scene.preExposure;
+    const float3 diffuseEnvPreExp = hasRestirGi ? restirGiPreExp : ambientEnvPreExp;
+    const float3 diffuseAoFactor = hasRestirGi ? lerp(float3(1.0f, 1.0f, 1.0f), mbAo, 0.42f) : mbAo;
+    const float3 diffuseIndirectPreExp = kD_env * diffuseBase * diffuseAoFactor * diffuseEnvPreExp;
+
+    float3 specEnvPreExp = ambientEnvPreExp;
+    float specAoFactor = specAo;
+    if (hasRestirRefl) {
+        const float roughBlend = smoothstep(0.74f, 0.94f, roughness);
+        const float3 fallbackSpec = hasRestirGi ? restirGiPreExp : ambientEnvPreExp;
+        const float reflWeight = saturate(restirReflPreExp.a) * (1.0f - roughBlend);
+        specEnvPreExp = lerp(fallbackSpec, restirReflPreExp.rgb, reflWeight);
+        specAoFactor = lerp(1.0f, specAo, 0.35f);
+    } else if (hasRestirGi) {
+        specEnvPreExp = lerp(ambientEnvPreExp, restirGiPreExp, saturate(roughness));
+    }
+    const float3 specularIndirectPreExp = kS_env * specAoFactor * specEnvPreExp;
+
+    const float3 litColor = (directLight + emissive) * scene.preExposure + diffuseIndirectPreExp + specularIndirectPreExp;
     return min(max(litColor, 0.0f), kFp16SafeMax);
 }
 
@@ -275,7 +310,8 @@ float3 EvaluateEternaPolyPbrLitConverged(
     directLight += EvaluateAllLocalLights(
         scene, diffuseBase, f0, f90, roughness, shadedNormal, geoNormal, worldPos, viewDir, ndotv, dfg, screenPx);
 
-    const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f);
+    const float sunLuxScale = clamp(max(scene.sun.sunIlluminanceLux, 0.0f) * (1.0f / 120000.0f), 0.0f, 2.0f);
+    const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f) * sunLuxScale;
     const float3 groundAmbientNits = float3(1600.0f, 1800.0f, 2000.0f) * sunHeightFactor;
     const float3 skyAmbientNits = float3(3600.0f, 4500.0f, 6000.0f) * sunHeightFactor;
     const float3 ambientEnv = lerp(groundAmbientNits, skyAmbientNits, shadedNormal.y * 0.5f + 0.5f);
@@ -430,7 +466,8 @@ float4 EvaluateEternaPolyPbrShading(
     directLight += EvaluateAllLocalLights(
         scene, diffuseBase, f0, f90, roughness, n, geoNormal, worldPos, viewDir, ndotv, dfg, screenPx);
 
-    const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f);
+    const float sunLuxScale = clamp(max(scene.sun.sunIlluminanceLux, 0.0f) * (1.0f / 120000.0f), 0.0f, 2.0f);
+    const float sunHeightFactor = saturate(lightDir.y * 2.0f + 0.12f) * sunLuxScale;
     const float3 groundAmbientNits = float3(1600.0f, 1800.0f, 2000.0f) * sunHeightFactor;
     const float3 skyAmbientNits = float3(3600.0f, 4500.0f, 6000.0f) * sunHeightFactor;
     const float3 ambientEnv = lerp(groundAmbientNits, skyAmbientNits, n.y * 0.5f + 0.5f);

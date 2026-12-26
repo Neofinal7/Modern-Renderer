@@ -569,14 +569,14 @@ constexpr int32_t kMidY = kHeaderY + kHeaderH + kCardGap; // 66
 constexpr int32_t kLeftW = 508;
 constexpr int32_t kRightW = kHudW - kLeftW - kCardGap; // 422px
 constexpr int32_t kRightX = kMarginX + kLeftW + kCardGap;
-constexpr int32_t kMidH = 264;
+constexpr int32_t kMidH = 279;
 constexpr int32_t kSparkH = 38;
 constexpr int32_t kSparkY = kMidY + 11 + 17 + 8; // 102
-constexpr int32_t kCtrlY = kMidY + kMidH + kCardGap; // 340
-constexpr int32_t kCtrlH = 246;
-constexpr int32_t kHintY = kCtrlY + kCtrlH + 8; // 594
+constexpr int32_t kCtrlY = kMidY + kMidH + kCardGap; // 355
+constexpr int32_t kCtrlH = 286;
+constexpr int32_t kHintY = kCtrlY + kCtrlH + 8; // 649
 constexpr int32_t kHintH = 26;
-constexpr uint32_t kFullPanelH = static_cast<uint32_t>(kHintY + kHintH + 10); // 630
+constexpr uint32_t kFullPanelH = static_cast<uint32_t>(kHintY + kHintH + 10); // 685
 constexpr uint32_t kStridePx = DebugOverlay::kRowPitch / DebugOverlay::kBytesPerPixel;
 } // namespace HudLayout
 
@@ -1068,6 +1068,12 @@ uint64_t DebugOverlay::ComputeControlHash(const OverlayUiData& data) const noexc
     HashValue(h, data.enableContactShadows);
     HashValue(h, data.contactShadowDistance);
     HashValue(h, data.contactShadowThickness);
+    HashValue(h, data.enableRestirGi);
+    HashValue(h, data.enableRestirReflections);
+    HashValue(h, data.restirResShift);
+    HashValue(h, data.restirGiIntensity);
+    HashValue(h, data.restirReflIntensity);
+    HashValue(h, data.dxrPathActive);
     HashValue(h, data.autoExposureEnabled);
     HashValue(h, data.bloomEnabled);
     HashValue(h, data.errorThresholdPx);
@@ -1256,18 +1262,19 @@ void DebugOverlay::RebuildStaticBackground(const OverlayUiData& data) {
             constexpr int32_t kColW = (kLeftW - kPadX * 2 - kColGap) / 2; // 232px
             constexpr int32_t kRowStep = 15;
             const int32_t startY = kSparkY + kSparkH + 8;
-            const char* names[21] = {
+            const char* names[23] = {
                 "ClearVis", "Cull (2P)", "RadixSort",
                 "VisRaster", "HZB Build", "SW DSV",
                 "LightCull", "Shadows", "VisGBuffer",
                 "SunMask", "VBAO Main", "VBAO Den",
-                "ContactSh", "DefLight", "Sky",
-                "AlphaBlend", "TAA", "AutoExp",
-                "Bloom", "Tonemap", "Overlay"
+                "ContactSh", "ReSTIR GI", "ReSTIR Rfl",
+                "DefLight", "Sky", "AlphaBlend",
+                "TAA", "AutoExp", "Bloom",
+                "Tonemap", "Overlay"
             };
-            for (int32_t i = 0; i < 21; ++i) {
-                const int32_t col = i / 11;
-                const int32_t row = i % 11;
+            for (int32_t i = 0; i < 23; ++i) {
+                const int32_t col = i / 12;
+                const int32_t row = i % 12;
                 const int32_t lx = kMarginX + kPadX + col * (kColW + kColGap);
                 const int32_t ly = startY + row * kRowStep;
                 drawStaticText(lx, ly + 1, kColTextLabel, m_smallFont, names[i]);
@@ -1363,7 +1370,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
 
     // Batched GDI text queue: clear each bounding box, issue ALL TextOutW calls,
     // call GdiFlush() ONCE, then blend all text spans with fast integer math.
-    PendingTextSpan textSpans[128];
+    PendingTextSpan textSpans[256];
     uint32_t textSpanCount = 0;
 
     auto flushTextSpans = [&]() {
@@ -1417,7 +1424,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         if (tw <= 0 || th <= 0) {
             return 0;
         }
-        if (textSpanCount >= 128) {
+        if (textSpanCount >= 256) {
             flushTextSpans();
         }
         const int32_t x0 = std::max(0, x);
@@ -1783,7 +1790,7 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
 
     const double barDenom = std::max(0.25, data.gpuTimingsValid ? data.gpuFrameMs : 1.0);
     if (data.isEternaPoly) {
-        const PassBar bars[21]{
+        const PassBar bars[23]{
             { data.clearVisMs,         MakeRgba(125, 211, 252, 235), MakeRgba(56, 189, 248, 235) },
             { data.cullMs,             MakeRgba(56, 189, 248, 240),  MakeRgba(14, 165, 233, 240) },
             { data.radixSortMs,        MakeRgba(99, 102, 241, 240),  MakeRgba(79, 70, 229, 240) },
@@ -1797,6 +1804,8 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
             { data.vbaoMainMs,         MakeRgba(34, 211, 238, 240),  MakeRgba(6, 182, 212, 240) },
             { data.vbaoDenoiseMs,      MakeRgba(103, 232, 249, 235), MakeRgba(34, 211, 238, 235) },
             { data.contactShadowsMs,   MakeRgba(251, 191, 36, 235),  MakeRgba(217, 119, 6, 235) },
+            { data.restirGiMs,         MakeRgba(52, 211, 153, 245),  MakeRgba(5, 150, 105, 245) },
+            { data.restirReflMs,       MakeRgba(56, 189, 248, 245),  MakeRgba(2, 132, 199, 245) },
             { data.deferredLightMs,    MakeRgba(192, 132, 252, 240), MakeRgba(168, 85, 247, 240) },
             { data.skyMs,              MakeRgba(96, 165, 250, 235),  MakeRgba(59, 130, 246, 235) },
             { data.alphaBlendMs,       MakeRgba(59, 130, 246, 235),  MakeRgba(37, 99, 235, 235) },
@@ -1815,9 +1824,9 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
         constexpr int32_t kRowStep = 15;
         const int32_t startY = kSparkY + kSparkH + 8;
 
-        for (int32_t i = 0; i < 21; ++i) {
-            const int32_t col = i / 11;
-            const int32_t row = i % 11;
+        for (int32_t i = 0; i < 23; ++i) {
+            const int32_t col = i / 12;
+            const int32_t row = i % 12;
             const int32_t colX = kMarginX + kPadX + col * (kColW + kColGap);
             const int32_t rowY = startY + row * kRowStep;
             const auto& b = bars[i];
@@ -2169,6 +2178,40 @@ void DebugOverlay::DrawUiToDib(const OverlayUiData& data) {
                 (data.aoResShift == 0u) ? ButtonStyle::ActiveOn : ButtonStyle::AccentInfo,
                 aoResText);
         }
+        cy += kBtnH + 7;
+    }
+
+    // Row 8: Dual-Path ReSTIR GI & ReSTIR Reflections controls
+    if (data.isEternaPoly) {
+        char giIntBuf[24], reflIntBuf[24];
+        std::snprintf(giIntBuf, sizeof(giIntBuf), "%.2f", data.restirGiIntensity);
+        std::snprintf(reflIntBuf, sizeof(reflIntBuf), "%.2f", data.restirReflIntensity);
+
+        bx = kMarginX + kPadX;
+        bx += drawButton(
+            OverlayButtonId::RestirGiToggle, bx, cy, 110, kBtnH,
+            data.enableRestirGi ? ButtonStyle::ActiveOn : ButtonStyle::ActiveOff,
+            data.enableRestirGi ? "ReSTIR GI: ON" : "ReSTIR GI: OFF") + kBtnGap;
+        bx += drawButton(
+            OverlayButtonId::RestirReflToggle, bx, cy, 120, kBtnH,
+            data.enableRestirReflections ? ButtonStyle::ActiveOn : ButtonStyle::ActiveOff,
+            data.enableRestirReflections ? "ReSTIR Refl: ON" : "ReSTIR Refl: OFF") + kBtnGap;
+        const char* restirResText = (data.restirResShift == 0u) ? "ReSTIR: FULL"
+                                  : (data.restirResShift == 1u) ? "ReSTIR: HALF"
+                                                                : "ReSTIR: QTR";
+        bx += drawButton(
+            OverlayButtonId::RestirResToggle, bx, cy, 108, kBtnH,
+            (data.restirResShift == 0u) ? ButtonStyle::ActiveOn : ButtonStyle::AccentInfo,
+            restirResText) + 10;
+        bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "GI") + 4;
+        bx += drawStepper(OverlayButtonId::RestirGiIntensityDown, OverlayButtonId::RestirGiIntensityUp, bx, cy, kBtnH, 44, giIntBuf) + 10;
+        bx += drawTextAt(bx, cy + 5, kColTextLabel, m_smallFont, "Refl") + 4;
+        bx += drawStepper(OverlayButtonId::RestirReflIntensityDown, OverlayButtonId::RestirReflIntensityUp, bx, cy, kBtnH, 44, reflIntBuf) + 12;
+        drawTextAt(
+            bx, cy + 5,
+            data.dxrPathActive ? MakeRgba(52, 211, 153, 255) : MakeRgba(56, 189, 248, 255),
+            m_smallFont,
+            data.dxrPathActive ? "PATH: DXR 1.1+ RQ" : "PATH: GPU Hi-Z CS");
     }
 
     // Flush ALL batched GDI text spans in a single GdiFlush() + fast integer blend pass

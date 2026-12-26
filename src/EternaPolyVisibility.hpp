@@ -14,6 +14,7 @@ class Dx12Context;
 class DxrAoShadows;
 class GpuProfiler;
 class HdrPipeline;
+class RestirGiReflections;
 class ScreenSpaceAoShadows;
 class EternaPolyCulling;
 class EternaPolyScene;
@@ -21,22 +22,32 @@ class EternaPolyScene;
 struct EternaPolyAoShadowContext {
     ScreenSpaceAoShadows* screenSpace = nullptr;
     DxrAoShadows* dxr = nullptr;
+    RestirGiReflections* restir = nullptr;
     const Camera* camera = nullptr;
     uint32_t backBufferIndex = 0u;
     uint32_t frameIndex = 0u;
     uint32_t pointClampSamplerIndex = UINT32_MAX;
     uint32_t linearClampSamplerIndex = UINT32_MAX;
+    uint32_t skyViewLutSrvIndex = UINT32_MAX;
     float sunDirX = 0.0f;
     float sunDirY = 1.0f;
     float sunDirZ = 0.0f;
+    float preExposure = 1.0f;
     bool enableAo = true;
     uint32_t aoResShift = 0u; // 0 = Full, 1 = Half, 2 = Quarter
-    float aoRadius = 1.25f;
-    float aoIntensity = 1.35f;
-    float aoThickness = 0.45f;
+    float aoRadius = 1.65f;
+    float aoIntensity = 1.45f;
+    float aoThickness = 0.70f;
     bool enableContactShadows = true;
     float contactShadowDistance = 1.75f;
-    float contactShadowThickness = 0.25f;
+    float contactShadowThickness = 0.40f;
+    bool enableRestirGi = true;
+    bool enableRestirReflections = true;
+    uint32_t restirResShift = 1u; // 1 = Half-Res (default), 0 = Full-Res
+    float restirGiIntensity = 1.0f;
+    float restirReflIntensity = 1.0f;
+    float jitterPixelsX = 0.0f;
+    float jitterPixelsY = 0.0f;
 };
 
 class EternaPolyVisibility final {

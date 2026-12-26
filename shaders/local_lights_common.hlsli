@@ -239,6 +239,8 @@ float EvaluateLocalShadowTapDisk(
     uint2 centerPhysOrigin,
     float2 centerLocalF,
     float receiverDepth,
+    float2 dzPerTexel,
+    float maxTapDeltaNdc,
     float filterRadiusTexels,
     float sinPhi,
     float cosPhi,
@@ -261,7 +263,9 @@ float EvaluateLocalShadowTapDisk(
         [loop]
         for (uint i = 0u; i < tapCount; ++i) {
             const float r = sqrt((float(i) + 0.5f) * invTaps) * filterRadiusTexels;
-            sum += physPool.SampleCmpLevelZero(cmpSamp, (basePx + dir * r) * kEternaShadowInvPhysicalPoolSize, receiverDepth);
+            const float2 offsetPx = dir * r;
+            const float tapDepth = saturate(receiverDepth + clamp(dot(dzPerTexel, offsetPx), -maxTapDeltaNdc, maxTapDeltaNdc));
+            sum += physPool.SampleCmpLevelZero(cmpSamp, (basePx + offsetPx) * kEternaShadowInvPhysicalPoolSize, tapDepth);
             dir = float2(dir.x * kGoldenCos - dir.y * kGoldenSin, dir.x * kGoldenSin + dir.y * kGoldenCos);
         }
         return sum * invTaps;
@@ -274,8 +278,10 @@ float EvaluateLocalShadowTapDisk(
     [loop]
     for (uint i = 0u; i < tapCount; ++i) {
         const float r = sqrt((float(i) + 0.5f) * invTaps) * filterRadiusTexels;
+        const float2 offsetPx = dir * r;
+        const float tapDepth = saturate(receiverDepth + clamp(dot(dzPerTexel, offsetPx), -maxTapDeltaNdc, maxTapDeltaNdc));
         bool v = false;
-        const float s = SampleLocalShadowBilinearCached(pageTable, physPool, cmpSamp, ptBase, pagesPerAxis, viewVirtualSize, centerTexelF + dir * r, receiverDepth, centerVPage, centerPhysOrigin, cachedVPage, cachedPhysOrigin, v);
+        const float s = SampleLocalShadowBilinearCached(pageTable, physPool, cmpSamp, ptBase, pagesPerAxis, viewVirtualSize, centerTexelF + offsetPx, tapDepth, centerVPage, centerPhysOrigin, cachedVPage, cachedPhysOrigin, v);
         if (v) { sum += s; wSum += 1.0f; }
         dir = float2(dir.x * kGoldenCos - dir.y * kGoldenSin, dir.x * kGoldenSin + dir.y * kGoldenCos);
     }
@@ -356,8 +362,8 @@ float EvaluateLocalShadow(
         const float invDistApprox = rsqrt(max(dot(toRecv, toRecv), 1e-6f));
         slopeFactor = 1.0f - saturate(dot(geoNormal, -toRecv * invDistApprox));
         approxTexelWorld = (2.0f * zViewApprox) / max(view.lightRightAndCotHalfFov.w * float(viewVirtualSize), 1e-4f);
-        const float maxNormalBias = isArea ? 0.08f : 0.06f;
-        const float normalBiasWorld = min(approxTexelWorld * (0.25f + 1.05f * sinTheta + 1.15f * slopeFactor), maxNormalBias);
+        const float maxNormalBias = isArea ? 0.045f : 0.06f;
+        const float normalBiasWorld = min(approxTexelWorld * (0.20f + 0.85f * sinTheta + 0.95f * slopeFactor), maxNormalBias);
         biasedPos = worldPos + geoNormal * normalBiasWorld;
     }
 
@@ -437,7 +443,8 @@ float EvaluateLocalShadow(
 
     // Exact analytical Reverse-Z perspective depth bias using zBiased (dz_ndc/dz_view = depthB / zBiased^2).
     const float texelWorld = (2.0f * zBiased) / max(view.lightRightAndCotHalfFov.w * float(viewVirtualSize), 1e-4f);
-    const float biasWorld = clamp(texelWorld * (0.35f + 0.35f * sinTheta + 1.25f * slopeFactor), 0.002f, 0.06f);
+    const float biasScale = isArea ? 0.85f : 1.0f;
+    const float biasWorld = clamp(texelWorld * biasScale * (0.25f + 0.30f * sinTheta + 0.95f * slopeFactor), 0.002f, 0.05f);
     const float biasNdc = biasWorld * (view.depthB / max(zBiased * zBiased, 1e-4f));
     const float receiverDepth = saturate(ndc.z + biasNdc);
 
@@ -446,9 +453,9 @@ float EvaluateLocalShadow(
 #if defined(ALPHA_BLEND_LIT_ONLY) || defined(ALPHA_BLEND)
     effFilter = ETERNA_SHADOW_FILTER_BILINEAR1;
 #else
-    if (viewVirtualSize <= 128 || lightBrightness < 0.003f) {
+    if (viewVirtualSize <= 128 || lightBrightness < (isArea ? 0.0005f : 0.003f)) {
         effFilter = ETERNA_SHADOW_FILTER_BILINEAR1;
-    } else if (effFilter > ETERNA_SHADOW_FILTER_PCF4 && (viewVirtualSize < 512 || lightBrightness < 0.015f)) {
+    } else if (effFilter > ETERNA_SHADOW_FILTER_PCF4 && (viewVirtualSize < (isArea ? 256 : 512) || (!isArea && lightBrightness < 0.015f))) {
         effFilter = ETERNA_SHADOW_FILTER_PCF4;
     }
 #endif
@@ -470,18 +477,84 @@ float EvaluateLocalShadow(
             if (!valid) rawShadow = 1.0f;
         }
     } else {
-        const float phi = EternaShadowIgn(screenPx) * 6.2831853f;
+        const float frameJitter = float(eternaShadow.frameId & 63u);
+        const float phi = EternaShadowIgn(screenPx + float2(frameJitter * 5.588238f, frameJitter * 1.414213f)) * 6.2831853f;
         float sinPhi, cosPhi;
         sincos(phi, sinPhi, cosPhi);
 
-        if (effFilter == ETERNA_SHADOW_FILTER_PCF4) {
-            rawShadow = EvaluateLocalShadowTapDisk(
-                pageTable, physPool, cmpSamp, ptBase, pagesPerAxis, viewVirtualSize, centerTexelF, centerVPage, centerPhysOrigin,
-                centerLocalF, receiverDepth, 1.35f, sinPhi, cosPhi, 4u);
+        // Analytical receiver-plane depth bias (RPDB) in virtual shadow texels:
+        // eliminates constant-depth self-shadowing ovals & arcs on flat walls/boxes even with wide soft area PCF!
+        float2 dzPerTexel = float2(0.0f, 0.0f);
+        const float planeDistLight = dot(geoNormal, biasedPos - view.lightPosAndRange.xyz);
+        if (abs(planeDistLight) > max(zBiased * 0.05f, 0.05f)) {
+            const float nRight = dot(geoNormal, view.lightRightAndCotHalfFov.xyz);
+            const float nUp = dot(geoNormal, view.lightUpAndPenumbraScale.xyz);
+            const float denom = float(viewVirtualSize) * view.lightRightAndCotHalfFov.w * planeDistLight;
+            const float scale = (2.0f * view.depthB) / denom;
+            dzPerTexel = float2(nRight * scale, -nUp * scale);
+        }
+
+        // Physical PCSS penumbra radius for Rect Area lights (early-outs on unshadowed pixels for perf!).
+        float filterRadius = (effFilter == ETERNA_SHADOW_FILTER_PCF4) ? 1.35f : 2.0f;
+        bool areaUnblocked = false;
+        if (isArea) {
+            const float emitterSize = view.lightUpAndPenumbraScale.w;
+            const float searchWorld = clamp(emitterSize * 0.80f, 0.18f, 1.45f);
+            const float searchTexels = clamp(searchWorld / max(texelWorld, 1e-4f), 3.0f, 26.0f);
+            const float searchMaxTapDeltaWorld = min(texelWorld * (searchTexels + 1.5f), 0.85f);
+            const float searchMaxTapDeltaNdc = searchMaxTapDeltaWorld * (view.depthB / max(zBiased * zBiased, 1e-4f));
+
+            static const float kGoldenCos = -0.73736888f;
+            static const float kGoldenSin =  0.67549029f;
+            float2 bDir = float2(cosPhi, sinPhi);
+            int2 bCachedVPage = int2(-1, -1);
+            uint2 bCachedPhysOrigin = uint2(0u, 0u);
+            float blockerZSum = 0.0f;
+            uint blockerCount = 0u;
+
+            [unroll]
+            for (uint bi = 0u; bi < 6u; ++bi) {
+                const float br = sqrt((float(bi) + 0.5f) * (1.0f / 6.0f)) * searchTexels;
+                const float2 bOff = bDir * br;
+                const float bRecv = saturate(receiverDepth + clamp(dot(dzPerTexel, bOff), -searchMaxTapDeltaNdc, searchMaxTapDeltaNdc));
+                bool bValid = false;
+                const float bDepth = SampleLocalShadowPhysicalDepthCached(
+                    pageTable, physPool, ptBase, pagesPerAxis, viewVirtualSize,
+                    int2(floor(centerTexelF + bOff)), centerVPage, centerPhysOrigin,
+                    bCachedVPage, bCachedPhysOrigin, bValid);
+                if (bValid && bDepth > bRecv) {
+                    const float zBlock = view.depthB / max(bDepth - view.depthA, 1e-5f);
+                    blockerZSum += zBlock;
+                    ++blockerCount;
+                }
+                bDir = float2(bDir.x * kGoldenCos - bDir.y * kGoldenSin, bDir.x * kGoldenSin + bDir.y * kGoldenCos);
+            }
+
+            if (blockerCount == 0u) {
+                areaUnblocked = true;
+            } else {
+                const float avgBlockerZ = blockerZSum / float(blockerCount);
+                const float blockerDist = max(zBiased - avgBlockerZ, 0.0f);
+                const float penumbraWorld = emitterSize * (blockerDist / max(avgBlockerZ, 0.15f));
+                filterRadius = clamp((penumbraWorld * 0.65f) / max(texelWorld, 1e-4f), 2.0f, 24.0f);
+            }
+        }
+
+        if (areaUnblocked) {
+            rawShadow = 1.0f;
         } else {
-            rawShadow = EvaluateLocalShadowTapDisk(
-                pageTable, physPool, cmpSamp, ptBase, pagesPerAxis, viewVirtualSize, centerTexelF, centerVPage, centerPhysOrigin,
-                centerLocalF, receiverDepth, 2.0f, sinPhi, cosPhi, 8u);
+            const float maxTapDeltaWorld = min(texelWorld * (filterRadius + 1.5f), isArea ? 0.65f : 0.35f);
+            const float maxTapDeltaNdc = maxTapDeltaWorld * (view.depthB / max(zBiased * zBiased, 1e-4f));
+
+            if (effFilter == ETERNA_SHADOW_FILTER_PCF4) {
+                rawShadow = EvaluateLocalShadowTapDisk(
+                    pageTable, physPool, cmpSamp, ptBase, pagesPerAxis, viewVirtualSize, centerTexelF, centerVPage, centerPhysOrigin,
+                    centerLocalF, receiverDepth, dzPerTexel, maxTapDeltaNdc, filterRadius, sinPhi, cosPhi, isArea ? 6u : 4u);
+            } else {
+                rawShadow = EvaluateLocalShadowTapDisk(
+                    pageTable, physPool, cmpSamp, ptBase, pagesPerAxis, viewVirtualSize, centerTexelF, centerVPage, centerPhysOrigin,
+                    centerLocalF, receiverDepth, dzPerTexel, maxTapDeltaNdc, filterRadius, sinPhi, cosPhi, isArea ? 12u : 8u);
+            }
         }
     }
 
@@ -700,7 +773,8 @@ bool EvaluateRectAreaUnshadowed(
         return false;
     }
     phi += IntegrateAreaEdge(prevV, firstV);
-    const float diffFactor = saturate(0.5f * abs(dot(phi, shadedNormal)) / PI);
+    // IntegrateAreaEdge already incorporates 1/(2*PI) (Heitz 2016), so dot(phi, N) is the exact form factor.
+    const float diffFactor = saturate(abs(dot(phi, shadedNormal)));
 
     const float invR2 = rcp(max(maxDistSq, 1e-4f));
     const float rf = distSq * invR2;
@@ -753,6 +827,114 @@ bool EvaluateRectAreaUnshadowed(
     return true;
 }
 
+// Fast screen-space contact shadow march toward a shadow-casting local light
+// (Point, Spot, or Rect Area) using full-resolution Reverse-Z depth.
+// Eliminates light leaking/peter-panning at box/wall/prop/floor contacts where
+// virtual shadow map bias would otherwise erode tight occlusion seams.
+float EvaluateLocalContactShadow(
+    SceneConstants scene,
+    uint depthSrvIndex,
+    float2 screenPx,
+    uint2 screenDims,
+    float3 worldPos,
+    float3 geoNormal,
+    float3 lightPos,
+    bool isAreaLight)
+{
+#if defined(LOCAL_SHADOWS_ENABLED) && (LOCAL_SHADOWS_ENABLED == 0)
+    return 1.0f;
+#else
+    if (depthSrvIndex == 0xFFFFFFFFu || screenDims.x == 0u || screenDims.y == 0u) {
+        return 1.0f;
+    }
+
+    const float3 toLight = lightPos - worldPos;
+    const float distSq = dot(toLight, toLight);
+    if (distSq < 0.01f || distSq > 10.0f * 10.0f) {
+        return 1.0f;
+    }
+    const float dist = sqrt(distSq);
+    const float3 lightDir = toLight / dist;
+    const float ndotlGeo = dot(geoNormal, lightDir);
+    if (ndotlGeo <= 0.02f) {
+        return 1.0f;
+    }
+
+    const float camDist = length(scene.cameraPos.xyz - worldPos);
+    if (camDist > 16.0f) {
+        return 1.0f;
+    }
+    const float maxRayDist = isAreaLight ? min(dist * 0.80f, 0.50f) : min(dist * 0.85f, 0.65f);
+    const float normalBias = isAreaLight ? (0.004f + 0.0008f * camDist) : (0.008f + 0.0012f * camDist);
+    const float3 startPos = worldPos + geoNormal * normalBias;
+    const float3 endPos = startPos + lightDir * maxRayDist;
+
+    const float4 clip0 = mul(float4(startPos, 1.0f), scene.viewProj);
+    if (clip0.w <= 1e-4f) {
+        return 1.0f;
+    }
+    float4 clip1 = mul(float4(endPos, 1.0f), scene.viewProj);
+    if (clip1.w < 0.05f) {
+        const float tClip = (clip0.w - 0.05f) / max(clip0.w - clip1.w, 1e-5f);
+        if (tClip <= 0.02f) {
+            return 1.0f;
+        }
+        clip1 = lerp(clip0, clip1, saturate(tClip));
+    }
+
+    const float3 ndc0 = clip0.xyz / clip0.w;
+    const float3 ndc1 = clip1.xyz / clip1.w;
+    const float3 ss0 = float3(ndc0.x * 0.5f + 0.5f, 0.5f - ndc0.y * 0.5f, ndc0.z);
+    const float3 ss1 = float3(ndc1.x * 0.5f + 0.5f, 0.5f - ndc1.y * 0.5f, ndc1.z);
+    const float3 delta = ss1 - ss0;
+    const float pxLen = length(delta.xy * float2(screenDims));
+    if (pxLen < 1.5f) {
+        return 1.0f;
+    }
+
+    Texture2D<float> depthTex = ResourceDescriptorHeap[depthSrvIndex];
+    const int2 maxPx = int2(screenDims) - int2(1, 1);
+    // LH Infinite Reverse-Z: clip0.z == nearPlane exactly.
+    const float nearPlane = max(clip0.z, 1e-4f);
+    const float jitter = EternaShadowIgn(screenPx);
+
+    const uint stepCount = 6u;
+    const float invSteps = rcp(float(stepCount));
+    const float thickness = isAreaLight ? 0.24f : 0.28f;
+    const float baseBias = isAreaLight ? 0.008f : 0.008f;
+
+    float contactVis = 1.0f;
+    [loop]
+    for (uint s = 0u; s < stepCount; ++s) {
+        const float u = (float(s) + 0.35f + 0.65f * jitter) * invSteps;
+        const float t = lerp(u, u * u, 0.45f);
+        const float3 p = ss0 + delta * t;
+        if (any(p.xy < 0.0f) || any(p.xy > 1.0f) || p.z <= 1e-6f || p.z >= 1.0f) {
+            break;
+        }
+        const int2 tapPx = clamp(int2(p.xy * float2(screenDims)), int2(0, 0), maxPx);
+        const float sampleRevZ = depthTex.Load(int3(tapPx, 0));
+        if (sampleRevZ <= p.z) {
+            continue;
+        }
+        const float rayZ = nearPlane / max(p.z, 1e-6f);
+        const float sampleZ = nearPlane / max(sampleRevZ, 1e-6f);
+        const float dz = rayZ - sampleZ;
+        const float stepBias = baseBias + 0.0020f * rayZ;
+        if (dz > stepBias && dz < thickness) {
+            const float distFade = 1.0f - smoothstep(isAreaLight ? 0.35f : 0.55f, 1.0f, t);
+            const float thickFade = 1.0f - smoothstep(thickness * 0.65f, thickness, dz);
+            const float occ = distFade * thickFade * (isAreaLight ? 0.88f : 0.90f);
+            contactVis = min(contactVis, 1.0f - occ);
+            if (contactVis <= 0.05f) {
+                break;
+            }
+        }
+    }
+    return saturate(contactVis);
+#endif
+}
+
 float3 EvaluateLocalLightWord(
     SceneConstants scene,
     StructuredBuffer<LocalLight> lights,
@@ -771,7 +953,9 @@ float3 EvaluateLocalLightWord(
     float3 worldPos,
     float3 viewDir,
     float ndotv,
-    float2 screenPx)
+    float2 screenPx,
+    uint contactDepthSrvIndex,
+    uint2 screenDims)
 {
     uint activeWord = myWord;
     uint areaWord = 0u;
@@ -803,7 +987,13 @@ float3 EvaluateLocalLightWord(
                 scene, light, delta, distSq, diffuseBaseInvPi, f0, f90, roughness, alpha,
                 energyCompensation, shadedNormal, geoNormal, viewDir, ndotv, unshadowed, sinTheta)) {
             const float lightBrightness = max(unshadowed.r, max(unshadowed.g, unshadowed.b)) * scene.preExposure;
-            const float shadow = EvaluateLocalShadow(scene, light, worldPos, geoNormal, sinTheta, screenPx, lightBrightness);
+            float shadow = EvaluateLocalShadow(scene, light, worldPos, geoNormal, sinTheta, screenPx, lightBrightness);
+            if (shadow > 0.02f && contactDepthSrvIndex != 0xFFFFFFFFu && lightBrightness > 0.025f &&
+                (light.typeAndFlags & LOCAL_LIGHT_FLAG_CAST_SHADOWS) != 0u) {
+                const float cs = EvaluateLocalContactShadow(
+                    scene, contactDepthSrvIndex, screenPx, screenDims, worldPos, geoNormal, light.position, false);
+                shadow = min(shadow, cs);
+            }
             sum += unshadowed * shadow;
         }
     }
@@ -820,7 +1010,13 @@ float3 EvaluateLocalLightWord(
                 scene, light, kDAreaDiffuse, f0, f90, alpha,
                 energyCompensation, shadedNormal, geoNormal, worldPos, viewDir, ndotv, unshadowed, sinTheta)) {
             const float lightBrightness = max(unshadowed.r, max(unshadowed.g, unshadowed.b)) * scene.preExposure;
-            const float shadow = EvaluateLocalShadow(scene, light, worldPos, geoNormal, sinTheta, screenPx, lightBrightness);
+            float shadow = EvaluateLocalShadow(scene, light, worldPos, geoNormal, sinTheta, screenPx, lightBrightness);
+            if (shadow > 0.02f && contactDepthSrvIndex != 0xFFFFFFFFu && lightBrightness > 0.025f &&
+                (light.typeAndFlags & LOCAL_LIGHT_FLAG_CAST_SHADOWS) != 0u) {
+                const float cs = EvaluateLocalContactShadow(
+                    scene, contactDepthSrvIndex, screenPx, screenDims, worldPos, geoNormal, light.position, true);
+                shadow = min(shadow, cs);
+            }
             sum += unshadowed * shadow;
         }
     }
@@ -840,7 +1036,9 @@ float3 EvaluateAllLocalLights(
     float3 viewDir,
     float ndotv,
     float2 dfg,
-    float2 screenPx)
+    float2 screenPx,
+    uint contactDepthSrvIndex = 0xFFFFFFFFu,
+    uint2 screenDims = uint2(0u, 0u))
 {
     if ((scene.localLightFlags & LOCAL_LIGHTS_SCENE_ENABLED) == 0u ||
         scene.localLightCount == 0u ||
@@ -902,7 +1100,7 @@ float3 EvaluateAllLocalLights(
         sum += EvaluateLocalLightWord(
             scene, lights, lightBounds, myWord, w << 5u,
             diffuseBaseInvPi, kDAreaDiffuse, f0, f90, roughness, alpha, energyCompensation,
-            shadedNormal, geoNormal, worldPos, viewDir, ndotv, screenPx);
+            shadedNormal, geoNormal, worldPos, viewDir, ndotv, screenPx, contactDepthSrvIndex, screenDims);
     }
     return sum;
 }

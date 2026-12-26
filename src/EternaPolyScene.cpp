@@ -974,7 +974,8 @@ bool EternaPolyScene::Initialize(
     Dx12Context& dx12,
     const std::filesystem::path& scenePath,
     const EternaPolySceneBuildOptions& options,
-    const LoadingProgressFn& onProgress) {
+    const LoadingProgressFn& onProgress,
+    MeshletScene::CpuSceneData* outCpuScene) {
     static_cast<void>(dx12.WaitForGpu());
     static_cast<void>(dx12.GetGpuUploader().Flush());
     Shutdown(dx12);
@@ -1057,6 +1058,10 @@ bool EternaPolyScene::Initialize(
     if (!dx12.GetGpuUploader().Submit()) {
         cleanupOnFailure();
         return false;
+    }
+
+    if (outCpuScene) {
+        *outCpuScene = std::move(cpuScene);
     }
 
     std::fprintf(

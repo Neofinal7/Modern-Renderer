@@ -71,6 +71,7 @@ public:
         uint32_t sceneCbvIndex) const;
 
     [[nodiscard]] uint32_t GetTransmittanceLutSrvIndex() const noexcept { return m_transmittanceSrvIndex; }
+    [[nodiscard]] uint32_t GetSkyViewLutSrvIndex() const noexcept { return m_skyViewLutSrvIndex; }
     [[nodiscard]] DirectX::XMFLOAT3 GetAtmosphereScales() const noexcept {
         return DirectX::XMFLOAT3{ m_rayleighScale, m_mieScale, m_ozoneScale };
     }

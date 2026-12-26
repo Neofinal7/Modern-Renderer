@@ -16,10 +16,10 @@ struct ScreenSpaceAoShadowParams {
     // VBAO settings
     bool enableAo = true;
     uint32_t aoResShift = 0u;        // 0 = Full-Res (default), 1 = Half-Res, 2 = Quarter-Res
-    float aoRadius = 1.25f;          // World-space radius (meters)
-    float aoIntensity = 1.35f;       // Power curve exponent (1.0 = linear)
-    float aoThickness = 0.45f;       // Assumed occluder thickness for bitmask arc (meters)
-    float aoFalloffStart = 0.45f;    // Fraction of radius where attenuation begins
+    float aoRadius = 1.65f;          // World-space radius (meters)
+    float aoIntensity = 1.45f;       // Power curve exponent (1.0 = linear)
+    float aoThickness = 0.70f;       // Base assumed occluder thickness for bitmask arc (meters)
+    float aoFalloffStart = 0.35f;    // Fraction of radius where attenuation begins
     float aoNormalBias = 0.015f;     // World-space offset along shaded normal
     uint32_t aoSliceCount = 4u;      // Slices per pixel
     uint32_t aoStepsPerSide = 6u;    // Steps per side per slice
@@ -30,8 +30,8 @@ struct ScreenSpaceAoShadowParams {
     bool enableContactShadows = true;
     uint32_t contactShadowMaxSteps = 32u;      // Clamped to [1, 64]
     float contactShadowMaxDistance = 1.75f;    // World-space ray length (meters)
-    float contactShadowMaxThickness = 0.25f;   // World-space thickness heuristic (meters)
-    float contactShadowDepthBias = 0.015f;     // Linear Z bias (meters)
+    float contactShadowMaxThickness = 0.40f;   // World-space thickness heuristic (meters)
+    float contactShadowDepthBias = 0.010f;     // Linear Z bias (meters)
     float contactShadowFadeStartRatio = 0.65f; // Fraction of maxSteps where distance fade starts
 
     // Frame & pyramid info

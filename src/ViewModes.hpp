@@ -24,6 +24,8 @@ enum class ViewMode : uint32_t {
     AmbientOcclusion,
     AmbientOcclusionRaw,
     ContactShadows,
+    RestirGi,
+    RestirReflections,
     Count
 };
 
@@ -48,6 +50,8 @@ enum class ViewMode : uint32_t {
     case static_cast<uint32_t>(ViewMode::AmbientOcclusion):        return "AO (VBAO / RTAO)";
     case static_cast<uint32_t>(ViewMode::AmbientOcclusionRaw):     return "AO (Raw)";
     case static_cast<uint32_t>(ViewMode::ContactShadows):          return "Contact Shadows";
+    case static_cast<uint32_t>(ViewMode::RestirGi):                return "ReSTIR GI";
+    case static_cast<uint32_t>(ViewMode::RestirReflections):       return "ReSTIR Reflections";
     default:                                              return "Unknown";
     }
 }
@@ -55,7 +59,9 @@ enum class ViewMode : uint32_t {
 // HDR view modes are tonemapped; the rest are display-referred debug views.
 [[nodiscard]] inline bool IsHdrViewMode(uint32_t mode) noexcept {
     return mode == static_cast<uint32_t>(ViewMode::Lit) ||
-        mode == static_cast<uint32_t>(ViewMode::LightingOnly);
+        mode == static_cast<uint32_t>(ViewMode::LightingOnly) ||
+        mode == static_cast<uint32_t>(ViewMode::RestirGi) ||
+        mode == static_cast<uint32_t>(ViewMode::RestirReflections);
 }
 
 [[nodiscard]] inline bool IsSkyVisibleInViewMode(uint32_t mode) noexcept {

@@ -219,7 +219,8 @@ void SkyViewLutCS(uint3 dtid : SV_DispatchThreadID) {
         const float3 groundAlbedo = float3(0.10f, 0.095f, 0.09f);
         const float sunHeightFactor = saturate(sunMu * 2.0f + 0.12f);
         const float3 groundDirectNits = (groundAlbedo / PI) * (sunIlluminanceToa * groundSunT * max(sunMu, 0.0f));
-        const float3 groundSkyFillNits = groundAlbedo * (float3(3000.0f, 3800.0f, 4800.0f) * sunHeightFactor);
+        const float groundSunScale = max(scene.sun.sunIlluminanceLux, 0.0f) * (1.0f / 120000.0f);
+        const float3 groundSkyFillNits = groundAlbedo * (float3(3000.0f, 3800.0f, 4800.0f) * sunHeightFactor * groundSunScale);
         baseInScatter += (groundDirectNits + groundSkyFillNits) * viewTransmittance;
     }
 

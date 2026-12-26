@@ -147,8 +147,10 @@ DxrAoShadows::~DxrAoShadows() {
     m_contactShadowPso.Reset();
     m_rtaoTracePso.Reset();
     m_rtaoDenoisePso.Reset();
-    m_blasVertexBuffers.clear();
-    m_blasIndexBuffers.clear();
+    m_mergedPositionsBuffer.allocation.Reset();
+    m_mergedIndicesBuffer.allocation.Reset();
+    m_blasMetaBuffer.allocation.Reset();
+    m_instanceMetaBuffer.allocation.Reset();
     m_blasBuffers.clear();
     m_tlasBuffer.allocation.Reset();
     m_instanceDescBuffer.allocation.Reset();
@@ -436,15 +438,24 @@ void DxrAoShadows::ReleaseScreenResources(Dx12Context& dx12) {
 }
 
 void DxrAoShadows::ReleaseAccelerationStructures(Dx12Context& dx12) {
-    if (m_tlasSrvIndex != UINT32_MAX) {
-        dx12.FreeBindlessSlot(m_tlasSrvIndex);
-        m_tlasSrvIndex = UINT32_MAX;
-    }
+    auto freeSlot = [&dx12](uint32_t& slot) {
+        if (slot != UINT32_MAX) {
+            dx12.FreeBindlessSlot(slot);
+            slot = UINT32_MAX;
+        }
+    };
+    freeSlot(m_tlasSrvIndex);
+    freeSlot(m_mergedPositionsSrvIndex);
+    freeSlot(m_mergedIndicesSrvIndex);
+    freeSlot(m_blasMetaSrvIndex);
+    freeSlot(m_instanceMetaSrvIndex);
     m_tlasBuffer.allocation.Reset();
     m_instanceDescBuffer.allocation.Reset();
     m_blasBuffers.clear();
-    m_blasVertexBuffers.clear();
-    m_blasIndexBuffers.clear();
+    m_mergedPositionsBuffer.allocation.Reset();
+    m_mergedIndicesBuffer.allocation.Reset();
+    m_blasMetaBuffer.allocation.Reset();
+    m_instanceMetaBuffer.allocation.Reset();
     m_hasAccelerationStructures = false;
 }
 
@@ -521,8 +532,10 @@ bool DxrAoShadows::BuildAccelerationStructures(
                 world._43 += oz;
                 instances.push_back(DxrTlasInstance{
                     .blasIndex = inst.primitiveIndex,
+                    .materialIndex = inst.materialIndex,
                     .worldMatrix = world,
                     .instanceMask = 0xFFu,
+                    .flipWinding = inst.flipWinding,
                 });
             }
         }
@@ -561,56 +574,83 @@ bool DxrAoShadows::BuildAccelerationStructures(
     std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geomDescs(geometries.size());
     std::vector<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS> blasInputs(geometries.size());
     std::vector<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO> blasPrebuilds(geometries.size());
-
-    m_blasVertexBuffers.resize(geometries.size());
-    m_blasIndexBuffers.resize(geometries.size());
     m_blasBuffers.resize(geometries.size());
 
-    uint64_t maxScratchBytes = 0u;
+    // Merge all BLAS vertex positions and indices into single contiguous buffers (shared by BLAS build & inline DXR hit shading).
+    std::vector<DirectX::XMFLOAT3> allPositions;
+    std::vector<uint32_t> allIndices;
+    std::vector<DxrBlasMeta> blasMeta(geometries.size());
+    size_t totalVerts = 0;
+    size_t totalIndices = 0;
+    for (const auto& g : geometries) {
+        totalVerts += g.positions.size();
+        totalIndices += g.indices.size();
+    }
+    if (totalVerts == 0 || totalIndices == 0) {
+        ReleaseAccelerationStructures(dx12);
+        return true;
+    }
+    allPositions.reserve(totalVerts);
+    allIndices.reserve(totalIndices);
+    for (size_t i = 0; i < geometries.size(); ++i) {
+        blasMeta[i].vertexOffset = static_cast<uint32_t>(allPositions.size());
+        blasMeta[i].indexOffset = static_cast<uint32_t>(allIndices.size());
+        allPositions.insert(allPositions.end(), geometries[i].positions.begin(), geometries[i].positions.end());
+        allIndices.insert(allIndices.end(), geometries[i].indices.begin(), geometries[i].indices.end());
+    }
+
+    const uint64_t allVbBytes = allPositions.size() * sizeof(DirectX::XMFLOAT3);
+    const uint64_t allIbBytes = allIndices.size() * sizeof(uint32_t);
+    const uint64_t blasMetaBytes = blasMeta.size() * sizeof(DxrBlasMeta);
+
+    GpuBuffer vbUpload, ibUpload, blasMetaUpload;
+    if (!CreateUploadBuffer(dx12, allVbBytes, allPositions.data(), L"DXR Merged VB Upload", vbUpload) ||
+        !CreateUploadBuffer(dx12, allIbBytes, allIndices.data(), L"DXR Merged IB Upload", ibUpload) ||
+        !CreateUploadBuffer(dx12, blasMetaBytes, blasMeta.data(), L"DXR BLAS Meta Upload", blasMetaUpload) ||
+        !CreateDefaultBuffer(dx12, allVbBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_BARRIER_LAYOUT_UNDEFINED, L"DXR Merged VB", m_mergedPositionsBuffer) ||
+        !CreateDefaultBuffer(dx12, allIbBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_BARRIER_LAYOUT_UNDEFINED, L"DXR Merged IB", m_mergedIndicesBuffer) ||
+        !CreateDefaultBuffer(dx12, blasMetaBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_BARRIER_LAYOUT_UNDEFINED, L"DXR BLAS Meta", m_blasMetaBuffer)) {
+        ReleaseAccelerationStructures(dx12);
+        return false;
+    }
+
+    cmdList->CopyBufferRegion(m_mergedPositionsBuffer.allocation->GetResource(), 0, vbUpload.allocation->GetResource(), 0, allVbBytes);
+    cmdList->CopyBufferRegion(m_mergedIndicesBuffer.allocation->GetResource(), 0, ibUpload.allocation->GetResource(), 0, allIbBytes);
+    cmdList->CopyBufferRegion(m_blasMetaBuffer.allocation->GetResource(), 0, blasMetaUpload.allocation->GetResource(), 0, blasMetaBytes);
+    uploadKeepAlive.push_back(std::move(vbUpload));
+    uploadKeepAlive.push_back(std::move(ibUpload));
+    uploadKeepAlive.push_back(std::move(blasMetaUpload));
+
     std::vector<D3D12_BUFFER_BARRIER> copyToAsBarriers;
-    copyToAsBarriers.reserve(geometries.size() * 2u + 1u);
+    copyToAsBarriers.reserve(5u);
+    copyToAsBarriers.push_back(CD3DX12_BUFFER_BARRIER(
+        D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        m_mergedPositionsBuffer.allocation->GetResource()));
+    copyToAsBarriers.push_back(CD3DX12_BUFFER_BARRIER(
+        D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        m_mergedIndicesBuffer.allocation->GetResource()));
+    copyToAsBarriers.push_back(CD3DX12_BUFFER_BARRIER(
+        D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        m_blasMetaBuffer.allocation->GetResource()));
+
+    const D3D12_GPU_VIRTUAL_ADDRESS mergedVbVa = m_mergedPositionsBuffer.allocation->GetResource()->GetGPUVirtualAddress();
+    const D3D12_GPU_VIRTUAL_ADDRESS mergedIbVa = m_mergedIndicesBuffer.allocation->GetResource()->GetGPUVirtualAddress();
+    uint64_t maxScratchBytes = 0u;
 
     for (size_t i = 0; i < geometries.size(); ++i) {
         const auto& g = geometries[i];
         if (g.positions.empty() || g.indices.empty()) {
             continue;
         }
-
-        const uint64_t vbBytes = g.positions.size() * sizeof(DirectX::XMFLOAT3);
-        const uint64_t ibBytes = g.indices.size() * sizeof(uint32_t);
-
-        GpuBuffer vbUpload;
-        GpuBuffer ibUpload;
-        if (!CreateUploadBuffer(dx12, vbBytes, g.positions.data(), L"DXR BLAS VB Upload", vbUpload) ||
-            !CreateUploadBuffer(dx12, ibBytes, g.indices.data(), L"DXR BLAS IB Upload", ibUpload)) {
-            ReleaseAccelerationStructures(dx12);
-            return false;
-        }
-
-        if (!CreateDefaultBuffer(dx12, vbBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_BARRIER_LAYOUT_UNDEFINED, L"DXR BLAS VB", m_blasVertexBuffers[i]) ||
-            !CreateDefaultBuffer(dx12, ibBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_BARRIER_LAYOUT_UNDEFINED, L"DXR BLAS IB", m_blasIndexBuffers[i])) {
-            ReleaseAccelerationStructures(dx12);
-            return false;
-        }
-
-        cmdList->CopyBufferRegion(m_blasVertexBuffers[i].allocation->GetResource(), 0, vbUpload.allocation->GetResource(), 0, vbBytes);
-        cmdList->CopyBufferRegion(m_blasIndexBuffers[i].allocation->GetResource(), 0, ibUpload.allocation->GetResource(), 0, ibBytes);
-
-        copyToAsBarriers.push_back(CD3DX12_BUFFER_BARRIER(
-            D3D12_BARRIER_SYNC_COPY,
-            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-            D3D12_BARRIER_ACCESS_COPY_DEST,
-            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-            m_blasVertexBuffers[i].allocation->GetResource()));
-        copyToAsBarriers.push_back(CD3DX12_BUFFER_BARRIER(
-            D3D12_BARRIER_SYNC_COPY,
-            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-            D3D12_BARRIER_ACCESS_COPY_DEST,
-            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-            m_blasIndexBuffers[i].allocation->GetResource()));
-
-        uploadKeepAlive.push_back(std::move(vbUpload));
-        uploadKeepAlive.push_back(std::move(ibUpload));
 
         D3D12_RAYTRACING_GEOMETRY_DESC& gd = geomDescs[i];
         gd.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
@@ -620,8 +660,8 @@ bool DxrAoShadows::BuildAccelerationStructures(
         gd.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
         gd.Triangles.IndexCount = static_cast<UINT>(g.indices.size());
         gd.Triangles.VertexCount = static_cast<UINT>(g.positions.size());
-        gd.Triangles.IndexBuffer = m_blasIndexBuffers[i].allocation->GetResource()->GetGPUVirtualAddress();
-        gd.Triangles.VertexBuffer.StartAddress = m_blasVertexBuffers[i].allocation->GetResource()->GetGPUVirtualAddress();
+        gd.Triangles.IndexBuffer = mergedIbVa + static_cast<uint64_t>(blasMeta[i].indexOffset) * sizeof(uint32_t);
+        gd.Triangles.VertexBuffer.StartAddress = mergedVbVa + static_cast<uint64_t>(blasMeta[i].vertexOffset) * sizeof(DirectX::XMFLOAT3);
         gd.Triangles.VertexBuffer.StrideInBytes = sizeof(DirectX::XMFLOAT3);
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& bi = blasInputs[i];
@@ -647,22 +687,31 @@ bool DxrAoShadows::BuildAccelerationStructures(
         }
     }
 
-    // Build TLAS instance descriptor array
+    // Build TLAS instance descriptor array + matching DxrInstanceMeta array
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> rtInstances;
+    std::vector<DxrInstanceMeta> instanceMeta;
     rtInstances.reserve(instances.size());
+    instanceMeta.reserve(instances.size());
     for (size_t i = 0; i < instances.size(); ++i) {
         const auto& src = instances[i];
         if (src.blasIndex >= m_blasBuffers.size() || !m_blasBuffers[src.blasIndex].allocation) {
             continue;
         }
+        const uint32_t rtIdx = static_cast<uint32_t>(rtInstances.size());
         D3D12_RAYTRACING_INSTANCE_DESC dst{};
         WriteInstanceTransform3x4(src.worldMatrix, dst.Transform);
-        dst.InstanceID = static_cast<UINT>(i & 0xFFFFFFu);
+        dst.InstanceID = rtIdx & 0xFFFFFFu;
         dst.InstanceMask = src.instanceMask;
         dst.InstanceContributionToHitGroupIndex = 0;
         dst.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
         dst.AccelerationStructure = m_blasBuffers[src.blasIndex].allocation->GetResource()->GetGPUVirtualAddress();
         rtInstances.push_back(dst);
+        instanceMeta.push_back(DxrInstanceMeta{
+            .blasIndex = src.blasIndex,
+            .materialIndex = src.materialIndex,
+            .flags = src.flipWinding ? 1u : 0u,
+            .pad = 0u,
+        });
     }
 
     if (rtInstances.empty()) {
@@ -671,20 +720,31 @@ bool DxrAoShadows::BuildAccelerationStructures(
     }
 
     const uint64_t instBytes = rtInstances.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
-    GpuBuffer instUpload;
+    const uint64_t instMetaBytes = instanceMeta.size() * sizeof(DxrInstanceMeta);
+    GpuBuffer instUpload, instMetaUpload;
     if (!CreateUploadBuffer(dx12, instBytes, rtInstances.data(), L"DXR Instance Desc Upload", instUpload) ||
-        !CreateDefaultBuffer(dx12, instBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_BARRIER_LAYOUT_UNDEFINED, L"DXR Instance Descs", m_instanceDescBuffer)) {
+        !CreateDefaultBuffer(dx12, instBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_BARRIER_LAYOUT_UNDEFINED, L"DXR Instance Descs", m_instanceDescBuffer) ||
+        !CreateUploadBuffer(dx12, instMetaBytes, instanceMeta.data(), L"DXR Instance Meta Upload", instMetaUpload) ||
+        !CreateDefaultBuffer(dx12, instMetaBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_BARRIER_LAYOUT_UNDEFINED, L"DXR Instance Meta", m_instanceMetaBuffer)) {
         ReleaseAccelerationStructures(dx12);
         return false;
     }
     cmdList->CopyBufferRegion(m_instanceDescBuffer.allocation->GetResource(), 0, instUpload.allocation->GetResource(), 0, instBytes);
+    cmdList->CopyBufferRegion(m_instanceMetaBuffer.allocation->GetResource(), 0, instMetaUpload.allocation->GetResource(), 0, instMetaBytes);
     copyToAsBarriers.push_back(CD3DX12_BUFFER_BARRIER(
         D3D12_BARRIER_SYNC_COPY,
         D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
         D3D12_BARRIER_ACCESS_COPY_DEST,
         D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
         m_instanceDescBuffer.allocation->GetResource()));
+    copyToAsBarriers.push_back(CD3DX12_BUFFER_BARRIER(
+        D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        m_instanceMetaBuffer.allocation->GetResource()));
     uploadKeepAlive.push_back(std::move(instUpload));
+    uploadKeepAlive.push_back(std::move(instMetaUpload));
 
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasInputs{};
     tlasInputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
@@ -793,9 +853,17 @@ bool DxrAoShadows::BuildAccelerationStructures(
         return false;
     }
 
-    // Place TLAS SRV in global bindless ResourceDescriptorHeap
+    // Place TLAS + hit-metadata SRVs in global bindless ResourceDescriptorHeap
     m_tlasSrvIndex = dx12.AllocateBindlessSlot();
-    if (m_tlasSrvIndex == Dx12Context::kInvalidDescriptorIndex) {
+    m_mergedPositionsSrvIndex = dx12.AllocateBindlessSlot();
+    m_mergedIndicesSrvIndex = dx12.AllocateBindlessSlot();
+    m_blasMetaSrvIndex = dx12.AllocateBindlessSlot();
+    m_instanceMetaSrvIndex = dx12.AllocateBindlessSlot();
+    if (m_tlasSrvIndex == Dx12Context::kInvalidDescriptorIndex ||
+        m_mergedPositionsSrvIndex == Dx12Context::kInvalidDescriptorIndex ||
+        m_mergedIndicesSrvIndex == Dx12Context::kInvalidDescriptorIndex ||
+        m_blasMetaSrvIndex == Dx12Context::kInvalidDescriptorIndex ||
+        m_instanceMetaSrvIndex == Dx12Context::kInvalidDescriptorIndex) {
         ReleaseAccelerationStructures(dx12);
         return false;
     }
@@ -806,6 +874,20 @@ bool DxrAoShadows::BuildAccelerationStructures(
     tlasSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     tlasSrv.RaytracingAccelerationStructure.Location = m_tlasBuffer.allocation->GetResource()->GetGPUVirtualAddress();
     device->CreateShaderResourceView(nullptr, &tlasSrv, dx12.GetBindlessCpuHandle(m_tlasSrvIndex));
+
+    auto createStructuredSrv = [&](ID3D12Resource* res, uint32_t count, uint32_t stride, uint32_t slot) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = DXGI_FORMAT_UNKNOWN;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Buffer.NumElements = count;
+        srv.Buffer.StructureByteStride = stride;
+        device->CreateShaderResourceView(res, &srv, dx12.GetBindlessCpuHandle(slot));
+    };
+    createStructuredSrv(m_mergedPositionsBuffer.allocation->GetResource(), static_cast<uint32_t>(allPositions.size()), sizeof(DirectX::XMFLOAT3), m_mergedPositionsSrvIndex);
+    createStructuredSrv(m_mergedIndicesBuffer.allocation->GetResource(), static_cast<uint32_t>(allIndices.size()), sizeof(uint32_t), m_mergedIndicesSrvIndex);
+    createStructuredSrv(m_blasMetaBuffer.allocation->GetResource(), static_cast<uint32_t>(blasMeta.size()), sizeof(DxrBlasMeta), m_blasMetaSrvIndex);
+    createStructuredSrv(m_instanceMetaBuffer.allocation->GetResource(), static_cast<uint32_t>(instanceMeta.size()), sizeof(DxrInstanceMeta), m_instanceMetaSrvIndex);
 
     m_hasAccelerationStructures = true;
     return true;

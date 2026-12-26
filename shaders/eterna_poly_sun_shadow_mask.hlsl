@@ -36,6 +36,10 @@ void SunShadowMaskCS(uint3 dtid : SV_DispatchThreadID) {
     }
 
     const uint2 px = dtid.xy;
+    ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
+    if (scene.sun.sunIlluminanceLux <= 0.0f) {
+        return;
+    }
     Texture2D<float> depthTex = ResourceDescriptorHeap[depthSrvIndex];
     const float depth = depthTex.Load(int3(int2(px), 0));
     if (WaveActiveAllTrue(depth <= 0.0f) || depth <= 0.0f) {
@@ -48,7 +52,6 @@ void SunShadowMaskCS(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
-    ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
     Texture2D<uint2> gbufC = ResourceDescriptorHeap[gbufCSrvIndex];
     RWTexture2D<float> outMask = ResourceDescriptorHeap[sunShadowUavIndex];
 

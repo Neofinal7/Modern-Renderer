@@ -81,12 +81,17 @@ struct AppState {
     float taaVarianceGamma = 1.50f;
     bool enableAo = true;
     uint32_t aoResShift = 0u; // 0 = Full, 1 = Half, 2 = Quarter
-    float aoRadius = 1.25f;
-    float aoIntensity = 1.35f;
-    float aoThickness = 0.45f;
+    float aoRadius = 1.65f;
+    float aoIntensity = 1.45f;
+    float aoThickness = 0.70f;
     bool enableContactShadows = true;
     float contactShadowDistance = 1.75f;
-    float contactShadowThickness = 0.25f;
+    float contactShadowThickness = 0.40f;
+    bool enableRestirGi = true;
+    bool enableRestirReflections = true;
+    uint32_t restirResShift = 1u; // 1 = Half-Res (default, fast on GTX 1660 Super), 0 = Full-Res
+    float restirGiIntensity = 1.0f;
+    float restirReflIntensity = 1.0f;
     HdrPostProcessSettings hdrSettings{};
     float smoothedFps = 60.0f;
     float smoothedCpuMs = 16.6f;
@@ -140,12 +145,12 @@ struct CliOptions {
     bool explicitAutoExposureCli = false;
     uint32_t proceduralSubdivisions = 6u;
     uint32_t stressGridSize = 1u;
+    std::wstring cornellBoxVariant;
     std::filesystem::path scenePath;
 };
 
-std::filesystem::path ResolveDefaultScenePath() {
+std::filesystem::path ResolveRelativeScenePath(const std::filesystem::path& relPath) {
     std::error_code ec;
-    const std::filesystem::path relPath = std::filesystem::path(L"niagara_bistro") / L"bistro.gltf";
     if (std::filesystem::exists(relPath, ec)) {
         return relPath;
     }
@@ -177,6 +182,30 @@ std::filesystem::path ResolveDefaultScenePath() {
     }
 
     return {};
+}
+
+std::filesystem::path ResolveDefaultScenePath() {
+    return ResolveRelativeScenePath(std::filesystem::path(L"niagara_bistro") / L"bistro.gltf");
+}
+
+bool IsValidCornellBoxVariant(std::wstring_view v) noexcept {
+    constexpr std::wstring_view kVariants[] = {
+        L"original",
+        L"sphere",
+        L"mirror",
+        L"glossy",
+        L"glossy_floor",
+        L"empty_co",
+        L"empty_rg",
+        L"empty_white",
+        L"water",
+    };
+    for (std::wstring_view candidate : kVariants) {
+        if (v == candidate) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void UpdateKeyInput(AppState& app, WPARAM key, bool isDown) noexcept {
@@ -481,6 +510,31 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 break;
             case OverlayButtonId::ContactShadowThickUp:
                 app->contactShadowThickness = std::min(1.5f, app->contactShadowThickness + 0.03f);
+                break;
+            case OverlayButtonId::RestirGiToggle:
+                app->enableRestirGi = !app->enableRestirGi;
+                std::fprintf(stderr, "[RESTIR] GI: %s\n", app->enableRestirGi ? "On" : "Off");
+                break;
+            case OverlayButtonId::RestirReflToggle:
+                app->enableRestirReflections = !app->enableRestirReflections;
+                std::fprintf(stderr, "[RESTIR] Reflections: %s\n", app->enableRestirReflections ? "On" : "Off");
+                break;
+            case OverlayButtonId::RestirResToggle:
+                app->restirResShift = (app->restirResShift + 1u) % 3u;
+                std::fprintf(stderr, "[RESTIR] Resolution: %s\n",
+                    (app->restirResShift == 0u) ? "Full" : (app->restirResShift == 1u ? "Half" : "Quarter"));
+                break;
+            case OverlayButtonId::RestirGiIntensityDown:
+                app->restirGiIntensity = std::max(0.10f, app->restirGiIntensity - 0.15f);
+                break;
+            case OverlayButtonId::RestirGiIntensityUp:
+                app->restirGiIntensity = std::min(3.0f, app->restirGiIntensity + 0.15f);
+                break;
+            case OverlayButtonId::RestirReflIntensityDown:
+                app->restirReflIntensity = std::max(0.10f, app->restirReflIntensity - 0.15f);
+                break;
+            case OverlayButtonId::RestirReflIntensityUp:
+                app->restirReflIntensity = std::min(3.0f, app->restirReflIntensity + 0.15f);
                 break;
             case OverlayButtonId::HudDensityCycle:
                 app->dx12.GetDebugOverlay().CycleDensity();
@@ -1162,6 +1216,29 @@ bool ParseCliArgs(CliOptions& outOptions) {
                 ok = false;
                 break;
             }
+        } else if (arg == L"--cornell-box") {
+            std::wstring variant = L"original";
+            if (i + 1 < argc && !std::wstring_view(argv[i + 1]).starts_with(L"--")) {
+                variant = argv[++i];
+            }
+            if (!IsValidCornellBoxVariant(variant)) {
+                std::fprintf(
+                    stderr,
+                    "[CLI ERROR] Invalid Cornell Box variant. Valid: original|sphere|mirror|glossy|glossy_floor|empty_co|empty_rg|empty_white|water.\n");
+                ok = false;
+                break;
+            }
+            outOptions.cornellBoxVariant = std::move(variant);
+        } else if (arg.starts_with(L"--cornell-box=")) {
+            const std::wstring_view variantView = arg.substr(14);
+            if (!IsValidCornellBoxVariant(variantView)) {
+                std::fprintf(
+                    stderr,
+                    "[CLI ERROR] Invalid Cornell Box variant. Valid: original|sphere|mirror|glossy|glossy_floor|empty_co|empty_rg|empty_white|water.\n");
+                ok = false;
+                break;
+            }
+            outOptions.cornellBoxVariant = variantView;
         } else if (arg == L"--scene") {
             if (i + 1 >= argc || argv[i + 1][0] == L'\0') {
                 std::fprintf(stderr, "[CLI ERROR] Missing path after --scene.\n");
@@ -1217,8 +1294,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     if (!ParseCliArgs(cli)) {
         return 1;
     }
+    const bool skipStartupDialog = (cli.maxFrames > 0) || cli.headless;
+
     if (cli.forceProcedural) {
         cli.scenePath.clear();
+    } else if (!cli.cornellBoxVariant.empty()) {
+        const std::filesystem::path relPath = std::filesystem::path(L"cornell_box") / (cli.cornellBoxVariant + L".gltf");
+        cli.scenePath = ResolveRelativeScenePath(relPath);
+        if (cli.scenePath.empty()) {
+            ReportStartupError(
+                L"Failed to locate requested Cornell Box glTF scene.",
+                "Failed to locate requested Cornell Box glTF scene under cornell_box/.",
+                skipStartupDialog);
+            return 1;
+        }
     } else if (cli.scenePath.empty()) {
         cli.scenePath = ResolveDefaultScenePath();
     }
@@ -1244,8 +1333,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         .lpszClassName = kWindowClassName,
         .hIconSm = nullptr,
     };
-
-    const bool skipStartupDialog = (cli.maxFrames > 0) || cli.headless;
 
     if (!RegisterClassExW(&wc)) {
         ReportStartupError(
@@ -1493,8 +1580,32 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         app.dx12.GetDebugOverlay().SetPanelAlpha(cli.hudAlpha);
     }
 
+    const bool isCornellBox = !cli.cornellBoxVariant.empty() ||
+        (!cli.forceProcedural && cli.scenePath.parent_path().filename() == L"cornell_box");
+    if (isCornellBox) {
+        // Pure interior Cornell Box lighting: disable the outdoor sun/sky so only the
+        // ceiling area light illuminates the room and drives red/green GI bounce & reflections.
+        app.sunSettings.illuminanceLux = 0.0f;
+    }
+
     if (cli.hasCamPos && cli.hasCamTarget) {
         app.camera.LookAt(cli.camPos, cli.camTarget);
+    } else if (isCornellBox) {
+        // Frame straight into the open front of the 2.5x-scaled Cornell Box (LH coords: open front is Z = -2.48).
+        const bool isShortBoxVariant =
+            cli.cornellBoxVariant == L"sphere" ||
+            cli.cornellBoxVariant == L"glossy" ||
+            cli.cornellBoxVariant == L"glossy_floor" ||
+            cli.cornellBoxVariant == L"water" ||
+            cli.scenePath.filename() == L"sphere.gltf" ||
+            cli.scenePath.filename() == L"glossy.gltf" ||
+            cli.scenePath.filename() == L"glossy_floor.gltf" ||
+            cli.scenePath.filename() == L"water.gltf";
+        const float centerY = isShortBoxVariant ? 1.99f : 2.49f;
+        const float camZ = isShortBoxVariant ? -6.30f : -7.25f;
+        app.camera.LookAt(
+            DirectX::XMFLOAT3{ -0.025f, centerY, camZ },
+            DirectX::XMFLOAT3{ -0.025f, centerY, 0.0f });
     } else if (!cli.forceProcedural && cli.scenePath.filename() == L"bistro.gltf") {
         // Default Bistro view: matches the iconic Le Petit Coin street perspective
         // (cafe doorway, blue Vespa, MENU board, streetlamp, archway, brick wall & hedge).
@@ -1599,6 +1710,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             .enableContactShadows = app.enableContactShadows,
             .contactShadowDistance = app.contactShadowDistance,
             .contactShadowThickness = app.contactShadowThickness,
+            .enableRestirGi = app.enableRestirGi,
+            .enableRestirReflections = app.enableRestirReflections,
+            .restirResShift = app.restirResShift,
+            .restirGiIntensity = app.restirGiIntensity,
+            .restirReflIntensity = app.restirReflIntensity,
             .cpuFrameMs = app.smoothedCpuMs,
             .fps = app.smoothedFps,
             .cameraMoveSpeed = app.camera.GetMoveSpeed(),

@@ -1010,6 +1010,12 @@ bool Dx12Context::RenderFrame(
         uiData.enableContactShadows = debugOptions.enableContactShadows;
         uiData.contactShadowDistance = debugOptions.contactShadowDistance;
         uiData.contactShadowThickness = debugOptions.contactShadowThickness;
+        uiData.enableRestirGi = debugOptions.enableRestirGi;
+        uiData.enableRestirReflections = debugOptions.enableRestirReflections;
+        uiData.restirResShift = debugOptions.restirResShift;
+        uiData.restirGiIntensity = debugOptions.restirGiIntensity;
+        uiData.restirReflIntensity = debugOptions.restirReflIntensity;
+        uiData.dxrPathActive = isEternaPoly && m_eternaPolyPipeline.IsDxrActive();
         uiData.cameraAperture = cameraExposure.aperture;
         uiData.cameraShutterSpeed = cameraExposure.shutterSpeed;
         uiData.cameraIso = cameraExposure.iso;
@@ -1044,6 +1050,8 @@ bool Dx12Context::RenderFrame(
             uiData.vbaoMainMs = timings.vbaoMainMs;
             uiData.vbaoDenoiseMs = timings.vbaoDenoiseMs;
             uiData.contactShadowsMs = timings.contactShadowsMs;
+            uiData.restirGiMs = timings.restirGiMs;
+            uiData.restirReflMs = timings.restirReflMs;
             uiData.deferredLightMs = timings.deferredLightMs;
             uiData.visShadeMs = timings.visShadeMs;
             uiData.skyMs = timings.skyMs;
@@ -1130,6 +1138,12 @@ bool Dx12Context::RenderFrame(
         lightingBindings.localLights,
         useTaa ? &jitteredViewProj : nullptr);
 
+    if (isEternaPoly) {
+        if (!m_eternaPolyPipeline.SetRestirResolutionShift(*this, debugOptions.restirResShift)) {
+            return false;
+        }
+    }
+
     HRESULT hr = frame.commandAllocator->Reset();
     if (FAILED(hr)) {
         LogHrError("CommandAllocator::Reset", hr);
@@ -1191,6 +1205,8 @@ bool Dx12Context::RenderFrame(
         // EternaPoly 2-phase HZB CLOD culling + hybrid HW/SW Visibility raster + wave-scalarized PBR shading.
         static uint32_t s_aoFrameIndex = 0u;
         const EternaPolyAoShadowContext aoSettings{
+            .skyViewLutSrvIndex = m_sunAtmosphere.GetSkyViewLutSrvIndex(),
+            .preExposure = cameraExposure.GetPreExposure(),
             .enableAo = debugOptions.enableAo,
             .aoResShift = debugOptions.aoResShift,
             .aoRadius = debugOptions.aoRadius,
@@ -1199,6 +1215,13 @@ bool Dx12Context::RenderFrame(
             .enableContactShadows = debugOptions.enableContactShadows,
             .contactShadowDistance = debugOptions.contactShadowDistance,
             .contactShadowThickness = debugOptions.contactShadowThickness,
+            .enableRestirGi = debugOptions.enableRestirGi,
+            .enableRestirReflections = debugOptions.enableRestirReflections,
+            .restirResShift = debugOptions.restirResShift,
+            .restirGiIntensity = debugOptions.restirGiIntensity,
+            .restirReflIntensity = debugOptions.restirReflIntensity,
+            .jitterPixelsX = useTaa ? jitterPixels.x : 0.0f,
+            .jitterPixelsY = useTaa ? jitterPixels.y : 0.0f,
         };
         m_eternaPolyPipeline.RenderVisibilityAndShade(
             m_commandList.Get(),
@@ -1213,7 +1236,9 @@ bool Dx12Context::RenderFrame(
             s_aoFrameIndex++,
             m_samplerManager.GetDefaultPointClampIndex(),
             m_samplerManager.GetDefaultLinearClampIndex(),
-            sunSettings.ComputeDirection(),
+            (sunSettings.illuminanceLux > 0.0f)
+                ? sunSettings.ComputeDirection()
+                : DirectX::XMFLOAT3{ 0.0f, 0.0f, 0.0f },
             &aoSettings);
 
         m_hdrPipeline.BindHdrRtv(m_commandList.Get(), dsvHandle, false);
@@ -1252,13 +1277,29 @@ bool Dx12Context::RenderFrame(
     m_gpuProfiler.Timestamp(m_commandList.Get(), GpuProfiler::SlotAfterSky);
 
     if (isEternaPoly) {
-        m_eternaPolyPipeline.RenderAlphaBlend(
-            m_commandList.Get(),
-            m_universalRootSignature.Get(),
-            m_depthBuffer,
-            m_hdrPipeline,
-            sceneCbvIndex,
-            eternaPolyOptions);
+        const bool isDeferredOnlyDebugView =
+            sceneViewMode == static_cast<uint32_t>(ViewMode::AmbientOcclusion) ||
+            sceneViewMode == static_cast<uint32_t>(ViewMode::AmbientOcclusionRaw) ||
+            sceneViewMode == static_cast<uint32_t>(ViewMode::ContactShadows) ||
+            sceneViewMode == static_cast<uint32_t>(ViewMode::RestirGi) ||
+            sceneViewMode == static_cast<uint32_t>(ViewMode::RestirReflections);
+        if (!isDeferredOnlyDebugView) {
+            m_eternaPolyPipeline.RenderAlphaBlend(
+                m_commandList.Get(),
+                m_universalRootSignature.Get(),
+                m_depthBuffer,
+                m_hdrPipeline,
+                sceneCbvIndex,
+                eternaPolyOptions);
+        }
+        if (sceneViewMode == 0u && (debugOptions.enableRestirGi || debugOptions.enableRestirReflections)) {
+            m_eternaPolyPipeline.CapturePrevFrameRadiance(
+                m_commandList.Get(),
+                m_universalRootSignature.Get(),
+                m_hdrPipeline,
+                useTaa ? jitteredViewProj : unjitteredViewProj,
+                cameraExposure.GetPreExposure());
+        }
     } else {
         m_meshletScene.RenderAlphaBlend(
             m_commandList.Get(),
@@ -1271,13 +1312,22 @@ bool Dx12Context::RenderFrame(
     static bool s_prevEnableAo = true;
     static uint32_t s_prevAoResShift = 0u;
     static bool s_prevEnableCs = true;
+    static bool s_prevEnableGi = true;
+    static bool s_prevEnableRefl = true;
+    static uint32_t s_prevRestirResShift = 1u;
     if (debugOptions.enableAo != s_prevEnableAo ||
         debugOptions.aoResShift != s_prevAoResShift ||
-        debugOptions.enableContactShadows != s_prevEnableCs) {
+        debugOptions.enableContactShadows != s_prevEnableCs ||
+        debugOptions.enableRestirGi != s_prevEnableGi ||
+        debugOptions.enableRestirReflections != s_prevEnableRefl ||
+        debugOptions.restirResShift != s_prevRestirResShift) {
         m_temporalAA.ResetHistory();
         s_prevEnableAo = debugOptions.enableAo;
         s_prevAoResShift = debugOptions.aoResShift;
         s_prevEnableCs = debugOptions.enableContactShadows;
+        s_prevEnableGi = debugOptions.enableRestirGi;
+        s_prevEnableRefl = debugOptions.enableRestirReflections;
+        s_prevRestirResShift = debugOptions.restirResShift;
     }
 
     if (useTaa) {

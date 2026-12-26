@@ -70,6 +70,10 @@ void DxrContactShadowCS(uint3 dtid : SV_DispatchThreadID) {
     const float3 geoNormal = UnpackOctNormal32(gc.y);
 
     ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[sceneCbvIndex];
+    if (scene.sun.sunIlluminanceLux <= 0.0f) {
+        outMask[px] = 1.0f;
+        return;
+    }
     const float3 sunDir = normalize(scene.sun.sunDirection);
 
     // Early-out: back-facing relative to sun

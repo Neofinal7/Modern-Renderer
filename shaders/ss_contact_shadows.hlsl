@@ -177,8 +177,8 @@ void ContactShadowCS(
     // Pre-divide bias and thickness by nearPlane so the march loop runs with zero divisions:
     //   deltaZ = nearPlane * (1/rayRevZ - 1/sampleRevZ) = nearPlane * (sampleRevZ - rayRevZ) / (rayRevZ * sampleRevZ)
     //   bias < deltaZ < thickness  <=>  (bias/near) * prod < diff < (thickness/near) * prod
-    // where bias = max(depthBias, 0.005) + 0.003 * (nearPlane / max(selfDepth, 1e-6)).
-    const float biasOverNear = max(cb.depthBias, 0.005f) * invNear + 0.003f / max(selfDepth, 1e-6f);
+    // where bias = max(depthBias, 0.004) + 0.0012 * (nearPlane / max(selfDepth, 1e-6)).
+    const float biasOverNear = max(cb.depthBias, 0.004f) * invNear + 0.0012f / max(selfDepth, 1e-6f);
     const float thickOverNear = max(cb.maxThickness, 0.02f) * invNear;
     const float fStepLimit = float(stepLimit);
     const float fadeStart = fStepLimit * saturate(cb.fadeStartRatio);
@@ -208,10 +208,14 @@ void ContactShadowCS(
         // Occluder lies in front of the ray (deltaZ > bias) and within thickness behind its front face.
         if (diff > biasOverNear * prod && diff < thickOverNear * prod) {
             const float fs = float(s);
-            const float distFade = (fs > fadeStart)
+            const float rawFade = (fs > fadeStart)
                 ? saturate((fStepLimit - fs) * invFadeRange)
                 : 1.0f;
-            shadow = min(shadow, 1.0f - distFade);
+            const float distFade = rawFade * rawFade * (3.0f - 2.0f * rawFade);
+            // Slight thickness edge fade prevents hard clipping streaks along thin silhouettes.
+            const float relThick = diff / max(thickOverNear * prod, 1e-8f);
+            const float thickFade = 1.0f - smoothstep(0.72f, 1.0f, relThick);
+            shadow = min(shadow, 1.0f - distFade * thickFade);
             if (shadow <= 0.001f) {
                 shadow = 0.0f;
                 break;

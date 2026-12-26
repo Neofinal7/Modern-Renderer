@@ -25,6 +25,8 @@ struct GpuFrameTimings {
     double vbaoMainMs = 0.0;
     double vbaoDenoiseMs = 0.0;
     double contactShadowsMs = 0.0;
+    double restirGiMs = 0.0;
+    double restirReflMs = 0.0;
     double deferredLightMs = 0.0;
     double visShadeMs = 0.0;
     double meshletsMs = 0.0;
@@ -64,6 +66,8 @@ public:
         SlotAfterVbaoMain,
         SlotAfterVbaoDenoise,
         SlotAfterContactShadows,
+        SlotAfterRestirGi,
+        SlotAfterRestirRefl,
         SlotAfterOpaque,
         SlotAfterSky,
         SlotAfterAlphaBlend,

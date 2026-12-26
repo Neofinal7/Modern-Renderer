@@ -196,6 +196,8 @@ add_executable(ModernRenderer WIN32
     src/ScreenSpaceAoShadows.cpp
     src/DxrAoShadows.hpp
     src/DxrAoShadows.cpp
+    src/RestirGiReflections.hpp
+    src/RestirGiReflections.cpp
     shaders/scene_constants.hlsli
     shaders/atmosphere_common.hlsli
     shaders/hdr_common.hlsli
@@ -228,6 +230,12 @@ add_executable(ModernRenderer WIN32
     shaders/ss_contact_shadows.hlsl
     shaders/dxr_contact_shadows.hlsl
     shaders/dxr_rtao.hlsl
+    shaders/restir_common.hlsli
+    shaders/restir_pyramid.hlsl
+    shaders/restir_gi.hlsl
+    shaders/restir_reflections.hlsl
+    shaders/restir_denoise.hlsl
+    shaders/restir_denoise_fused.hlsl
 )
 
 target_compile_features(ModernRenderer PRIVATE cxx_std_20)
@@ -301,6 +309,11 @@ set_source_files_properties(shaders/ss_vbao.hlsl PROPERTIES VS_TOOL_OVERRIDE "No
 set_source_files_properties(shaders/ss_contact_shadows.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/dxr_contact_shadows.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_source_files_properties(shaders/dxr_rtao.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/restir_pyramid.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/restir_gi.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/restir_reflections.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/restir_denoise.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(shaders/restir_denoise_fused.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 
 set(SCENE_CONSTANTS_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene_constants.hlsli")
 set(ATMOSPHERE_COMMON_HLSLI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/atmosphere_common.hlsli")
@@ -733,6 +746,67 @@ add_custom_command(
     VERBATIM
 )
 
+set(RESTIR_COMMON_HLSLI        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/restir_common.hlsli")
+set(RESTIR_PYRAMID_SOURCE      "${CMAKE_CURRENT_SOURCE_DIR}/shaders/restir_pyramid.hlsl")
+set(RESTIR_GI_SOURCE           "${CMAKE_CURRENT_SOURCE_DIR}/shaders/restir_gi.hlsl")
+set(RESTIR_REFL_SOURCE         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/restir_reflections.hlsl")
+set(RESTIR_DENOISE_SOURCE      "${CMAKE_CURRENT_SOURCE_DIR}/shaders/restir_denoise.hlsl")
+set(RESTIR_DENOISE_FUSED_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/restir_denoise_fused.hlsl")
+
+set(RESTIR_BUILD_MAX_HZB_DXIL      "${SHADER_STAGE_DIR}/restir_build_max_hzb.cs.dxil")
+set(RESTIR_BUILD_MAX_HZB_TAIL_DXIL "${SHADER_STAGE_DIR}/restir_build_max_hzb_tail.cs.dxil")
+set(RESTIR_BUILD_RADIANCE_MIP_DXIL "${SHADER_STAGE_DIR}/restir_build_radiance_mip.cs.dxil")
+set(RESTIR_GI_INITIAL_SS_DXIL      "${SHADER_STAGE_DIR}/restir_gi_initial_ss.cs.dxil")
+set(RESTIR_GI_SPATIAL_SS_DXIL      "${SHADER_STAGE_DIR}/restir_gi_spatial_ss.cs.dxil")
+set(RESTIR_REFL_INITIAL_SS_DXIL    "${SHADER_STAGE_DIR}/restir_refl_initial_ss.cs.dxil")
+set(RESTIR_REFL_SPATIAL_SS_DXIL    "${SHADER_STAGE_DIR}/restir_refl_spatial_ss.cs.dxil")
+set(RESTIR_GI_INITIAL_DXR_DXIL     "${SHADER_STAGE_DIR}/restir_gi_initial_dxr.cs.dxil")
+set(RESTIR_GI_SPATIAL_DXR_DXIL     "${SHADER_STAGE_DIR}/restir_gi_spatial_dxr.cs.dxil")
+set(RESTIR_REFL_INITIAL_DXR_DXIL   "${SHADER_STAGE_DIR}/restir_refl_initial_dxr.cs.dxil")
+set(RESTIR_REFL_SPATIAL_DXR_DXIL   "${SHADER_STAGE_DIR}/restir_refl_spatial_dxr.cs.dxil")
+set(RESTIR_DENOISE_GI_S1_DXIL       "${SHADER_STAGE_DIR}/restir_denoise_gi_s1.cs.dxil")
+set(RESTIR_DENOISE_GI_S2_DXIL       "${SHADER_STAGE_DIR}/restir_denoise_gi_s2.cs.dxil")
+set(RESTIR_DENOISE_GI_S4T_DXIL      "${SHADER_STAGE_DIR}/restir_denoise_gi_s4t.cs.dxil")
+set(RESTIR_DENOISE_REFL_S1_DXIL     "${SHADER_STAGE_DIR}/restir_denoise_refl_s1.cs.dxil")
+set(RESTIR_DENOISE_REFL_S2_DXIL     "${SHADER_STAGE_DIR}/restir_denoise_refl_s2.cs.dxil")
+set(RESTIR_DENOISE_REFL_S4T_DXIL    "${SHADER_STAGE_DIR}/restir_denoise_refl_s4t.cs.dxil")
+set(RESTIR_DENOISE_FUSED_S1_DXIL    "${SHADER_STAGE_DIR}/restir_denoise_fused_s1.cs.dxil")
+set(RESTIR_DENOISE_FUSED_S2_DXIL    "${SHADER_STAGE_DIR}/restir_denoise_fused_s2.cs.dxil")
+set(RESTIR_DENOISE_FUSED_S4T_DXIL   "${SHADER_STAGE_DIR}/restir_denoise_fused_s4t.cs.dxil")
+
+function(add_restir_shader OUT_VAR ENTRY SOURCE)
+    set(EXTRA_FLAGS ${ARGN})
+    add_custom_command(
+        OUTPUT "${${OUT_VAR}}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_STAGE_DIR}"
+        COMMAND "${DXC_EXECUTABLE}" -T cs_6_9 -E ${ENTRY} ${EXTRA_FLAGS} ${DXC_COMMON_FLAGS} -Fo "${${OUT_VAR}}" "${SOURCE}"
+        DEPENDS "${SOURCE}" "${RESTIR_COMMON_HLSLI}" "${SCENE_CONSTANTS_HLSLI}" "${ATMOSPHERE_COMMON_HLSLI}" "${ETERNA_POLY_COMMON_HLSLI}" "${ETERNA_SHADOW_COMMON_HLSLI}" "${LOCAL_LIGHTS_COMMON_HLSLI}"
+        COMMENT "Compiling ${ENTRY} (cs_6_9) with DXC"
+        VERBATIM
+    )
+endfunction()
+
+add_restir_shader(RESTIR_BUILD_MAX_HZB_DXIL      RestirBuildMaxHzbCS         "${RESTIR_PYRAMID_SOURCE}")
+add_restir_shader(RESTIR_BUILD_MAX_HZB_TAIL_DXIL RestirBuildMaxHzbTailCS     "${RESTIR_PYRAMID_SOURCE}")
+add_restir_shader(RESTIR_BUILD_RADIANCE_MIP_DXIL RestirBuildRadianceMipCS    "${RESTIR_PYRAMID_SOURCE}")
+add_restir_shader(RESTIR_GI_INITIAL_SS_DXIL      RestirGiInitialTemporalCS   "${RESTIR_GI_SOURCE}"   -DRESTIR_DXR=0)
+add_restir_shader(RESTIR_GI_SPATIAL_SS_DXIL      RestirGiSpatialCS           "${RESTIR_GI_SOURCE}"   -DRESTIR_DXR=0)
+add_restir_shader(RESTIR_REFL_INITIAL_SS_DXIL    RestirReflInitialTemporalCS "${RESTIR_REFL_SOURCE}" -DRESTIR_DXR=0)
+add_restir_shader(RESTIR_REFL_SPATIAL_SS_DXIL    RestirReflSpatialCS         "${RESTIR_REFL_SOURCE}" -DRESTIR_DXR=0)
+add_restir_shader(RESTIR_GI_INITIAL_DXR_DXIL     RestirGiInitialTemporalCS   "${RESTIR_GI_SOURCE}"   -DRESTIR_DXR=1)
+add_restir_shader(RESTIR_GI_SPATIAL_DXR_DXIL     RestirGiSpatialCS           "${RESTIR_GI_SOURCE}"   -DRESTIR_DXR=1)
+add_restir_shader(RESTIR_REFL_INITIAL_DXR_DXIL   RestirReflInitialTemporalCS "${RESTIR_REFL_SOURCE}" -DRESTIR_DXR=1)
+add_restir_shader(RESTIR_REFL_SPATIAL_DXR_DXIL   RestirReflSpatialCS         "${RESTIR_REFL_SOURCE}" -DRESTIR_DXR=1)
+add_restir_shader(RESTIR_DENOISE_GI_S1_DXIL       RestirDenoiseCS             "${RESTIR_DENOISE_SOURCE}" -DDENOISE_REFL=0 -DDENOISE_PASS=0)
+add_restir_shader(RESTIR_DENOISE_GI_S2_DXIL       RestirDenoiseCS             "${RESTIR_DENOISE_SOURCE}" -DDENOISE_REFL=0 -DDENOISE_PASS=1)
+add_restir_shader(RESTIR_DENOISE_GI_S4T_DXIL      RestirDenoiseCS             "${RESTIR_DENOISE_SOURCE}" -DDENOISE_REFL=0 -DDENOISE_PASS=2)
+add_restir_shader(RESTIR_DENOISE_REFL_S1_DXIL     RestirDenoiseCS             "${RESTIR_DENOISE_SOURCE}" -DDENOISE_REFL=1 -DDENOISE_PASS=0)
+add_restir_shader(RESTIR_DENOISE_REFL_S2_DXIL     RestirDenoiseCS             "${RESTIR_DENOISE_SOURCE}" -DDENOISE_REFL=1 -DDENOISE_PASS=1)
+add_restir_shader(RESTIR_DENOISE_REFL_S4T_DXIL    RestirDenoiseCS             "${RESTIR_DENOISE_SOURCE}" -DDENOISE_REFL=1 -DDENOISE_PASS=2)
+add_restir_shader(RESTIR_DENOISE_FUSED_S1_DXIL    RestirDenoiseFusedCS        "${RESTIR_DENOISE_FUSED_SOURCE}" -DDENOISE_PASS=0)
+add_restir_shader(RESTIR_DENOISE_FUSED_S2_DXIL    RestirDenoiseFusedCS        "${RESTIR_DENOISE_FUSED_SOURCE}" -DDENOISE_PASS=1)
+add_restir_shader(RESTIR_DENOISE_FUSED_S4T_DXIL   RestirDenoiseFusedCS        "${RESTIR_DENOISE_FUSED_SOURCE}" -DDENOISE_PASS=2)
+
 add_custom_target(CompileShaders ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ModernRenderer>/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -824,6 +898,26 @@ add_custom_target(CompileShaders ALL
         "${DXR_CONTACT_SHADOWS_DXIL}"
         "${DXR_RTAO_TRACE_DXIL}"
         "${DXR_RTAO_DENOISE_DXIL}"
+        "${RESTIR_BUILD_MAX_HZB_DXIL}"
+        "${RESTIR_BUILD_MAX_HZB_TAIL_DXIL}"
+        "${RESTIR_BUILD_RADIANCE_MIP_DXIL}"
+        "${RESTIR_GI_INITIAL_SS_DXIL}"
+        "${RESTIR_GI_SPATIAL_SS_DXIL}"
+        "${RESTIR_REFL_INITIAL_SS_DXIL}"
+        "${RESTIR_REFL_SPATIAL_SS_DXIL}"
+        "${RESTIR_GI_INITIAL_DXR_DXIL}"
+        "${RESTIR_GI_SPATIAL_DXR_DXIL}"
+        "${RESTIR_REFL_INITIAL_DXR_DXIL}"
+        "${RESTIR_REFL_SPATIAL_DXR_DXIL}"
+        "${RESTIR_DENOISE_GI_S1_DXIL}"
+        "${RESTIR_DENOISE_GI_S2_DXIL}"
+        "${RESTIR_DENOISE_GI_S4T_DXIL}"
+        "${RESTIR_DENOISE_REFL_S1_DXIL}"
+        "${RESTIR_DENOISE_REFL_S2_DXIL}"
+        "${RESTIR_DENOISE_REFL_S4T_DXIL}"
+        "${RESTIR_DENOISE_FUSED_S1_DXIL}"
+        "${RESTIR_DENOISE_FUSED_S2_DXIL}"
+        "${RESTIR_DENOISE_FUSED_S4T_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}"
         "${DEBUG_OVERLAY_CS_DXIL}"
         "$<TARGET_FILE_DIR:ModernRenderer>/shaders/"
@@ -857,6 +951,26 @@ add_custom_target(CompileShaders ALL
         "${DXR_CONTACT_SHADOWS_DXIL}"
         "${DXR_RTAO_TRACE_DXIL}"
         "${DXR_RTAO_DENOISE_DXIL}"
+        "${RESTIR_BUILD_MAX_HZB_DXIL}"
+        "${RESTIR_BUILD_MAX_HZB_TAIL_DXIL}"
+        "${RESTIR_BUILD_RADIANCE_MIP_DXIL}"
+        "${RESTIR_GI_INITIAL_SS_DXIL}"
+        "${RESTIR_GI_SPATIAL_SS_DXIL}"
+        "${RESTIR_REFL_INITIAL_SS_DXIL}"
+        "${RESTIR_REFL_SPATIAL_SS_DXIL}"
+        "${RESTIR_GI_INITIAL_DXR_DXIL}"
+        "${RESTIR_GI_SPATIAL_DXR_DXIL}"
+        "${RESTIR_REFL_INITIAL_DXR_DXIL}"
+        "${RESTIR_REFL_SPATIAL_DXR_DXIL}"
+        "${RESTIR_DENOISE_GI_S1_DXIL}"
+        "${RESTIR_DENOISE_GI_S2_DXIL}"
+        "${RESTIR_DENOISE_GI_S4T_DXIL}"
+        "${RESTIR_DENOISE_REFL_S1_DXIL}"
+        "${RESTIR_DENOISE_REFL_S2_DXIL}"
+        "${RESTIR_DENOISE_REFL_S4T_DXIL}"
+        "${RESTIR_DENOISE_FUSED_S1_DXIL}"
+        "${RESTIR_DENOISE_FUSED_S2_DXIL}"
+        "${RESTIR_DENOISE_FUSED_S4T_DXIL}"
         "${TRANSMITTANCE_LUT_CS_DXIL}" "${DEBUG_OVERLAY_CS_DXIL}"
     COMMENT "Staging compiled SM 6.9 shaders to $<TARGET_FILE_DIR:ModernRenderer>/shaders/"
 )
@@ -876,6 +990,19 @@ add_custom_command(TARGET ModernRenderer POST_BUILD
         "$<IF:$<CONFIG:Debug>,$<TARGET_FILE_DIR:ModernRenderer>/D3D12/,$<TARGET_FILE_DIR:ModernRenderer>/D3D12/d3d12SDKLayers.dll>"
     COMMENT "Copying DirectX 12 Agility SDK ${DX12_AGILITY_SDK_VERSION} runtime DLLs to D3D12/"
 )
+
+# ------------------------------------------------------------------------------
+# Stage Cornell Box launcher .bat files next to the executable
+# ------------------------------------------------------------------------------
+file(GLOB CORNELL_BOX_LAUNCHERS "${CMAKE_CURRENT_SOURCE_DIR}/cornell_box/launchers/*.bat")
+if(CORNELL_BOX_LAUNCHERS)
+    add_custom_command(TARGET ModernRenderer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${CORNELL_BOX_LAUNCHERS}
+            "$<TARGET_FILE_DIR:ModernRenderer>/"
+        COMMENT "Copying Cornell Box launcher .bat files next to ModernRenderer.exe"
+    )
+endif()
 
 # ------------------------------------------------------------------------------
 # Unit tests

@@ -51,7 +51,8 @@ public:
         Dx12Context& dx12,
         const std::filesystem::path& scenePath = {},
         const EternaPolySceneBuildOptions& options = {},
-        const LoadingProgressFn& onProgress = {});
+        const LoadingProgressFn& onProgress = {},
+        MeshletScene::CpuSceneData* outCpuScene = nullptr);
     void Shutdown(Dx12Context& dx12);
 
     // Must be called BEFORE RecordStreamingCopies each frame (after backBufferIndex fence completed).

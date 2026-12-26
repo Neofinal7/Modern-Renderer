@@ -88,6 +88,13 @@ enum class OverlayButtonId : uint8_t {
     ContactShadowDistUp,
     ContactShadowThickDown,
     ContactShadowThickUp,
+    RestirGiToggle,
+    RestirReflToggle,
+    RestirResToggle,
+    RestirGiIntensityDown,
+    RestirGiIntensityUp,
+    RestirReflIntensityDown,
+    RestirReflIntensityUp,
     HudDensityCycle,
     HudScaleDown,
     HudScaleUp,
@@ -118,12 +125,18 @@ struct OverlayUiData {
     float taaVarianceGamma = 1.50f;
     bool enableAo = true;
     uint32_t aoResShift = 0u; // 0 = Full, 1 = Half, 2 = Quarter
-    float aoRadius = 1.25f;
-    float aoIntensity = 1.35f;
-    float aoThickness = 0.45f;
+    float aoRadius = 1.65f;
+    float aoIntensity = 1.45f;
+    float aoThickness = 0.70f;
     bool enableContactShadows = true;
     float contactShadowDistance = 1.75f;
-    float contactShadowThickness = 0.25f;
+    float contactShadowThickness = 0.40f;
+    bool enableRestirGi = true;
+    bool enableRestirReflections = true;
+    uint32_t restirResShift = 1u;
+    float restirGiIntensity = 1.0f;
+    float restirReflIntensity = 1.0f;
+    bool dxrPathActive = false;
     float errorThresholdPx = 1.0f;
     std::string viewModeName;
 
@@ -160,6 +173,8 @@ struct OverlayUiData {
     double vbaoMainMs = 0.0;
     double vbaoDenoiseMs = 0.0;
     double contactShadowsMs = 0.0;
+    double restirGiMs = 0.0;
+    double restirReflMs = 0.0;
     double deferredLightMs = 0.0;
     double visShadeMs = 0.0;
     double skyMs = 0.0;
@@ -212,7 +227,7 @@ struct OverlayUiData {
 class DebugOverlay final {
 public:
     static constexpr uint32_t kWidth = 960;
-    static constexpr uint32_t kHeight = 650;
+    static constexpr uint32_t kHeight = 710;
     static constexpr uint32_t kBytesPerPixel = 4;
     static constexpr uint32_t kRowPitch = (kWidth * kBytesPerPixel + 255u) & ~255u;
     static constexpr uint32_t kUploadBufferCount = 3; // must match Dx12Context::kBackBufferCount

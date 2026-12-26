@@ -5,6 +5,7 @@
 #include "DxrAoShadows.hpp"
 #include "GpuProfiler.hpp"
 #include "HdrPipeline.hpp"
+#include "RestirGiReflections.hpp"
 #include "ScreenSpaceAoShadows.hpp"
 #include "ViewModes.hpp"
 #include "EternaPolyCulling.hpp"
@@ -1065,7 +1066,9 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
     const bool isAoOrContactView =
         viewMode == static_cast<uint32_t>(ViewMode::AmbientOcclusion) ||
         viewMode == static_cast<uint32_t>(ViewMode::AmbientOcclusionRaw) ||
-        viewMode == static_cast<uint32_t>(ViewMode::ContactShadows);
+        viewMode == static_cast<uint32_t>(ViewMode::ContactShadows) ||
+        viewMode == static_cast<uint32_t>(ViewMode::RestirGi) ||
+        viewMode == static_cast<uint32_t>(ViewMode::RestirReflections);
 
     if ((viewMode == 0u || isAoOrContactView) && m_visGbufferPso && m_sunShadowMaskPso && m_deferredLightPso) {
         if (viewMode == 0u || isAoOrContactView) {
@@ -1281,6 +1284,71 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
             profiler->Timestamp(commandList, GpuProfiler::SlotAfterContactShadows);
         }
 
+        uint32_t restirGiSrvIndex = UINT32_MAX;
+        uint32_t restirReflSrvIndex = UINT32_MAX;
+        uint32_t restirTraceDnSrvIndex = UINT32_MAX;
+        uint32_t restirFlags = 0u;
+        bool restirTimestampsEmitted = false;
+        if (aoShadowCtx && aoShadowCtx->camera && aoShadowCtx->restir && aoShadowCtx->restir->IsInitialized()) {
+            const bool wantGi = aoShadowCtx->enableRestirGi ||
+                (viewMode == static_cast<uint32_t>(ViewMode::RestirGi));
+            const bool wantRefl = aoShadowCtx->enableRestirReflections ||
+                (viewMode == static_cast<uint32_t>(ViewMode::RestirReflections));
+            if (wantGi || wantRefl) {
+                RestirGiReflectionsParams restirParams{};
+                restirParams.enableGi = wantGi;
+                restirParams.enableReflections = wantRefl;
+                restirParams.preservePrevRadiance =
+                    (viewMode == static_cast<uint32_t>(ViewMode::RestirGi)) ||
+                    (viewMode == static_cast<uint32_t>(ViewMode::RestirReflections));
+                restirParams.resShift = aoShadowCtx->restir->GetResShift();
+                restirParams.giIntensity = aoShadowCtx->restirGiIntensity;
+                restirParams.reflIntensity = aoShadowCtx->restirReflIntensity;
+                restirParams.preExposure = aoShadowCtx->preExposure;
+                restirParams.frameIndex = aoShadowCtx->frameIndex;
+                restirParams.sunDirection = DirectX::XMFLOAT3(
+                    aoShadowCtx->sunDirX,
+                    aoShadowCtx->sunDirY,
+                    aoShadowCtx->sunDirZ);
+                restirParams.jitterPixels = DirectX::XMFLOAT2(
+                    aoShadowCtx->jitterPixelsX,
+                    aoShadowCtx->jitterPixelsY);
+                aoShadowCtx->restir->Render(
+                    commandList,
+                    rootSignature,
+                    *aoShadowCtx->camera,
+                    aoShadowCtx->backBufferIndex,
+                    sceneCbvIndex,
+                    aoShadowCtx->skyViewLutSrvIndex,
+                    culling.GetCurrHzbMip0SrvIndex(),
+                    culling.GetPrevHzbMip0SrvIndex(),
+                    m_gbufA.srvIndex,
+                    m_gbufB.srvIndex,
+                    m_gbufC.srvIndex,
+                    m_sunShadowMask.srvIndex,
+                    scene.GetMaterialsSrvIndex(),
+                    aoShadowCtx->pointClampSamplerIndex,
+                    aoShadowCtx->linearClampSamplerIndex,
+                    aoShadowCtx->dxr,
+                    restirParams,
+                    profiler);
+                restirTimestampsEmitted = true;
+
+                if (wantGi) {
+                    restirGiSrvIndex = aoShadowCtx->restir->GetGiSrvIndex();
+                }
+                if (wantRefl) {
+                    restirReflSrvIndex = aoShadowCtx->restir->GetReflSrvIndex();
+                }
+                restirTraceDnSrvIndex = aoShadowCtx->restir->GetTraceDepthNormalSrvIndex();
+                restirFlags = aoShadowCtx->restir->GetResShift() & 3u;
+            }
+        }
+        if (!restirTimestampsEmitted && profiler) {
+            profiler->Timestamp(commandList, GpuProfiler::SlotAfterRestirGi);
+            profiler->Timestamp(commandList, GpuProfiler::SlotAfterRestirRefl);
+        }
+
         const uint32_t lightRc[16]{
             sceneCbvIndex,
             culling.GetEternaPolyCbvIndex(),
@@ -1293,7 +1361,11 @@ void EternaPolyVisibility::ShadeVisibilityBuffer(
             aoSrvIndex,
             contactShadowSrvIndex,
             viewMode,
-            0u, 0u, 0u, 0u, 0u,
+            restirGiSrvIndex,
+            restirReflSrvIndex,
+            restirTraceDnSrvIndex,
+            restirFlags,
+            0u,
         };
         ID3D12PipelineState* lightPso = (!localShadowsEnabled && m_deferredLightNoShadowPso)
             ? m_deferredLightNoShadowPso.Get()

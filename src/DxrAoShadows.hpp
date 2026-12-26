@@ -21,8 +21,22 @@ struct DxrBlasGeometry {
 
 struct DxrTlasInstance {
     uint32_t blasIndex = 0;
+    uint32_t materialIndex = 0;
     DirectX::XMFLOAT4X4 worldMatrix{};
     uint32_t instanceMask = 0xFFu;
+    bool flipWinding = false;
+};
+
+struct DxrBlasMeta {
+    uint32_t vertexOffset = 0;
+    uint32_t indexOffset = 0;
+};
+
+struct DxrInstanceMeta {
+    uint32_t blasIndex = 0;
+    uint32_t materialIndex = 0;
+    uint32_t flags = 0; // bit 0: flipWinding
+    uint32_t pad = 0;
 };
 
 struct DxrContactShadowParams {
@@ -96,6 +110,10 @@ public:
     [[nodiscard]] bool IsSupported() const noexcept { return m_supported; }
     [[nodiscard]] bool IsAvailable() const noexcept { return m_supported && m_initialized && m_hasAccelerationStructures; }
     [[nodiscard]] uint32_t GetTlasSrvIndex() const noexcept { return m_tlasSrvIndex; }
+    [[nodiscard]] uint32_t GetMergedPositionsSrvIndex() const noexcept { return m_mergedPositionsSrvIndex; }
+    [[nodiscard]] uint32_t GetMergedIndicesSrvIndex() const noexcept { return m_mergedIndicesSrvIndex; }
+    [[nodiscard]] uint32_t GetBlasMetaSrvIndex() const noexcept { return m_blasMetaSrvIndex; }
+    [[nodiscard]] uint32_t GetInstanceMetaSrvIndex() const noexcept { return m_instanceMetaSrvIndex; }
     [[nodiscard]] uint32_t GetContactShadowSrvIndex() const noexcept { return m_contactShadowTex.srvIndex; }
     [[nodiscard]] uint32_t GetAoSrvIndex() const noexcept { return m_rtaoHistoryTex[m_historyWriteIndex].srvIndex; }
     [[nodiscard]] uint32_t GetRawAoSrvIndex() const noexcept { return m_rtaoRawTex.srvIndex; }
@@ -152,12 +170,18 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_rtaoTracePso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_rtaoDenoisePso;
 
-    std::vector<GpuBuffer> m_blasVertexBuffers;
-    std::vector<GpuBuffer> m_blasIndexBuffers;
+    GpuBuffer m_mergedPositionsBuffer;
+    GpuBuffer m_mergedIndicesBuffer;
+    GpuBuffer m_blasMetaBuffer;
+    GpuBuffer m_instanceMetaBuffer;
     std::vector<GpuBuffer> m_blasBuffers;
     GpuBuffer m_tlasBuffer;
     GpuBuffer m_instanceDescBuffer;
     uint32_t m_tlasSrvIndex = UINT32_MAX;
+    uint32_t m_mergedPositionsSrvIndex = UINT32_MAX;
+    uint32_t m_mergedIndicesSrvIndex = UINT32_MAX;
+    uint32_t m_blasMetaSrvIndex = UINT32_MAX;
+    uint32_t m_instanceMetaSrvIndex = UINT32_MAX;
 
     GpuTexture m_contactShadowTex;
     GpuTexture m_rtaoRawTex;

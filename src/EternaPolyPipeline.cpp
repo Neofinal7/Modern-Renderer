@@ -17,8 +17,10 @@ bool EternaPolyPipeline::Initialize(
     Shutdown(dx12);
 
     const bool supportsSwRaster = dx12.SupportsAtomicInt64Typed();
+    const bool dxrSupported = DxrAoShadows::IsSupported(dx12.GetDevice());
+    MeshletScene::CpuSceneData dxrCpuScene{};
 
-    if (!m_scene.Initialize(dx12, scenePath, buildOptions, onProgress)) {
+    if (!m_scene.Initialize(dx12, scenePath, buildOptions, onProgress, dxrSupported ? &dxrCpuScene : nullptr)) {
         Shutdown(dx12);
         return false;
     }
@@ -59,13 +61,29 @@ bool EternaPolyPipeline::Initialize(
         return false;
     }
 
+    if (m_dxrAoShadows.IsSupported() && !dxrCpuScene.primitives.empty()) {
+        if (onProgress) {
+            onProgress(0.98f, "Building DXR 1.1+ BLAS/TLAS acceleration structures...");
+        }
+        if (!m_dxrAoShadows.BuildAccelerationStructures(dx12, dxrCpuScene, buildOptions.stressGridSize)) {
+            std::fprintf(stderr, "[DXR WARN] BLAS/TLAS build failed; falling back to non-DXR GPU path.\n");
+        }
+    }
+
+    if (!m_restirGiRefl.Initialize(dx12, width, height, 1u)) {
+        Shutdown(dx12);
+        return false;
+    }
+
     std::fprintf(
         stderr,
-        "[ETERNAPOLY] Pipeline ready (%ux%u, SW Raster: %s, DXR 1.1+: %s).\n",
+        "[ETERNAPOLY] Pipeline ready (%ux%u, SW Raster: %s, AO/GI/Refl Path: %s).\n",
         width,
         height,
         supportsSwRaster ? "Enabled" : "Disabled",
-        m_dxrAoShadows.IsSupported() ? "Supported" : "Fallback to SS VBAO + Epipolar CS");
+        m_dxrAoShadows.IsAvailable()
+            ? "DXR 1.1+ Inline RayQuery (RTAO + RTCS + ReSTIR GI/Refl)"
+            : "GPU Compute (VBAO + Epipolar CS + Hi-Z ReSTIR GI/Refl)");
     std::fflush(stderr);
     m_initialized = true;
     return true;
@@ -94,10 +112,14 @@ bool EternaPolyPipeline::Resize(
     if (!m_dxrAoShadows.Resize(dx12, width, height)) {
         return false;
     }
+    if (!m_restirGiRefl.Resize(dx12, width, height)) {
+        return false;
+    }
     return true;
 }
 
 void EternaPolyPipeline::Shutdown(Dx12Context& dx12) {
+    m_restirGiRefl.Shutdown(dx12);
     m_dxrAoShadows.Shutdown(dx12);
     m_ssAoShadows.Shutdown(dx12);
     m_localLights.Shutdown(dx12);
@@ -294,22 +316,32 @@ void EternaPolyPipeline::RenderVisibilityAndShade(
     const EternaPolyAoShadowContext aoShadowCtx{
         .screenSpace = &m_ssAoShadows,
         .dxr = &m_dxrAoShadows,
+        .restir = &m_restirGiRefl,
         .camera = camera,
         .backBufferIndex = backBufferIndex,
         .frameIndex = frameIndex,
         .pointClampSamplerIndex = pointClampSamplerIndex,
         .linearClampSamplerIndex = linearClampSamplerIndex,
+        .skyViewLutSrvIndex = aoSettings ? aoSettings->skyViewLutSrvIndex : UINT32_MAX,
         .sunDirX = sunDirection.x,
         .sunDirY = sunDirection.y,
         .sunDirZ = sunDirection.z,
+        .preExposure = aoSettings ? aoSettings->preExposure : 1.0f,
         .enableAo = aoSettings ? aoSettings->enableAo : true,
         .aoResShift = aoSettings ? aoSettings->aoResShift : 0u,
-        .aoRadius = aoSettings ? aoSettings->aoRadius : 1.25f,
-        .aoIntensity = aoSettings ? aoSettings->aoIntensity : 1.35f,
-        .aoThickness = aoSettings ? aoSettings->aoThickness : 0.45f,
+        .aoRadius = aoSettings ? aoSettings->aoRadius : 1.65f,
+        .aoIntensity = aoSettings ? aoSettings->aoIntensity : 1.45f,
+        .aoThickness = aoSettings ? aoSettings->aoThickness : 0.70f,
         .enableContactShadows = aoSettings ? aoSettings->enableContactShadows : true,
         .contactShadowDistance = aoSettings ? aoSettings->contactShadowDistance : 1.75f,
-        .contactShadowThickness = aoSettings ? aoSettings->contactShadowThickness : 0.25f,
+        .contactShadowThickness = aoSettings ? aoSettings->contactShadowThickness : 0.40f,
+        .enableRestirGi = aoSettings ? aoSettings->enableRestirGi : true,
+        .enableRestirReflections = aoSettings ? aoSettings->enableRestirReflections : true,
+        .restirResShift = aoSettings ? aoSettings->restirResShift : 1u,
+        .restirGiIntensity = aoSettings ? aoSettings->restirGiIntensity : 1.0f,
+        .restirReflIntensity = aoSettings ? aoSettings->restirReflIntensity : 1.0f,
+        .jitterPixelsX = aoSettings ? aoSettings->jitterPixelsX : 0.0f,
+        .jitterPixelsY = aoSettings ? aoSettings->jitterPixelsY : 0.0f,
     };
     m_visibility.ShadeVisibilityBuffer(
         commandList,
@@ -346,6 +378,25 @@ void EternaPolyPipeline::RenderAlphaBlend(
         m_culling,
         sceneCbvIndex,
         options.viewMode);
+}
+
+void EternaPolyPipeline::CapturePrevFrameRadiance(
+    ID3D12GraphicsCommandList10* commandList,
+    ID3D12RootSignature* rootSignature,
+    HdrPipeline& hdrPipeline,
+    const DirectX::XMMATRIX& viewProj,
+    float currentPreExposure) {
+    if (!m_initialized) {
+        return;
+    }
+    m_restirGiRefl.CapturePrevFrameRadiance(commandList, rootSignature, hdrPipeline, viewProj, currentPreExposure);
+}
+
+bool EternaPolyPipeline::SetRestirResolutionShift(Dx12Context& dx12, uint32_t resShift) {
+    if (!m_initialized) {
+        return true;
+    }
+    return m_restirGiRefl.SetResolutionShift(dx12, resShift);
 }
 
 void EternaPolyPipeline::EndFrame(
