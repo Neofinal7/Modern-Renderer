@@ -1166,8 +1166,17 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
     SamplerState ptClamp = SamplerDescriptorHeap[rc.pointClampSamplerIndex];
 
     const float camDist = length(surfWorldPos - rc.cameraPos.xyz);
-    const float minPlaneClearance = max(0.045f, camDist * 0.003f);
+    const float minPlaneClearance = max(0.035f, camDist * 0.0025f);
     const float4 planeSs = RestirBuildScreenSpacePlane(currInvViewProj, surfWorldPos, originGeoNormal, minPlaneClearance);
+
+    // LH Infinite Reverse-Z: worldThick <= maxThick  <==>  (cellZ - p.z) <= (maxThick / nearPlane) * (p.z * cellZ)
+    // Replaces raw relative NDC thickness (which swallowed rays 24% behind lampposts/railings!).
+    const float invNearPlane = rcp(max(clip0.z, 1e-4f));
+    const float roughThickScale = isReflection ? lerp(0.75f, 1.35f, saturate(roughness)) : 1.35f;
+    const float maxHzbThickK = max(0.55f, camDist * 0.075f) * roughThickScale * invNearPlane;
+    const float minHzbThickK = 0.006f * invNearPlane;
+    const float maxRefThickK = maxHzbThickK * 1.15f;
+    const float minRefThickK = 0.004f * invNearPlane;
 
     const float invPxLen = rcp(max(pxLen, 1.0f));
     const float tMin = max(3.0f * invPxLen, 0.0015f);
@@ -1175,6 +1184,10 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
     // so tracing to mip 0/1 wastes huge mipUp/mipDn ping-ponging! Mirrors & glossy (rough <= 0.25) keep full mip 0.
     const int minMip = isReflection ? ((roughness > 0.55f) ? 2 : ((roughness > 0.25f) ? 1 : 0)) : 1;
     const int maxHzbMip = int(min(max(rc.hzbMipCount, 1u), 6u) - 1u);
+    // Reduce step budget for coarse-cone rough reflections (zero quality loss, frees budget for FP32 hit confirmation!)
+    const uint effMaxSteps = isReflection
+        ? min(maxSteps, (roughness > 0.55f) ? 24u : ((roughness > 0.25f) ? 32u : maxSteps))
+        : maxSteps;
     float t = tMin + (tMin * 0.65f) * jitter01;
     float tPrevSafe = tMin;
     int mip = minMip;
@@ -1183,8 +1196,6 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
     bool foundHit = false;
     float hitT = t;
     float hitDepth = 0.0f;
-    const float maxRelBehind = isReflection ? lerp(0.085f, 0.24f, saturate(roughness * 1.35f)) : 0.22f;
-    const float maxRelBehindRef = maxRelBehind * 1.25f;
     const float tinyStep = max(invPxLen, 1e-4f);
     const float fastSkipStep = max(4.0f * tinyStep, 0.02f * tEnd);
     const float baseCrawl = float(2u << uint(minMip)) * tinyStep;
@@ -1199,7 +1210,7 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
     // Zero full-res srcDepth fetches, zero rcp(), zero divergent cbufferLoadLegacy inside the march loop!
     uint reflLoopIters = 0u;
     [loop]
-    for (uint iter = 0u; iter < maxSteps && t < tEnd; ++iter) {
+    for (uint iter = 0u; iter < effMaxSteps && t < tEnd; ++iter) {
         reflLoopIters += 1u;
         const float3 p = ss0 + delta * t;
         if (p.z <= 1e-6f || p.z >= 1.0f) {
@@ -1223,9 +1234,9 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
             mip -= 1;
         } else {
             if (hasExitedSurface && cellZ > 0.0f) {
-                const float safePz = max(p.z, 1e-5f);
+                const float pzsz = max(p.z * cellZ, 1e-8f);
                 const float dz = cellZ - p.z;
-                if (dz > 0.0004f * safePz && dz <= maxRelBehind * safePz) {
+                if (dz > minHzbThickK * pzsz && dz <= maxHzbThickK * pzsz) {
                     if (dot(float4(p.xy, cellZ, 1.0f), planeSs) > 0.0f) {
                         foundHit = true;
                         hitT = t;
@@ -1233,7 +1244,7 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
                         break;
                     }
                 }
-                if (dz > maxRelBehind * safePz) {
+                if (dz > maxHzbThickK * pzsz) {
                     tPrevSafe = t;
                     t += fastSkipStep;
                     continue;
@@ -1249,29 +1260,43 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
     }
 
     if (foundHit) {
-        // 4-step exact FP32 binary refinement only for glossy/mirror hits (rough hits sample blurry prevRad mip 2-4!)
-        if (!isReflection || roughness <= 0.50f) {
-            float tHi = hitT;
-            float tLo = max(tMin, tPrevSafe);
-            [unroll]
-            for (uint r = 0u; r < 4u; ++r) {
-                const float tMid = 0.5f * (tLo + tHi);
-                const float3 pm = ss0 + delta * tMid;
-                const float zm = srcDepth.SampleLevel(ptClamp, pm.xy, 0.0f);
-                const float safePmz = max(pm.z, 1e-5f);
-                const float dz = zm - pm.z;
-                if (zm > 0.0f && dz > 0.0f && dz <= maxRelBehindRef * safePmz) {
-                    tHi = tMid;
-                    hitDepth = zm;
-                } else {
-                    tLo = tMid;
-                }
+        // Confirm EVERY Hi-Z hit against exact FP32 mip-0 srcDepth (eliminates phantom 2x2/4x4/8x8 blobs!).
+        // Roughness-tiered step count keeps cost negligible while preventing popping islands on rough walls/roads.
+        float tHi = hitT;
+        float tLo = max(tMin, tPrevSafe);
+        bool refinedHit = false;
+        const uint refSteps = (!isReflection || roughness <= 0.25f) ? 4u : ((roughness <= 0.55f) ? 3u : 2u);
+        [loop]
+        for (uint r = 0u; r < refSteps; ++r) {
+            const float tMid = 0.5f * (tLo + tHi);
+            const float3 pm = ss0 + delta * tMid;
+            const float zm = srcDepth.SampleLevel(ptClamp, pm.xy, 0.0f);
+            const float pzsz = max(pm.z * zm, 1e-8f);
+            const float dz = zm - pm.z;
+            if (zm > 0.0f && dz > minRefThickK * pzsz && dz <= maxRefThickK * pzsz) {
+                tHi = tMid;
+                hitDepth = zm;
+                refinedHit = true;
+            } else {
+                tLo = tMid;
             }
-            hitT = tHi;
         }
-        info.hit = true;
-        info.hitDepth = hitDepth;
-        info.hitUv = (ss0 + delta * hitT).xy;
+        if (!refinedHit) {
+            const float3 pe = ss0 + delta * tHi;
+            const float ze = srcDepth.SampleLevel(ptClamp, pe.xy, 0.0f);
+            const float pzsz = max(pe.z * ze, 1e-8f);
+            const float dz = ze - pe.z;
+            if (ze > 0.0f && dz > minRefThickK * pzsz && dz <= maxRefThickK * pzsz &&
+                dot(float4(pe.xy, ze, 1.0f), planeSs) > 0.0f) {
+                hitDepth = ze;
+                refinedHit = true;
+            }
+        }
+        if (refinedHit) {
+            info.hit = true;
+            info.hitDepth = hitDepth;
+            info.hitUv = (ss0 + delta * tHi).xy;
+        }
     }
     return info;
 }
@@ -1304,6 +1329,16 @@ RestirTraceHit TraceScreenSpaceHiZ(
     bool gotPrevRad = false;
     float edgeFade = 0.0f;
     float maxClamp = isReflection ? 48.0f : 32.0f;
+    if (isReflection && rc.sceneCbvIndex != RESTIR_INVALID_DESCRIPTOR) {
+        ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[rc.sceneCbvIndex];
+        if (scene.sun.sunIlluminanceLux > 1.0f) {
+            // Exposure-relative reflection radiance ceiling: mirrors keep crisp highlights,
+            // rough cones clamp extreme single-sample spikes that otherwise explode into motion blotches.
+            const float physSpecMax = clamp(scene.sun.sunIlluminanceLux * rc.preExposure * (2.5f / PI), 1.2f, 24.0f);
+            const float physRoughMax = clamp(scene.sun.sunIlluminanceLux * rc.preExposure * (1.15f / PI), 0.45f, 3.0f);
+            maxClamp = lerp(physSpecMax, physRoughMax, smoothstep(0.10f, 0.78f, roughness));
+        }
+    }
     int2 hitPx = int2(0, 0);
     float3 hitWorld = result.hitPos;
     float3 hitNormal = result.hitNormal;
@@ -1312,11 +1347,11 @@ RestirTraceHit TraceScreenSpaceHiZ(
 
     if (info.hit) {
         const float camDist = length(surfWorldPos - rc.cameraPos.xyz);
-        const float minPlaneClearance = max(0.045f, camDist * 0.003f);
+        const float minPlaneClearance = max(0.035f, camDist * 0.0025f);
         hitWorld = RestirReconstructWorldPos(info.hitUv, info.hitDepth, currInvViewProj);
         hitDist = length(hitWorld - surfWorldPos);
 
-        if (hitDist > max(0.08f, camDist * 0.004f) && dot(hitWorld - surfWorldPos, originGeoNormal) > minPlaneClearance * 0.70f) {
+        if (hitDist > max(0.06f, camDist * 0.003f) && dot(hitWorld - surfWorldPos, originGeoNormal) > minPlaneClearance * 0.65f) {
             validHit = true;
             hitPx = clamp(int2(info.hitUv * float2(rc.fullResolution)), int2(0, 0), int2(rc.fullResolution) - int2(1, 1));
             Texture2D<uint2> gbufC = ResourceDescriptorHeap[rc.gbufCSrvIndex];
@@ -1326,7 +1361,10 @@ RestirTraceHit TraceScreenSpaceHiZ(
             }
 
             const float maxRadMip = float(max(rc.radMipCount, 1u) - 1u);
-            const float coneMip = log2(max(1.0f, hitDist * roughness * 4.5f)) + roughness * 1.6f;
+            // Pre-integrate rough/distant reflection hits via coarser radiance mips (kills specular sparkle boiling!)
+            const float coneMip = (roughness < 0.07f)
+                ? 0.0f
+                : (log2(max(1.0f, hitDist * roughness * 6.0f)) + roughness * 2.25f + 0.30f);
             const float radMip = isReflection
                 ? clamp(coneMip, 0.0f, maxRadMip)
                 : clamp(log2(max(hitDist * 0.5f, 1.0f)), 0.0f, min(2.25f, maxRadMip));
@@ -1334,16 +1372,20 @@ RestirTraceHit TraceScreenSpaceHiZ(
             gotPrevRad = SamplePrevScreenRadiance(rc, hitWorld, radMip, maxClamp, hitRad);
 
             const float2 edgeDist = min(info.hitUv, 1.0f - info.hitUv);
-            edgeFade = saturate(min(edgeDist.x, edgeDist.y) * 14.0f);
+            edgeFade = saturate(min(edgeDist.x, edgeDist.y) * 8.0f);
         }
     }
 
     // Mutually exclusive env paths -> ONE single Sky LUT evaluation!
+    // Rough reflections suppress the sharp Mie sun lobe on misses so screen-edge misses do not pop bright!
+    const bool useSunLobe = isReflection && (roughness < 0.30f);
     const bool needDirectEnv = validHit && !gotPrevRad;
     const bool needSkyEnv = (!validHit) || (gotPrevRad && edgeFade < 0.999f);
     float3 envRad = float3(0.0f, 0.0f, 0.0f);
     if (needDirectEnv || needSkyEnv) {
-        envRad = RestirSampleSkyPreExposed(rc, needDirectEnv ? hitNormal : rayDirWorld, needDirectEnv ? false : isReflection);
+        envRad = RestirSoftClampRadiance(
+            RestirSampleSkyPreExposed(rc, needDirectEnv ? hitNormal : rayDirWorld, needDirectEnv ? false : useSunLobe),
+            maxClamp);
     }
 
     if (validHit) {

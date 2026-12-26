@@ -260,7 +260,7 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
         }
         const float hRough = max(hAr, 0.045f);
         #if DENOISE_PASS == 2
-            const bool hSkip = (hRough < 0.16f);
+            const bool hSkip = (hRough < 0.10f);
         #else
             const bool hSkip = (hRough < 0.07f);
         #endif
@@ -319,11 +319,12 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
                 const float stdLum = sqrt(max(nLumSqSum * invCnt - avgLum * avgLum, 0.0f));
                 const float curLum = RestirLuminance(hColor);
 #if DENOISE_REFL
-                const float maxAllowed = min(avgLum + stdLum * 1.65f + 0.04f, max(avgLum * 1.90f + 0.05f, 0.12f));
-                const float minAllowed = max(0.0f, avgLum - stdLum * 1.75f - 0.02f);
-                if (curLum > maxAllowed && curLum > 1e-5f) {
-                    hColor *= (maxAllowed / curLum);
-                } else if (curLum < minAllowed && avgLum > 0.02f) {
+                // Scale-invariant winsorized clamp (works across Bistro/day/night pre-exposures!)
+                const float hiLim = avgLum + max(stdLum * 1.50f, avgLum * 0.45f) + 1e-4f;
+                const float loLim = max(0.0f, avgLum - max(stdLum * 1.75f, avgLum * 0.55f));
+                if (curLum > hiLim && curLum > 1e-5f) {
+                    hColor *= (hiLim / curLum);
+                } else if (curLum < loLim && avgLum > 1e-4f) {
                     hColor = lerp(hColor, nAvg, 0.55f);
                 }
 #else
@@ -336,23 +337,21 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
                 }
 #endif
             }
-#if !DENOISE_REFL
             else if (nDepthCnt >= 2.0f) {
                 const float dAvg = nDepthLumSum * rcp(nDepthCnt);
                 const float curLum = RestirLuminance(hColor);
-                const float maxAllowed = dAvg * 2.25f + 0.01f;
+                const float maxAllowed = dAvg * 2.25f + 0.005f;
                 if (curLum > maxAllowed && curLum > 1e-5f) {
                     hColor *= (maxAllowed / curLum);
                 }
             }
-#endif
         }
 #endif
 
 #if DENOISE_PASS == 2
         const float hLum = RestirLuminance(hColor);
 #if DENOISE_REFL
-        const float hInvLumLog2E = kLog2E / max(hLum * 2.6f + 0.28f, 0.32f);
+        const float hInvLumLog2E = kLog2E / max(hLum * 2.6f, 0.01f);
 #else
         const float hInvLumLog2E = kLog2E / max(hLum * 2.8f, 0.04f);
 #endif
@@ -392,7 +391,7 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
     }
     const float centerRough = max(centerRoughOrA, 0.045f);
     #if DENOISE_PASS == 2
-        const bool skipSpatial = (centerRough < 0.16f);
+        const bool skipSpatial = (centerRough < 0.10f);
     #else
         const bool skipSpatial = (centerRough < 0.07f);
     #endif
@@ -427,7 +426,7 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
 #if DENOISE_PASS == 2
         const float centerLum = RestirLuminance(hCenter);
 #if DENOISE_REFL
-        const float invLumSigmaLog2E = kLog2E / max(centerLum * 2.6f + 0.28f, 0.32f);
+        const float invLumSigmaLog2E = kLog2E / max(centerLum * 2.6f, 0.01f);
 #else
         const float invLumSigmaLog2E = kLog2E / max(centerLum * 2.8f, 0.04f);
 #endif
@@ -523,7 +522,8 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
                             if (dot(centerNormal, UnpackNormalSnorm10(s_n[vIdx])) < varNormThresh) continue;
                             const uint2 vp = s_c[vIdx];
 #if DENOISE_REFL
-                            if (UnpackLdsAlphaOrRough(vp) <= 0.0f) continue;
+                            const float vr = UnpackLdsAlphaOrRough(vp);
+                            if (vr <= 0.0f || abs(vr - centerRough) > 0.25f) continue;
 #endif
                             const float3 vRgb = UnpackLdsRgb(vp);
                             m1 += vRgb;
@@ -537,21 +537,23 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
                     const float3 var = max(m2 * invCount - mean * mean, 0.0f);
                     float3 sigma = sqrt(var);
 #if DENOISE_REFL
+                    // Scale-invariant variance box prevents stale streaks from passing old hardcoded +0.04 floors!
                     if (mCount < 3.5f) {
-                        sigma = max(sigma, mean * 0.45f + float3(0.04f, 0.04f, 0.04f));
+                        sigma = max(sigma, mean * 0.35f + float3(1e-4f, 1e-4f, 1e-4f));
                     } else {
-                        sigma = max(sigma, mean * 0.12f + float3(0.008f, 0.008f, 0.008f));
+                        sigma = max(sigma, mean * 0.10f + float3(1e-4f, 1e-4f, 1e-4f));
                     }
-                    const float gamma = lerp(1.75f, 2.85f, saturate(centerRough));
+                    const float baseGamma = lerp(1.85f, 2.45f, saturate(centerRough));
+                    const float gamma = lerp(baseGamma, 1.45f, saturate(unjitVelPx * 0.05f));
                     const float3 clampMin = max(mean - sigma * gamma, 0.0f);
                     const float3 clampMax = mean + sigma * gamma;
                     const float3 histColor = clamp(histSample.rgb * rc.preExposureRatio, clampMin, clampMax);
-                    const float velPx = length((uv - prevUv) * float2(rc.fullResolution));
                     const float baseAlpha = saturate(asfloat(temporalAlphaBits));
-                    float alpha = lerp(baseAlpha, max(baseAlpha, 0.22f), saturate(velPx * 0.12f));
-                    alpha = lerp(max(alpha, 0.24f), alpha, smoothstep(0.0f, 0.35f, bestHistConf));
+                    // Use unjittered velocity so static cameras converge cleanly instead of inflating alpha from TAA jitter!
+                    float alpha = lerp(baseAlpha, max(baseAlpha, 0.18f), saturate(unjitVelPx * 0.04f));
+                    alpha = lerp(max(alpha, 0.30f), alpha, smoothstep(0.0f, 0.35f, bestHistConf));
                     if (centerRough < 0.08f) {
-                        alpha = max(alpha, lerp(0.09f, 0.22f, saturate(velPx * 0.15f)));
+                        alpha = max(alpha, lerp(0.08f, 0.26f, saturate(unjitVelPx * 0.08f)));
                     }
 #else
                     if (mCount < 3.5f) {
