@@ -340,7 +340,7 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
             else if (nDepthCnt >= 2.0f) {
                 const float dAvg = nDepthLumSum * rcp(nDepthCnt);
                 const float curLum = RestirLuminance(hColor);
-                const float maxAllowed = dAvg * 2.25f + 0.005f;
+                const float maxAllowed = dAvg * 2.25f + 1e-4f;
                 if (curLum > maxAllowed && curLum > 1e-5f) {
                     hColor *= (maxAllowed / curLum);
                 }
@@ -353,7 +353,7 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
 #if DENOISE_REFL
         const float hInvLumLog2E = kLog2E / max(hLum * 2.6f, 0.01f);
 #else
-        const float hInvLumLog2E = kLog2E / max(hLum * 2.8f, 0.04f);
+        const float hInvLumLog2E = kLog2E / max(hLum * 2.8f, 1e-4f);
 #endif
         const float3 hOut = Filter1D(hx, hy, true, hz, hNormal, hColor, hRough, hInvDepthLog2E, hNormalPower, resShift, true, hLum, hInvLumLog2E, false);
 #else
@@ -428,7 +428,7 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
 #if DENOISE_REFL
         const float invLumSigmaLog2E = kLog2E / max(centerLum * 2.6f, 0.01f);
 #else
-        const float invLumSigmaLog2E = kLog2E / max(centerLum * 2.8f, 0.04f);
+        const float invLumSigmaLog2E = kLog2E / max(centerLum * 2.8f, 1e-4f);
 #endif
         denoised = Filter1D(cx, cy, false, centerDepth, centerNormal, hCenter, centerRough, invDepthSigmaLog2E, normalPower, resShift, true, centerLum, invLumSigmaLog2E, true);
 #else
@@ -557,9 +557,9 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
                     }
 #else
                     if (mCount < 3.5f) {
-                        sigma = max(sigma, mean * 0.35f + float3(1e-4f, 1e-4f, 1e-4f));
+                        sigma = max(sigma, mean * 0.35f + float3(1e-5f, 1e-5f, 1e-5f));
                     } else {
-                        sigma = max(sigma, mean * 0.08f + float3(1e-4f, 1e-4f, 1e-4f));
+                        sigma = max(sigma, mean * 0.08f + float3(1e-5f, 1e-5f, 1e-5f));
                     }
                     const float gamma = lerp(2.50f, 1.70f, saturate(unjitVelPx * 0.05f));
                     const float3 clampMin = max(mean - sigma * gamma, 0.0f);

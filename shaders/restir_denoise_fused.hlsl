@@ -339,7 +339,7 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
                 // Fallback anti-firefly guard for isolated foliage/edge pixels whose neighbors fail normal threshold
                 const float dAvg = gDepthLumSum * rcp(gDepthCnt);
                 const float cur = RestirLuminance(hGi);
-                const float hiLim = dAvg * 2.25f + 0.01f;
+                const float hiLim = dAvg * 2.25f + 1e-4f;
                 if (cur > hiLim && cur > 1e-5f) {
                     hGi *= (hiLim / cur);
                 }
@@ -371,7 +371,7 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
         float3 outGi, outRefl;
 #if DENOISE_PASS == 2
         const float hGiLum = RestirLuminance(hGi);
-        const float hGiInvLum = kLog2E / max(hGiLum * 2.8f, 0.04f);
+        const float hGiInvLum = kLog2E / max(hGiLum * 2.8f, 1e-4f);
         const float hReflLum = RestirLuminance(hRefl);
         const float hReflInvLum = kLog2E / max(hReflLum * 2.6f, 0.01f);
         Filter1DDual(hx, hy, true, hz, hNormal, hGi, hRefl, hRough, doRefl,
@@ -431,7 +431,7 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     float3 outGi, outRefl;
 #if DENOISE_PASS == 2
     const float cGiLum = RestirLuminance(hGiC);
-    const float cGiInvLum = kLog2E / max(cGiLum * 2.8f, 0.04f);
+    const float cGiInvLum = kLog2E / max(cGiLum * 2.8f, 1e-4f);
     const float cReflLum = RestirLuminance(hReflC);
     const float cReflInvLum = kLog2E / max(cReflLum * 2.6f, 0.01f);
     Filter1DDual(cx, cy, false, centerDepth, centerNormal, hGiC, hReflC, cRough, doRefl,
@@ -554,8 +554,8 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
                         float3 sigma = sqrt(var);
                         // Scale-invariant variance box prevents huge additive floors from passing stale ghost blobs!
                         sigma = (gCnt < 3.5f)
-                            ? max(sigma, mean * 0.35f + float3(1e-4f, 1e-4f, 1e-4f))
-                            : max(sigma, mean * 0.08f + float3(1e-4f, 1e-4f, 1e-4f));
+                            ? max(sigma, mean * 0.35f + float3(1e-5f, 1e-5f, 1e-5f))
+                            : max(sigma, mean * 0.08f + float3(1e-5f, 1e-5f, 1e-5f));
                         const float gamma = lerp(2.50f, 1.70f, saturate(unjitVelPx * 0.05f));
                         const float3 hc = clamp(gh.rgb * rc.preExposureRatio, max(mean - sigma * gamma, 0.0f), mean + sigma * gamma);
                         const float baseA = saturate(asfloat(giAlphaBits));

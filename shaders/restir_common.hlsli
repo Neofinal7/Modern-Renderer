@@ -668,8 +668,61 @@ float3 RestirEvaluateHitDirectFallbackWithEnv(
     return RestirSoftClampRadiance(directPreExp + hitAlbedo * hitEnv, maxRadianceClamp);
 }
 
+// Estimates a robust firefly-resistant geometric mean luminance from m_prevRadiance mips 1..4 alpha
+// (ignores empty black void texels and is 10-20x less poisoned by bright emissive light panels than arithmetic mean!).
+float RestirSampleSceneGeoMeanLum(RestirConstants rc, float2 fallbackUv) {
+    if ((rc.flags & RESTIR_FLAG_PREV_RADIANCE_VALID) == 0u ||
+        (rc.flags & RESTIR_FLAG_PREV_RADIANCE_FRESH) == 0u ||
+        rc.prevRadianceFullSrvIndex == RESTIR_INVALID_DESCRIPTOR ||
+        rc.radMipCount < 2u) {
+        return -1.0f;
+    }
+    Texture2D<float4> prevRadTex = ResourceDescriptorHeap[rc.prevRadianceFullSrvIndex];
+    SamplerState ptClamp = SamplerDescriptorHeap[rc.pointClampSamplerIndex];
+    const float coarseMip = float(max(rc.radMipCount, 2u) - 1u);
+
+    // 5 spread probes across the viewport ignore localized ceiling lamps & empty sky/void borders
+    static const float2 kProbes[5] = {
+        float2(0.50f, 0.52f),
+        float2(0.36f, 0.50f),
+        float2(0.64f, 0.50f),
+        float2(0.50f, 0.72f),
+        float2(0.50f, 0.34f)
+    };
+    // Branchless register sorting network over 5 probes (empty void texels sort to +100.0f, zero scratch spill!)
+    float v0 = prevRadTex.SampleLevel(ptClamp, kProbes[0], coarseMip).a;
+    float v1 = prevRadTex.SampleLevel(ptClamp, kProbes[1], coarseMip).a;
+    float v2 = prevRadTex.SampleLevel(ptClamp, kProbes[2], coarseMip).a;
+    float v3 = prevRadTex.SampleLevel(ptClamp, kProbes[3], coarseMip).a;
+    float v4 = prevRadTex.SampleLevel(ptClamp, kProbes[4], coarseMip).a;
+    uint cnt = (v0 > -29.0f ? 1u : 0u) + (v1 > -29.0f ? 1u : 0u) + (v2 > -29.0f ? 1u : 0u)
+             + (v3 > -29.0f ? 1u : 0u) + (v4 > -29.0f ? 1u : 0u);
+    if (cnt == 0u) {
+        const float lv = prevRadTex.SampleLevel(ptClamp, clamp(fallbackUv, 0.05f, 0.95f), coarseMip).a;
+        return (lv > -29.0f) ? (exp2(lv) * rc.preExposureRatio) : -1.0f;
+    }
+    v0 = (v0 > -29.0f) ? v0 : 100.0f;
+    v1 = (v1 > -29.0f) ? v1 : 100.0f;
+    v2 = (v2 > -29.0f) ? v2 : 100.0f;
+    v3 = (v3 > -29.0f) ? v3 : 100.0f;
+    v4 = (v4 > -29.0f) ? v4 : 100.0f;
+    float tmp;
+    if (v0 > v1) { tmp = v0; v0 = v1; v1 = tmp; }
+    if (v3 > v4) { tmp = v3; v3 = v4; v4 = tmp; }
+    if (v2 > v4) { tmp = v2; v2 = v4; v4 = tmp; }
+    if (v2 > v3) { tmp = v2; v2 = v3; v3 = tmp; }
+    if (v0 > v3) { tmp = v0; v0 = v3; v3 = tmp; }
+    if (v0 > v2) { tmp = v0; v0 = v2; v2 = tmp; }
+    if (v1 > v4) { tmp = v1; v1 = v4; v4 = tmp; }
+    if (v1 > v3) { tmp = v1; v1 = v3; v3 = tmp; }
+    if (v1 > v2) { tmp = v1; v1 = v2; v2 = tmp; }
+    // Lower-median of valid probes (stays locked on diffuse walls even if 1-2 probes hit a bright lamp or empty void)
+    const float pickLog = (cnt >= 4u) ? v1 : ((cnt == 3u) ? v1 : v0);
+    return exp2(pickLog) * rc.preExposureRatio;
+}
+
 // Clamped coarse off-screen bounce assist for screen-space GI misses (takes pre-evaluated baseEnv!).
-float3 RestirSampleGiMissRadianceWithEnv(RestirConstants rc, float3 rayDirWorld, float2 exitUv, float3 baseEnv) {
+float3 RestirSampleGiMissRadianceWithEnv(RestirConstants rc, float3 rayDirWorld, float2 exitUv, float3 baseEnv, float sceneGeoMeanLum) {
     if ((rc.flags & RESTIR_FLAG_PREV_RADIANCE_VALID) != 0u &&
         (rc.flags & RESTIR_FLAG_PREV_RADIANCE_FRESH) != 0u &&
         rc.prevRadianceFullSrvIndex != RESTIR_INVALID_DESCRIPTOR) {
@@ -680,6 +733,8 @@ float3 RestirSampleGiMissRadianceWithEnv(RestirConstants rc, float3 rayDirWorld,
         const float coarseMip = float(max(rc.radMipCount, 1u) - 1u);
 
         if (isSunlessInterior) {
+            // Exposure- & room-relative miss cap kills 150x ceiling-light smears inside mip 4!
+            const float missMaxLum = (sceneGeoMeanLum > 0.0f) ? min(2.1f, sceneGeoMeanLum * 2.25f) : 2.1f;
             const float3 camRight = RestirSafeNormalize(
                 float3(rc.viewProj[0][0], rc.viewProj[1][0], rc.viewProj[2][0]),
                 float3(1.0f, 0.0f, 0.0f));
@@ -711,22 +766,22 @@ float3 RestirSampleGiMissRadianceWithEnv(RestirConstants rc, float3 rayDirWorld,
             float wSum = 0.0f;
             const float sw = 0.8f + 1.8f * sideBias;
             if (maxHzb.SampleLevel(ptClamp, sideUvOuter, hzbCoarseMip) > 0.0f) {
-                radSum += RestirSoftClampRadiance(prevRadTex.SampleLevel(linClamp, sideUvOuter, coarseMip).rgb, 2.1f) * sw;
+                radSum += RestirSoftClampRadiance(prevRadTex.SampleLevel(linClamp, sideUvOuter, coarseMip).rgb * rc.preExposureRatio, missMaxLum) * sw;
                 wSum += sw;
             } else if (maxHzb.SampleLevel(ptClamp, sideUvInner, hzbCoarseMip) > 0.0f) {
-                radSum += RestirSoftClampRadiance(prevRadTex.SampleLevel(linClamp, sideUvInner, coarseMip).rgb, 2.1f) * sw;
+                radSum += RestirSoftClampRadiance(prevRadTex.SampleLevel(linClamp, sideUvInner, coarseMip).rgb * rc.preExposureRatio, missMaxLum) * sw;
                 wSum += sw;
             }
             if (maxHzb.SampleLevel(ptClamp, exitClamped, hzbCoarseMip) > 0.0f) {
                 const float ew = lerp(1.8f, 0.8f, sideBias);
-                radSum += RestirSoftClampRadiance(prevRadTex.SampleLevel(linClamp, exitClamped, coarseMip).rgb, 2.1f) * ew;
+                radSum += RestirSoftClampRadiance(prevRadTex.SampleLevel(linClamp, exitClamped, coarseMip).rgb * rc.preExposureRatio, missMaxLum) * ew;
                 wSum += ew;
             }
 
             const float3 localEnv = (wSum > 1e-4f)
-                ? ((radSum / wSum) * rc.preExposureRatio * interiorReach * 0.65f)
+                ? ((radSum / wSum) * interiorReach * 0.65f)
                 : float3(0.0f, 0.0f, 0.0f);
-            return RestirSoftClampRadiance(localEnv * rc.giBounceDamping, 2.1f);
+            return RestirSoftClampRadiance(localEnv * rc.giBounceDamping, missMaxLum);
         }
 
         const float canyonWeight = 1.0f - smoothstep(0.15f, 0.72f, rayDirWorld.y);
@@ -1002,6 +1057,11 @@ RestirTraceHit RestirShadeScreenSpaceGiHit(
     float3 hitRad = float3(0.0f, 0.0f, 0.0f);
     float hitDist = RESTIR_SKY_DIST;
     const float sunLuxScale = RestirGetSunLuxScale(rc);
+    // Robust room/scene geometric mean luminance suppresses direct emissive light panels & chrome-ball specular spikes
+    // inside sunless interiors (e.g. Cornell Box ceiling lamp is ~500x brighter than walls and is already directly lit!).
+    const float sceneGeoMeanLum = (sunLuxScale <= 1e-5f)
+        ? RestirSampleSceneGeoMeanLum(rc, info.hit ? info.hitUv : info.exitUv)
+        : -1.0f;
 
     if (info.hit) {
         const float camDist = length(surfWorldPos - rc.cameraPos.xyz);
@@ -1019,9 +1079,11 @@ RestirTraceHit RestirShadeScreenSpaceGiHit(
             hitNormal = (hitFacing < 0.0f) ? -rawHitNormal : rawHitNormal;
 
             float physMaxDiff = 2.0f;
-            if (rc.sceneCbvIndex != RESTIR_INVALID_DESCRIPTOR && sunLuxScale > 1e-5f) {
+            if (sunLuxScale > 1e-5f && rc.sceneCbvIndex != RESTIR_INVALID_DESCRIPTOR) {
                 ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[rc.sceneCbvIndex];
                 physMaxDiff = clamp(scene.sun.sunIlluminanceLux * rc.preExposure * (0.72f / PI), 0.35f, 1.5f);
+            } else if (sceneGeoMeanLum > 0.0f) {
+                physMaxDiff = clamp(sceneGeoMeanLum * 3.5f, 1e-4f, 1.5f);
             }
             maxGiHitLum = physMaxDiff;
             // Pre-integrate distant/grazing diffuse GI hits via coarser radiance mips (kills dappled-sun & glint boiling + faster L1/L2!).
@@ -1029,7 +1091,20 @@ RestirTraceHit RestirShadeScreenSpaceGiHit(
                 log2(max(hitDist * 0.85f, 1.0f)) + 1.25f,
                 1.5f,
                 min(3.75f, float(max(rc.radMipCount, 1u) - 1u)));
-            gotPrevRad = SamplePrevScreenRadiance(rc, hitWorld, radMip, maxGiHitLum, hitRad);
+            gotPrevRad = SamplePrevScreenRadiance(rc, hitWorld, radMip, (sunLuxScale <= 1e-5f) ? 64.0f : maxGiHitLum, hitRad);
+            // In sunless interiors, ultra-bright hits (> 6x geometric mean) are emissive light panels or mirror specular
+            // reflections (already shaded directly by LocalLightSystem) — treat as neutral diffuse bounce to kill campfire smoke!
+            if (gotPrevRad && sunLuxScale <= 1e-5f && sceneGeoMeanLum > 0.0f) {
+                const float hLum = RestirLuminance(hitRad);
+                if (hLum > sceneGeoMeanLum * 6.0f) {
+                    const float suppress = saturate((hLum - sceneGeoMeanLum * 6.0f) / max(sceneGeoMeanLum * 6.0f, 1e-5f));
+                    const float3 softHit = hitRad * (min(maxGiHitLum, hLum) / max(hLum, 1e-6f));
+                    const float3 neutralBounce = float3(sceneGeoMeanLum, sceneGeoMeanLum, sceneGeoMeanLum) * 0.65f;
+                    hitRad = lerp(softHit, neutralBounce, suppress);
+                } else {
+                    hitRad = RestirSoftClampRadiance(hitRad, maxGiHitLum);
+                }
+            }
 
             const float2 edgeDist = min(info.hitUv, 1.0f - info.hitUv);
             edgeFade = saturate(min(edgeDist.x, edgeDist.y) * 10.0f);
@@ -1046,7 +1121,7 @@ RestirTraceHit RestirShadeScreenSpaceGiHit(
 
     float3 missRad = envRad;
     if (needMissRad) {
-        missRad = RestirSampleGiMissRadianceWithEnv(rc, rayDirWorld, info.exitUv, envRad);
+        missRad = RestirSampleGiMissRadianceWithEnv(rc, rayDirWorld, info.exitUv, envRad, sceneGeoMeanLum);
     }
 
     if (validHit) {

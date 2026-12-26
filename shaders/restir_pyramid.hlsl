@@ -30,6 +30,25 @@ groupshared float s_maxB[8][8];
 
 groupshared float3 s_radA[16][16];
 groupshared float3 s_radB[8][8];
+groupshared float  s_logA[16][16];
+groupshared float  s_logB[8][8];
+
+static const float kRestirLogEmpty = -30.0f;
+
+float RestirLogLum(float3 c) {
+    const float l = RestirLuminance(c);
+    return (l > 1e-6f) ? clamp(log2(l), -20.0f, 6.0f) : kRestirLogEmpty;
+}
+
+float RestirAvgLog4(float a, float b, float c, float d) {
+    float s = 0.0f;
+    float cnt = 0.0f;
+    if (a > -29.0f) { s += a; cnt += 1.0f; }
+    if (b > -29.0f) { s += b; cnt += 1.0f; }
+    if (c > -29.0f) { s += c; cnt += 1.0f; }
+    if (d > -29.0f) { s += d; cnt += 1.0f; }
+    return (cnt > 0.0f) ? (s * rcp(cnt)) : kRestirLogEmpty;
+}
 
 // Root constants:
 // r0=srcDepthSrv, r1=gbufCSrv, r2=traceGbufUav (R32G32B32A32_UINT: depth, shadedN, geoN, rough),
@@ -427,6 +446,7 @@ void RestirBuildRadianceMipCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThrea
     const uint ly = gtid.y;
 
     float3 avg1 = float3(0.0f, 0.0f, 0.0f);
+    float log1 = kRestirLogEmpty;
     if (dtid.x < mip1W && dtid.y < mip1H) {
         Texture2D<float4> srcHdr = ResourceDescriptorHeap[srcHdrSrv];
         RWTexture2D<float4> out0 = ResourceDescriptorHeap[mip0Uav];
@@ -440,24 +460,34 @@ void RestirBuildRadianceMipCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThrea
         out0[uint2(sx, sy)] = float4(c00, 1.0f);
         float3 sum = c00;
         float cnt = 1.0f;
+        float lSum = 0.0f;
+        float lCnt = 0.0f;
+        const float l00 = RestirLogLum(c00);
+        if (l00 > -29.0f) { lSum += l00; lCnt += 1.0f; }
 
         if (hasX1) {
             const float3 c10 = RestirSoftClampRadiance(srcHdr.Load(int3(int2(sx + 1u, sy), 0)).rgb, 64.0f);
             out0[uint2(sx + 1u, sy)] = float4(c10, 1.0f);
             sum += c10;
             cnt += 1.0f;
+            const float l10 = RestirLogLum(c10);
+            if (l10 > -29.0f) { lSum += l10; lCnt += 1.0f; }
         }
         if (hasY1) {
             const float3 c01 = RestirSoftClampRadiance(srcHdr.Load(int3(int2(sx, sy + 1u), 0)).rgb, 64.0f);
             out0[uint2(sx, sy + 1u)] = float4(c01, 1.0f);
             sum += c01;
             cnt += 1.0f;
+            const float l01 = RestirLogLum(c01);
+            if (l01 > -29.0f) { lSum += l01; lCnt += 1.0f; }
         }
         if (hasX1 && hasY1) {
             const float3 c11 = RestirSoftClampRadiance(srcHdr.Load(int3(int2(sx + 1u, sy + 1u), 0)).rgb, 64.0f);
             out0[uint2(sx + 1u, sy + 1u)] = float4(c11, 1.0f);
             sum += c11;
             cnt += 1.0f;
+            const float l11 = RestirLogLum(c11);
+            if (l11 > -29.0f) { lSum += l11; lCnt += 1.0f; }
         }
 
         const bool extraX = ((fullW & 1u) != 0u) && (dtid.x + 1u == mip1W) && (sx + 2u < fullW);
@@ -484,13 +514,15 @@ void RestirBuildRadianceMipCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThrea
         }
 
         avg1 = sum / cnt;
+        log1 = (lCnt > 0.0f) ? (lSum / lCnt) : kRestirLogEmpty;
         if (mipCount >= 2u && mip1Uav != RESTIR_INVALID_DESCRIPTOR) {
             RWTexture2D<float4> out1 = ResourceDescriptorHeap[mip1Uav];
-            out1[dtid.xy] = float4(avg1, 1.0f);
+            out1[dtid.xy] = float4(avg1, log1);
         }
     }
 
     s_radA[ly][lx] = avg1;
+    s_logA[ly][lx] = log1;
     if (mipCount < 3u) {
         return;
     }
@@ -507,18 +539,21 @@ void RestirBuildRadianceMipCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThrea
         const uint px = gid.x * 8u + lx;
         const uint py = gid.y * 8u + ly;
         float3 avg2 = float3(0.0f, 0.0f, 0.0f);
+        float log2v = kRestirLogEmpty;
         if (px < mip2W && py < mip2H) {
             const uint slx = lx * 2u;
             const uint sly = ly * 2u;
             const uint slx1 = min(slx + ((px * 2u + 1u < mip1W) ? 1u : 0u), 15u);
             const uint sly1 = min(sly + ((py * 2u + 1u < mip1H) ? 1u : 0u), 15u);
             avg2 = 0.25f * (s_radA[sly][slx] + s_radA[sly][slx1] + s_radA[sly1][slx] + s_radA[sly1][slx1]);
+            log2v = RestirAvgLog4(s_logA[sly][slx], s_logA[sly][slx1], s_logA[sly1][slx], s_logA[sly1][slx1]);
             if (mip2Uav != RESTIR_INVALID_DESCRIPTOR) {
                 RWTexture2D<float4> out2 = ResourceDescriptorHeap[mip2Uav];
-                out2[uint2(px, py)] = float4(avg2, 1.0f);
+                out2[uint2(px, py)] = float4(avg2, log2v);
             }
         }
         s_radB[ly][lx] = avg2;
+        s_logB[ly][lx] = log2v;
     }
     if (mipCount < 4u) {
         return;
@@ -529,18 +564,21 @@ void RestirBuildRadianceMipCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThrea
         const uint px = gid.x * 4u + lx;
         const uint py = gid.y * 4u + ly;
         float3 avg3 = float3(0.0f, 0.0f, 0.0f);
+        float log3v = kRestirLogEmpty;
         if (px < mip3W && py < mip3H) {
             const uint slx = lx * 2u;
             const uint sly = ly * 2u;
             const uint slx1 = min(slx + ((px * 2u + 1u < mip2W) ? 1u : 0u), 7u);
             const uint sly1 = min(sly + ((py * 2u + 1u < mip2H) ? 1u : 0u), 7u);
             avg3 = 0.25f * (s_radB[sly][slx] + s_radB[sly][slx1] + s_radB[sly1][slx] + s_radB[sly1][slx1]);
+            log3v = RestirAvgLog4(s_logB[sly][slx], s_logB[sly][slx1], s_logB[sly1][slx], s_logB[sly1][slx1]);
             if (mip3Uav != RESTIR_INVALID_DESCRIPTOR) {
                 RWTexture2D<float4> out3 = ResourceDescriptorHeap[mip3Uav];
-                out3[uint2(px, py)] = float4(avg3, 1.0f);
+                out3[uint2(px, py)] = float4(avg3, log3v);
             }
         }
         s_radA[ly][lx] = avg3;
+        s_logA[ly][lx] = log3v;
     }
     if (mipCount < 5u) {
         return;
@@ -556,9 +594,10 @@ void RestirBuildRadianceMipCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThrea
             const uint slx1 = min(slx + ((px * 2u + 1u < mip3W) ? 1u : 0u), 3u);
             const uint sly1 = min(sly + ((py * 2u + 1u < mip3H) ? 1u : 0u), 3u);
             const float3 avg4 = 0.25f * (s_radA[sly][slx] + s_radA[sly][slx1] + s_radA[sly1][slx] + s_radA[sly1][slx1]);
+            const float log4v = RestirAvgLog4(s_logA[sly][slx], s_logA[sly][slx1], s_logA[sly1][slx], s_logA[sly1][slx1]);
             if (mip4Uav != RESTIR_INVALID_DESCRIPTOR) {
                 RWTexture2D<float4> out4 = ResourceDescriptorHeap[mip4Uav];
-                out4[uint2(px, py)] = float4(avg4, 1.0f);
+                out4[uint2(px, py)] = float4(avg4, log4v);
             }
         }
     }

@@ -82,9 +82,16 @@ void RestirGiInitialTemporalCS(uint3 dtid : SV_DispatchThreadID) {
         rc, scene.viewProj, scene.invViewProj, worldPos, geoNormal, rayOrigin, rayDir, rc.maxRayDistance, jitter);
 #endif
 
-    const float physGiRadClamp = (scene.sun.sunIlluminanceLux > 1.0f)
-        ? clamp(scene.sun.sunIlluminanceLux * rc.preExposure * (0.95f / PI), 0.45f, 2.0f)
-        : 1.5f;
+    const bool isSunlit = (scene.sun.sunIlluminanceLux > 1.0f);
+    float physGiRadClamp = 1.5f;
+    if (isSunlit) {
+        physGiRadClamp = clamp(scene.sun.sunIlluminanceLux * rc.preExposure * (0.95f / PI), 0.45f, 2.0f);
+    } else {
+        const float roomGMean = RestirSampleSceneGeoMeanLum(rc, uv);
+        if (roomGMean > 0.0f) {
+            physGiRadClamp = clamp(roomGMean * 4.0f, 1e-4f, 1.5f);
+        }
+    }
     const float3 candRad = RestirSoftClampRadiance(hit.radiance, physGiRadClamp);
     const float candLum = RestirLuminance(candRad);
     const float candCos = max(dot(giNormal, rayDir), 0.05f);
@@ -182,7 +189,7 @@ void RestirGiInitialTemporalCS(uint3 dtid : SV_DispatchThreadID) {
                             const float prevPHat = EvalGiTargetPdf(prevRad, giNormal, prevDir);
                             // Cap shifted single-sample weight so dim->bright transitions cannot blow up W!
                             const float rawPerSampleW = prevPHat * min(pr.W, kGiMaxWeight) * jac;
-                            const float boundedPerSampleW = min(rawPerSampleW, max(prevLum, candLum) * 3.5f + 0.005f);
+                            const float boundedPerSampleW = min(rawPerSampleW, max(prevLum, candLum) * 3.5f + 1e-5f);
                             const float prevWeight = boundedPerSampleW * float(prevM);
                             if (prevWeight > 0.0f && !isnan(prevWeight) && !isinf(prevWeight)) {
                                 wSum += prevWeight;
