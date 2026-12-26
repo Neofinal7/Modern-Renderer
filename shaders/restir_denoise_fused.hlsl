@@ -277,6 +277,8 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
         if (hy >= 1u && hy < (TILE_DIM - 1u)) {
             float3 gSum = float3(0.0f, 0.0f, 0.0f);
             float gLumSum = 0.0f, gLumSqSum = 0.0f, gCnt = 0.0f;
+            float3 gDepthSum = float3(0.0f, 0.0f, 0.0f);
+            float gDepthLumSum = 0.0f, gDepthCnt = 0.0f;
             float3 rSum = float3(0.0f, 0.0f, 0.0f);
             float rLumSum = 0.0f, rLumSqSum = 0.0f, rCnt = 0.0f;
             const float gMaxZ = giDepthSigma * 2.2f;
@@ -292,10 +294,11 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
                     if (fz <= 0.0f) continue;
                     const float dz = abs(fz - hz);
                     if (dz > gMaxZ) continue;
-                    if (dot(hNormal, UnpackNormalSnorm10(s_n[fIdx])) < preNormThresh) continue;
-
                     const float3 fg = UnpackLdsRgb(s_cGi[fIdx]);
                     const float fgl = RestirLuminance(fg);
+                    gDepthSum += fg; gDepthLumSum += fgl; gDepthCnt += 1.0f;
+                    if (dot(hNormal, UnpackNormalSnorm10(s_n[fIdx])) < preNormThresh) continue;
+
                     gSum += fg; gLumSum += fgl; gLumSqSum += fgl * fgl; gCnt += 1.0f;
 
                     if (doRefl && dz <= rMaxZ) {
@@ -313,12 +316,21 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
                 const float avg = gLumSum * inv;
                 const float sd = sqrt(max(gLumSqSum * inv - avg * avg, 0.0f));
                 const float cur = RestirLuminance(hGi);
-                const float hiLim = min(avg + sd * 1.65f + 0.04f, max(avg * 1.90f + 0.05f, 0.12f));
-                const float loLim = max(0.0f, avg - sd * 1.75f - 0.02f);
+                // Scale-invariant winsorized clamp (works identically across daylight/night/interior pre-exposures!)
+                const float hiLim = avg + max(sd * 1.50f, avg * 0.45f) + 1e-4f;
+                const float loLim = max(0.0f, avg - max(sd * 1.75f, avg * 0.55f));
                 if (cur > hiLim && cur > 1e-5f) {
                     hGi *= (hiLim / cur);
-                } else if (cur < loLim && avg > 0.02f) {
+                } else if (cur < loLim && avg > 1e-4f) {
                     hGi = lerp(hGi, gSum * inv, 0.55f);
+                }
+            } else if (gDepthCnt >= 2.0f) {
+                // Fallback anti-firefly guard for isolated foliage/edge pixels whose neighbors fail normal threshold
+                const float dAvg = gDepthLumSum * rcp(gDepthCnt);
+                const float cur = RestirLuminance(hGi);
+                const float hiLim = dAvg * 2.25f + 0.01f;
+                if (cur > hiLim && cur > 1e-5f) {
+                    hGi *= (hiLim / cur);
                 }
             }
             if (doRefl && rCnt >= 2.0f) {
@@ -340,7 +352,7 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
         float3 outGi, outRefl;
 #if DENOISE_PASS == 2
         const float hGiLum = RestirLuminance(hGi);
-        const float hGiInvLum = kLog2E / max(hGiLum * 2.6f + 0.28f, 0.32f);
+        const float hGiInvLum = kLog2E / max(hGiLum * 2.8f, 0.04f);
         const float hReflLum = RestirLuminance(hRefl);
         const float hReflInvLum = kLog2E / max(hReflLum * 2.6f + 0.28f, 0.32f);
         Filter1DDual(hx, hy, true, hz, hNormal, hGi, hRefl, hRough, doRefl,
@@ -400,7 +412,7 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     float3 outGi, outRefl;
 #if DENOISE_PASS == 2
     const float cGiLum = RestirLuminance(hGiC);
-    const float cGiInvLum = kLog2E / max(cGiLum * 2.6f + 0.28f, 0.32f);
+    const float cGiInvLum = kLog2E / max(cGiLum * 2.8f, 0.04f);
     const float cReflLum = RestirLuminance(hReflC);
     const float cReflInvLum = kLog2E / max(cReflLum * 2.6f + 0.28f, 0.32f);
     Filter1DDual(cx, cy, false, centerDepth, centerNormal, hGiC, hReflC, cRough, doRefl,
@@ -422,13 +434,14 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 
         float2 prevUv;
         float expectedPrevZ;
-        if (RestirReprojectPrevFullUv(rc, uv, worldPos, prevUv, expectedPrevZ)) {
+        float unjitVelPx;
+        if (RestirReprojectPrevFullUvEx(rc, uv, worldPos, prevUv, expectedPrevZ, unjitVelPx)) {
             const float2 prevTraceCoord = RestirFullUvToTraceCoord(rc, prevUv);
             const int2 nearestTpx = clamp(int2(round(prevTraceCoord)), int2(0, 0), maxCoord);
             Texture2D<uint4> prevDnTex = ResourceDescriptorHeap[rc.prevTraceDepthNormalSrvIndex];
 
-            const float depthThresh = 0.09f * resDepthScale;
-            const float normThresh = (resShift >= 2u) ? 0.72f : ((resShift == 1u) ? 0.76f : 0.82f);
+            const float depthThresh = 0.045f * resDepthScale;
+            const float normThresh = (resShift >= 2u) ? 0.72f : ((resShift == 1u) ? 0.78f : 0.84f);
 
             bool histGeoValid = false;
             float bestHistConf = 0.0f;
@@ -442,6 +455,10 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
                 if (pz > 0.0f && relZ < depthThresh && nd > normThresh) {
                     histGeoValid = true;
                     bestHistConf = saturate(1.0f - relZ / depthThresh) * saturate((nd - normThresh) / max(1.0f - normThresh, 0.05f));
+                    // Snap to exact texel center on static camera to prevent bilinear jitter swimming/blur!
+                    if (unjitVelPx < 0.05f) {
+                        bestSampleCoord = float2(nearestTpx);
+                    }
                 }
             }
 
@@ -516,13 +533,15 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
                         const float3 mean = gM1 * invC;
                         const float3 var = max(gM2 * invC - mean * mean, 0.0f);
                         float3 sigma = sqrt(var);
+                        // Scale-invariant variance box prevents huge additive floors from passing stale ghost blobs!
                         sigma = (gCnt < 3.5f)
-                            ? max(sigma, mean * 0.45f + float3(0.04f, 0.04f, 0.04f))
-                            : max(sigma, mean * 0.12f + float3(0.008f, 0.008f, 0.008f));
-                        const float3 hc = clamp(gh.rgb * rc.preExposureRatio, max(mean - sigma * 2.50f, 0.0f), mean + sigma * 2.50f);
+                            ? max(sigma, mean * 0.35f + float3(1e-4f, 1e-4f, 1e-4f))
+                            : max(sigma, mean * 0.08f + float3(1e-4f, 1e-4f, 1e-4f));
+                        const float gamma = lerp(2.50f, 1.70f, saturate(unjitVelPx * 0.05f));
+                        const float3 hc = clamp(gh.rgb * rc.preExposureRatio, max(mean - sigma * gamma, 0.0f), mean + sigma * gamma);
                         const float baseA = saturate(asfloat(giAlphaBits));
-                        float alpha = lerp(baseA, max(baseA, 0.22f), saturate(velPx * 0.12f));
-                        alpha = lerp(max(alpha, 0.24f), alpha, confBlend);
+                        float alpha = lerp(baseA, max(baseA, 0.11f), saturate(unjitVelPx * 0.03f));
+                        alpha = lerp(max(alpha, 0.30f), alpha, confBlend);
                         outGi = lerp(hc, outGi, alpha);
                     }
                 }

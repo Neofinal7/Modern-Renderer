@@ -22,7 +22,7 @@ struct RestirGiReflectionsParams {
     float giIntensity = 1.0f;
     float reflIntensity = 1.0f;
     float maxRayDistance = 24.0f;
-    float giBounceDamping = 0.94f;
+    float giBounceDamping = 0.86f;
     float reflRoughnessCutoff = 0.94f; // Matches smoothstep(0.74, 0.94, roughness) in eterna_poly_pbr.hlsli
     float preExposure = 1.0f;
     uint32_t frameIndex = 0u;

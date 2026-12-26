@@ -333,16 +333,18 @@ uint2 RestirTraceToFullPx(RestirConstants rc, uint2 tracePx) {
 }
 
 // Reprojects a current jittered full-res UV & worldPos into previous frame's jitter-matched UV
-// using exact unjittered motion vectors (0.000 px drift on static cameras even with TAA jitter!).
-bool RestirReprojectPrevFullUv(
+// using exact previous-frame jitter (prevUnjitteredUv + prevJitterUv), and outputs unjittered screen velocity in pixels.
+bool RestirReprojectPrevFullUvEx(
     RestirConstants rc,
     float2 currFullUv,
     float3 worldPos,
     out float2 outPrevFullUv,
-    out float outExpectedPrevDepth)
+    out float outExpectedPrevDepth,
+    out float outUnjitVelPx)
 {
     outPrevFullUv = float2(-1.0f, -1.0f);
     outExpectedPrevDepth = 0.0f;
+    outUnjitVelPx = 0.0f;
     const float4 prevClip = mul(float4(worldPos, 1.0f), rc.prevViewProj);
     if (prevClip.w <= 1e-5f) {
         return false;
@@ -351,10 +353,21 @@ bool RestirReprojectPrevFullUv(
     const float2 prevNdc = prevClip.xy * invW;
     const float2 prevUnjitteredUv = float2(prevNdc.x * 0.5f + 0.5f, 0.5f - prevNdc.y * 0.5f);
     const float2 currUnjitteredUv = currFullUv - rc.currJitterUv;
-    const float2 velocityUv = currUnjitteredUv - prevUnjitteredUv;
-    outPrevFullUv = currFullUv - velocityUv;
+    outUnjitVelPx = length((currUnjitteredUv - prevUnjitteredUv) * float2(rc.fullResolution));
+    outPrevFullUv = prevUnjitteredUv + rc.prevJitterUv;
     outExpectedPrevDepth = saturate(prevClip.z * invW);
     return all(outPrevFullUv >= 0.0f) && all(outPrevFullUv <= 1.0f);
+}
+
+bool RestirReprojectPrevFullUv(
+    RestirConstants rc,
+    float2 currFullUv,
+    float3 worldPos,
+    out float2 outPrevFullUv,
+    out float outExpectedPrevDepth)
+{
+    float unjitVelPx;
+    return RestirReprojectPrevFullUvEx(rc, currFullUv, worldPos, outPrevFullUv, outExpectedPrevDepth, unjitVelPx);
 }
 
 // Exact mapping from full-res UV to continuous trace-res texel index (0..traceRes-1), exact for odd viewports (e.g. 1920x991).
@@ -716,16 +729,16 @@ float3 RestirSampleGiMissRadianceWithEnv(RestirConstants rc, float3 rayDirWorld,
             return RestirSoftClampRadiance(localEnv * rc.giBounceDamping, 2.1f);
         }
 
-        const float canyonWeight = 1.0f - smoothstep(0.35f, 0.88f, rayDirWorld.y);
+        const float canyonWeight = 1.0f - smoothstep(0.15f, 0.72f, rayDirWorld.y);
         if (canyonWeight > 0.01f) {
-            const float2 clampedUv = clamp(exitUv, float2(0.04f, 0.04f), float2(0.96f, 0.96f));
+            const float2 clampedUv = clamp(exitUv, float2(0.08f, 0.08f), float2(0.92f, 0.92f));
             const float3 edgeRad = prevRadTex.SampleLevel(linClamp, clampedUv, coarseMip).rgb * rc.preExposureRatio;
             const float safeBaseLum = max(baseLum, 1e-4f);
             const float edgeLum = RestirLuminance(edgeRad);
-            const float energyConf = smoothstep(safeBaseLum * 0.28f, safeBaseLum * 1.05f, edgeLum);
-            const float maxAllowedLum = max(safeBaseLum * 2.8f, 0.22f);
-            const float3 safeEdgeRad = RestirSoftClampRadiance(edgeRad * 0.90f, maxAllowedLum);
-            return lerp(baseEnv, safeEdgeRad, canyonWeight * energyConf * 0.65f);
+            const float energyConf = smoothstep(safeBaseLum * 0.25f, safeBaseLum * 1.0f, edgeLum);
+            const float maxAllowedLum = max(safeBaseLum * 2.0f, 0.16f);
+            const float3 safeEdgeRad = RestirSoftClampRadiance(edgeRad * 0.85f, maxAllowedLum);
+            return lerp(baseEnv, safeEdgeRad, canyonWeight * energyConf * 0.25f);
         }
     }
     return baseEnv;
@@ -868,7 +881,7 @@ RestirSsHitInfo RestirMarchScreenSpaceGi(
     const float2 mip0Dims = di0.xy;
     const float2 mip0Inv = di0.zw;
     // Keep raymarch loop decoupled from post-loop shading in DXC/driver compiler so register pressure stays low
-    const uint kGiHzbSteps = 24u;
+    const uint kGiHzbSteps = 22u;
     uint giLoopIters = 0u;
 
     [loop]
@@ -923,9 +936,10 @@ RestirSsHitInfo RestirMarchScreenSpaceGi(
     }
 
     if (foundHit) {
-        // 3-step mip-0 binary refinement pins exact wall/object surface
+        // 3-step exact FP32 mip-0 binary refinement confirms real geometry hit (eliminates phantom 4x4 maxHzb hits!).
         float tLo = hitTLo;
         float tHi = hitTHi;
+        bool refinedHit = false;
         [unroll]
         for (uint r = 0u; r < 3u; ++r) {
             const float tMid = 0.5f * (tLo + tHi);
@@ -936,13 +950,27 @@ RestirSsHitInfo RestirMarchScreenSpaceGi(
             if (zm > 0.0f && dz > minRefThickK * pzsz && dz <= maxHzbThickK * pzsz) {
                 tHi = tMid;
                 hitDepth = zm;
+                refinedHit = true;
             } else {
                 tLo = tMid;
             }
         }
-        info.hit = true;
-        info.hitDepth = hitDepth;
-        info.hitUv = (ss0 + delta * tHi).xy;
+        if (!refinedHit) {
+            const float3 pe = ss0 + delta * tHi;
+            const float ze = srcDepth.SampleLevel(ptClamp, pe.xy, 0.0f);
+            const float pzsz = max(pe.z * ze, 1e-8f);
+            const float dz = ze - pe.z;
+            if (ze > 0.0f && dz > minRefThickK * pzsz && dz <= maxHzbThickK * pzsz &&
+                dot(float4(pe.xy, ze, 1.0f), planeSs) > 0.0f) {
+                hitDepth = ze;
+                refinedHit = true;
+            }
+        }
+        if (refinedHit) {
+            info.hit = true;
+            info.hitDepth = hitDepth;
+            info.hitUv = (ss0 + delta * tHi).xy;
+        }
     }
     return info;
 }
@@ -990,12 +1018,21 @@ RestirTraceHit RestirShadeScreenSpaceGiHit(
             isBackFaceHit = (hitFacing < -0.25f);
             hitNormal = (hitFacing < 0.0f) ? -rawHitNormal : rawHitNormal;
 
-            maxGiHitLum = (sunLuxScale <= 1e-5f) ? 2.1f : 6.5f;
-            const float radMip = clamp(log2(max(hitDist * 0.28f, 1.0f)), 0.0f, min(1.25f, float(max(rc.radMipCount, 1u) - 1u)));
+            float physMaxDiff = 2.0f;
+            if (rc.sceneCbvIndex != RESTIR_INVALID_DESCRIPTOR && sunLuxScale > 1e-5f) {
+                ConstantBuffer<SceneConstants> scene = ResourceDescriptorHeap[rc.sceneCbvIndex];
+                physMaxDiff = clamp(scene.sun.sunIlluminanceLux * rc.preExposure * (0.72f / PI), 0.35f, 1.5f);
+            }
+            maxGiHitLum = physMaxDiff;
+            // Pre-integrate distant/grazing diffuse GI hits via coarser radiance mips (kills dappled-sun & glint boiling + faster L1/L2!).
+            const float radMip = clamp(
+                log2(max(hitDist * 0.85f, 1.0f)) + 1.25f,
+                1.5f,
+                min(3.75f, float(max(rc.radMipCount, 1u) - 1u)));
             gotPrevRad = SamplePrevScreenRadiance(rc, hitWorld, radMip, maxGiHitLum, hitRad);
 
             const float2 edgeDist = min(info.hitUv, 1.0f - info.hitUv);
-            edgeFade = saturate(min(edgeDist.x, edgeDist.y) * 40.0f);
+            edgeFade = saturate(min(edgeDist.x, edgeDist.y) * 10.0f);
         }
     }
 

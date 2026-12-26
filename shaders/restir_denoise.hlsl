@@ -285,6 +285,8 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
             float nLumSum = 0.0f;
             float nLumSqSum = 0.0f;
             float nCnt = 0.0f;
+            float nDepthLumSum = 0.0f;
+            float nDepthCnt = 0.0f;
             const float maxZDiff = hDepthSigma * 2.2f;
             [unroll]
             for (int fy = -1; fy <= 1; ++fy) {
@@ -295,13 +297,15 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
                     const uint fIdx = rBase + uint(int(hx) + fx);
                     const float fz = s_z[fIdx];
                     if (fz <= 0.0f || abs(fz - hz) > maxZDiff) continue;
-                    if (dot(hNormal, UnpackNormalSnorm10(s_n[fIdx])) < preNormThresh) continue;
                     const uint2 fp = s_c[fIdx];
 #if DENOISE_REFL
                     if (UnpackLdsAlphaOrRough(fp) <= 0.0f) continue;
 #endif
                     const float3 fRgb = UnpackLdsRgb(fp);
                     const float fLum = RestirLuminance(fRgb);
+                    nDepthLumSum += fLum;
+                    nDepthCnt += 1.0f;
+                    if (dot(hNormal, UnpackNormalSnorm10(s_n[fIdx])) < preNormThresh) continue;
                     nSum += fRgb;
                     nLumSum += fLum;
                     nLumSqSum += fLum * fLum;
@@ -314,6 +318,7 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
                 const float avgLum = nLumSum * invCnt;
                 const float stdLum = sqrt(max(nLumSqSum * invCnt - avgLum * avgLum, 0.0f));
                 const float curLum = RestirLuminance(hColor);
+#if DENOISE_REFL
                 const float maxAllowed = min(avgLum + stdLum * 1.65f + 0.04f, max(avgLum * 1.90f + 0.05f, 0.12f));
                 const float minAllowed = max(0.0f, avgLum - stdLum * 1.75f - 0.02f);
                 if (curLum > maxAllowed && curLum > 1e-5f) {
@@ -321,13 +326,36 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
                 } else if (curLum < minAllowed && avgLum > 0.02f) {
                     hColor = lerp(hColor, nAvg, 0.55f);
                 }
+#else
+                const float maxAllowed = avgLum + max(stdLum * 1.50f, avgLum * 0.45f) + 1e-4f;
+                const float minAllowed = max(0.0f, avgLum - max(stdLum * 1.75f, avgLum * 0.55f));
+                if (curLum > maxAllowed && curLum > 1e-5f) {
+                    hColor *= (maxAllowed / curLum);
+                } else if (curLum < minAllowed && avgLum > 1e-4f) {
+                    hColor = lerp(hColor, nAvg, 0.55f);
+                }
+#endif
             }
+#if !DENOISE_REFL
+            else if (nDepthCnt >= 2.0f) {
+                const float dAvg = nDepthLumSum * rcp(nDepthCnt);
+                const float curLum = RestirLuminance(hColor);
+                const float maxAllowed = dAvg * 2.25f + 0.01f;
+                if (curLum > maxAllowed && curLum > 1e-5f) {
+                    hColor *= (maxAllowed / curLum);
+                }
+            }
+#endif
         }
 #endif
 
 #if DENOISE_PASS == 2
         const float hLum = RestirLuminance(hColor);
+#if DENOISE_REFL
         const float hInvLumLog2E = kLog2E / max(hLum * 2.6f + 0.28f, 0.32f);
+#else
+        const float hInvLumLog2E = kLog2E / max(hLum * 2.8f, 0.04f);
+#endif
         const float3 hOut = Filter1D(hx, hy, true, hz, hNormal, hColor, hRough, hInvDepthLog2E, hNormalPower, resShift, true, hLum, hInvLumLog2E, false);
 #else
         const float3 hOut = Filter1D(hx, hy, true, hz, hNormal, hColor, hRough, hInvDepthLog2E, hNormalPower, resShift, false, 0.0f, 0.0f, false);
@@ -398,7 +426,11 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
     if (!skipSpatial) {
 #if DENOISE_PASS == 2
         const float centerLum = RestirLuminance(hCenter);
+#if DENOISE_REFL
         const float invLumSigmaLog2E = kLog2E / max(centerLum * 2.6f + 0.28f, 0.32f);
+#else
+        const float invLumSigmaLog2E = kLog2E / max(centerLum * 2.8f, 0.04f);
+#endif
         denoised = Filter1D(cx, cy, false, centerDepth, centerNormal, hCenter, centerRough, invDepthSigmaLog2E, normalPower, resShift, true, centerLum, invLumSigmaLog2E, true);
 #else
         denoised = Filter1D(cx, cy, false, centerDepth, centerNormal, hCenter, centerRough, invDepthSigmaLog2E, normalPower, resShift, false, 0.0f, 0.0f, true);
@@ -417,13 +449,14 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
 
         float2 prevUv;
         float expectedPrevZ;
-        if (RestirReprojectPrevFullUv(rc, uv, worldPos, prevUv, expectedPrevZ)) {
+        float unjitVelPx;
+        if (RestirReprojectPrevFullUvEx(rc, uv, worldPos, prevUv, expectedPrevZ, unjitVelPx)) {
             const float2 prevTraceCoord = RestirFullUvToTraceCoord(rc, prevUv);
             const int2 nearestTpx = clamp(int2(round(prevTraceCoord)), int2(0, 0), maxCoord);
             Texture2D<uint4> prevDnTex = ResourceDescriptorHeap[rc.prevTraceDepthNormalSrvIndex];
 
-            const float depthThresh = 0.09f * resDepthScale;
-            const float normThresh = (resShift >= 2u) ? 0.72f : ((resShift == 1u) ? 0.76f : 0.82f);
+            const float depthThresh = 0.045f * resDepthScale;
+            const float normThresh = (resShift >= 2u) ? 0.72f : ((resShift == 1u) ? 0.78f : 0.84f);
 
             bool histGeoValid = false;
             float bestHistConf = 0.0f;
@@ -437,6 +470,9 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
                 if (pz > 0.0f && relZ < depthThresh && nd > normThresh) {
                     histGeoValid = true;
                     bestHistConf = saturate(1.0f - relZ / depthThresh) * saturate((nd - normThresh) / max(1.0f - normThresh, 0.05f));
+                    if (unjitVelPx < 0.05f) {
+                        bestSampleCoord = float2(nearestTpx);
+                    }
                 }
             }
 
@@ -500,30 +536,36 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
                     const float3 mean = m1 * invCount;
                     const float3 var = max(m2 * invCount - mean * mean, 0.0f);
                     float3 sigma = sqrt(var);
+#if DENOISE_REFL
                     if (mCount < 3.5f) {
                         sigma = max(sigma, mean * 0.45f + float3(0.04f, 0.04f, 0.04f));
                     } else {
                         sigma = max(sigma, mean * 0.12f + float3(0.008f, 0.008f, 0.008f));
                     }
-
-#if DENOISE_REFL
                     const float gamma = lerp(1.75f, 2.85f, saturate(centerRough));
-#else
-                    const float gamma = 2.50f;
-#endif
                     const float3 clampMin = max(mean - sigma * gamma, 0.0f);
                     const float3 clampMax = mean + sigma * gamma;
-
                     const float3 histColor = clamp(histSample.rgb * rc.preExposureRatio, clampMin, clampMax);
-
                     const float velPx = length((uv - prevUv) * float2(rc.fullResolution));
                     const float baseAlpha = saturate(asfloat(temporalAlphaBits));
                     float alpha = lerp(baseAlpha, max(baseAlpha, 0.22f), saturate(velPx * 0.12f));
                     alpha = lerp(max(alpha, 0.24f), alpha, smoothstep(0.0f, 0.35f, bestHistConf));
-#if DENOISE_REFL
                     if (centerRough < 0.08f) {
                         alpha = max(alpha, lerp(0.09f, 0.22f, saturate(velPx * 0.15f)));
                     }
+#else
+                    if (mCount < 3.5f) {
+                        sigma = max(sigma, mean * 0.35f + float3(1e-4f, 1e-4f, 1e-4f));
+                    } else {
+                        sigma = max(sigma, mean * 0.08f + float3(1e-4f, 1e-4f, 1e-4f));
+                    }
+                    const float gamma = lerp(2.50f, 1.70f, saturate(unjitVelPx * 0.05f));
+                    const float3 clampMin = max(mean - sigma * gamma, 0.0f);
+                    const float3 clampMax = mean + sigma * gamma;
+                    const float3 histColor = clamp(histSample.rgb * rc.preExposureRatio, clampMin, clampMax);
+                    const float baseAlpha = saturate(asfloat(temporalAlphaBits));
+                    float alpha = lerp(baseAlpha, max(baseAlpha, 0.11f), saturate(unjitVelPx * 0.03f));
+                    alpha = lerp(max(alpha, 0.30f), alpha, smoothstep(0.0f, 0.35f, bestHistConf));
 #endif
                     denoised = lerp(histColor, denoised, alpha);
                 }
