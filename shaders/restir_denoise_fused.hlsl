@@ -262,16 +262,18 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
         const bool hasRefl = (hAr > 0.0f);
         const float hRough = hasRefl ? max(hAr, 0.045f) : 1.0f;
 #if DENOISE_PASS == 2
-        const bool doRefl = hasRefl && (hRough >= 0.10f);
+        const bool doRefl = hasRefl && (hRough >= 0.24f);
+#elif DENOISE_PASS == 1
+        const bool doRefl = hasRefl && (hRough >= 0.14f);
 #else
-        const bool doRefl = hasRefl && (hRough >= 0.07f);
+        const bool doRefl = hasRefl && ((resShift >= 1u) || (hRough >= 0.07f));
 #endif
         const float3 hNormal = UnpackNormalSnorm10(s_n[hIdx]);
         const float giDepthSigma = max(hz * 0.075f * resDepthScale, 1e-4f);
         const float reflDepthSigma = max(hz * 0.048f * resDepthScale, 1e-4f);
         const float giInvDepthLog2E = kLog2E / giDepthSigma;
         const float reflInvDepthLog2E = kLog2E / reflDepthSigma;
-        const float reflNormalPower = lerp(12.0f, 3.0f, saturate(hRough * 1.35f)) * resNormScale;
+        const float reflNormalPower = lerp(36.0f, 3.0f, saturate(hRough * 1.35f)) * resNormScale;
 
 #if DENOISE_PASS == 0
         if (hy >= 1u && hy < (TILE_DIM - 1u)) {
@@ -412,9 +414,11 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     const float cReflValid = (cReflRoughOrA > 0.0f) ? 1.0f : 0.0f;
     const float cRough = (cReflValid > 0.0f) ? max(cReflRoughOrA, 0.045f) : 1.0f;
 #if DENOISE_PASS == 2
-    const bool doRefl = (cReflValid > 0.0f) && (cRough >= 0.10f);
+    const bool doRefl = (cReflValid > 0.0f) && (cRough >= 0.24f);
+#elif DENOISE_PASS == 1
+    const bool doRefl = (cReflValid > 0.0f) && (cRough >= 0.14f);
 #else
-    const bool doRefl = (cReflValid > 0.0f) && (cRough >= 0.07f);
+    const bool doRefl = (cReflValid > 0.0f) && ((resShift >= 1u) || (cRough >= 0.07f));
 #endif
 
     const uint hSelf = cy * THREADS_XY + gtid.x;
@@ -426,7 +430,7 @@ void RestirDenoiseFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     const float reflDepthSigma = max(centerDepth * 0.048f * resDepthScale, 1e-4f);
     const float giInvDepthLog2E = kLog2E / giDepthSigma;
     const float reflInvDepthLog2E = kLog2E / reflDepthSigma;
-    const float reflNormalPower = lerp(12.0f, 3.0f, saturate(cRough * 1.35f)) * resNormScale;
+    const float reflNormalPower = lerp(36.0f, 3.0f, saturate(cRough * 1.35f)) * resNormScale;
 
     float3 outGi, outRefl;
 #if DENOISE_PASS == 2

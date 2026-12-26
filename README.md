@@ -1,6 +1,8 @@
 # ModernRenderer
 
-A modern GPU-driven DX12 renderer. It runs well and has no major bugs that I've hit so far. Vibe-coded, and this is the renderer I'm actually keeping and building on.
+> **Note:** This repository is **discontinued** and is kept as a **public archive** for reference only. No further development or updates are planned.
+
+A modern GPU-driven DX12 renderer. Vibe-coded, and now archived with several major known bugs and untested paths.
 
 ## Features
 - **100% Modern DX12:** Agility SDK 1.620.1 (`ID3D12Device16` / `ID3D12GraphicsCommandList10`), **Shader Model 6.9** (`as_6_9`, `ms_6_9`, `ps_6_9`, `cs_6_9`), **Enhanced Barriers**, `D3D_ROOT_SIGNATURE_VERSION_1_1`+, PSO subobject streams, **D3D12MA v3.3.0**, and fully bindless `ResourceDescriptorHeap` / `SamplerDescriptorHeap` indexing (zero Input Assembler or `vs_*` shaders)
@@ -39,5 +41,7 @@ cmake --build --preset vs2026-release
 ```
 Dependencies (Agility SDK 1.620.1, DXC 1.9.2609.5, D3D12MA v3.3.0, meshoptimizer v1.3, fastgltf v1.0.1, DirectXTex) are fetched automatically via CMake `FetchContent`.
 
-## Incomplete / TODO
-- Nothing major tracked yet
+## Known Issues / Incomplete
+- **ReSTIR GI & ReSTIR Reflections:** Have a shit ton of unfixed bugs.
+- **Local Lights & Local Shadows:** Perform like shit.
+- **DXR 1.1+ Paths:** Untested—it is unknown whether they even work.

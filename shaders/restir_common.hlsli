@@ -784,16 +784,19 @@ float3 RestirSampleGiMissRadianceWithEnv(RestirConstants rc, float3 rayDirWorld,
             return RestirSoftClampRadiance(localEnv * rc.giBounceDamping, missMaxLum);
         }
 
-        const float canyonWeight = 1.0f - smoothstep(0.15f, 0.72f, rayDirWorld.y);
+        const float canyonWeight = 1.0f - smoothstep(0.28f, 0.85f, rayDirWorld.y);
         if (canyonWeight > 0.01f) {
-            const float2 clampedUv = clamp(exitUv, float2(0.08f, 0.08f), float2(0.92f, 0.92f));
-            const float3 edgeRad = prevRadTex.SampleLevel(linClamp, clampedUv, coarseMip).rgb * rc.preExposureRatio;
+            const float2 clampedUv = clamp(exitUv, float2(0.05f, 0.05f), float2(0.95f, 0.95f));
+            const float2 inwardUv = lerp(clampedUv, float2(0.5f, 0.5f), 0.10f);
+            const float3 edgeRadA = prevRadTex.SampleLevel(linClamp, clampedUv, coarseMip).rgb * rc.preExposureRatio;
+            const float3 edgeRadB = prevRadTex.SampleLevel(linClamp, inwardUv, coarseMip).rgb * rc.preExposureRatio;
+            const float3 edgeRad = lerp(edgeRadA, edgeRadB, 0.35f);
             const float safeBaseLum = max(baseLum, 1e-4f);
             const float edgeLum = RestirLuminance(edgeRad);
-            const float energyConf = smoothstep(safeBaseLum * 0.25f, safeBaseLum * 1.0f, edgeLum);
-            const float maxAllowedLum = max(safeBaseLum * 2.0f, 0.16f);
-            const float3 safeEdgeRad = RestirSoftClampRadiance(edgeRad * 0.85f, maxAllowedLum);
-            return lerp(baseEnv, safeEdgeRad, canyonWeight * energyConf * 0.25f);
+            const float energyConf = smoothstep(safeBaseLum * 0.18f, safeBaseLum * 0.85f, edgeLum);
+            const float maxAllowedLum = max(safeBaseLum * 2.8f, 0.22f);
+            const float3 safeEdgeRad = RestirSoftClampRadiance(edgeRad * 0.92f, maxAllowedLum);
+            return lerp(baseEnv, safeEdgeRad, canyonWeight * energyConf * 0.58f);
         }
     }
     return baseEnv;
@@ -929,14 +932,11 @@ RestirSsHitInfo RestirMarchScreenSpaceGi(
     int mip = minMip;
     const int maxHzbMip = int(min(max(rc.hzbMipCount, 1u), 6u) - 1u);
     bool hasExited = false;
-    const float fastSkipStep = max(4.0f * tinyStep, 0.02f * tEnd);
+    const float fastSkipStep = max(4.0f * tinyStep, 0.015f * tEnd);
     const float baseCrawl = 3.0f * tinyStep;
     float crawlStep = baseCrawl;
-    const float4 di0 = rc.hzbMipDimsInv[0];
-    const float2 mip0Dims = di0.xy;
-    const float2 mip0Inv = di0.zw;
     // Keep raymarch loop decoupled from post-loop shading in DXC/driver compiler so register pressure stays low
-    const uint kGiHzbSteps = 22u;
+    const uint kGiHzbSteps = 26u;
     uint giLoopIters = 0u;
 
     [loop]
@@ -948,14 +948,18 @@ RestirSsHitInfo RestirMarchScreenSpaceGi(
         }
         const float cellZ = maxHzb.SampleLevel(ptClamp, p.xy, float(mip));
         if (p.z > cellZ) {
-            hasExited = true;
+            if (iter > 0u) {
+                hasExited = true;
+            }
             crawlStep = baseCrawl;
             tPrevSafe = t;
-            // Zero-serialization IEEE-754 power-of-2 mip scale (eliminates divergent cbufferLoadLegacy!)
-            const float mipScale = asfloat((127u - uint(mip)) << 23u);
-            const float mipInvScale = asfloat((127u + uint(mip)) << 23u);
-            const float2 cellIdx = floor(p.xy * (mip0Dims * mipScale) + dirSign * 1e-4f);
-            const float2 nextEdge = (cellIdx + nextCorner) * (mip0Inv * mipInvScale);
+            // Pure-ALU wave-uniform exact mip dimensions (bit-exact on odd viewports like 1920x991, zero divergent cbuffer load!)
+            const uint mipShift = uint(mip) + 1u;
+            const float2 mipDimsF = float2(
+                float(max(1u, rc.fullResolution.x >> mipShift)),
+                float(max(1u, rc.fullResolution.y >> mipShift)));
+            const float2 cellIdx = floor(p.xy * mipDimsF + dirSign * 1e-4f);
+            const float2 nextEdge = (cellIdx + nextCorner) * rcp(mipDimsF);
             const float tx = nextEdge.x * invDeltaX + ss0BiasX;
             const float ty = nextEdge.y * invDeltaY + ss0BiasY;
             t = max(min(tx, ty) + 0.15f * tinyStep, t + tinyStep);
@@ -992,6 +996,7 @@ RestirSsHitInfo RestirMarchScreenSpaceGi(
 
     if (foundHit) {
         // 3-step exact FP32 mip-0 binary refinement confirms real geometry hit (eliminates phantom 4x4 maxHzb hits!).
+        // Enforce planeSs > 0 inside refinement so curved corners/walls cannot snap back onto the origin surface.
         float tLo = hitTLo;
         float tHi = hitTHi;
         bool refinedHit = false;
@@ -1002,7 +1007,8 @@ RestirSsHitInfo RestirMarchScreenSpaceGi(
             const float zm = srcDepth.SampleLevel(ptClamp, pm.xy, 0.0f);
             const float pzsz = max(pm.z * zm, 1e-8f);
             const float dz = zm - pm.z;
-            if (zm > 0.0f && dz > minRefThickK * pzsz && dz <= maxHzbThickK * pzsz) {
+            if (zm > 0.0f && dz > minRefThickK * pzsz && dz <= maxHzbThickK * pzsz &&
+                dot(float4(pm.xy, zm, 1.0f), planeSs) > 0.0f) {
                 tHi = tMid;
                 hitDepth = zm;
                 refinedHit = true;
@@ -1086,11 +1092,11 @@ RestirTraceHit RestirShadeScreenSpaceGiHit(
                 physMaxDiff = clamp(sceneGeoMeanLum * 3.5f, 1e-4f, 1.5f);
             }
             maxGiHitLum = physMaxDiff;
-            // Pre-integrate distant/grazing diffuse GI hits via coarser radiance mips (kills dappled-sun & glint boiling + faster L1/L2!).
+            // Keep localized color bleeding vivid while still filtering single-pixel dappled/glint noise.
             const float radMip = clamp(
-                log2(max(hitDist * 0.85f, 1.0f)) + 1.25f,
-                1.5f,
-                min(3.75f, float(max(rc.radMipCount, 1u) - 1u)));
+                log2(max(hitDist * 0.45f, 1.0f)) + 0.50f,
+                0.5f,
+                min(2.50f, float(max(rc.radMipCount, 1u) - 1u)));
             gotPrevRad = SamplePrevScreenRadiance(rc, hitWorld, radMip, (sunLuxScale <= 1e-5f) ? 64.0f : maxGiHitLum, hitRad);
             // In sunless interiors, ultra-bright hits (> 6x geometric mean) are emissive light panels or mirror specular
             // reflections (already shaded directly by LocalLightSystem) — treat as neutral diffuse bounce to kill campfire smoke!
@@ -1107,7 +1113,7 @@ RestirTraceHit RestirShadeScreenSpaceGiHit(
             }
 
             const float2 edgeDist = min(info.hitUv, 1.0f - info.hitUv);
-            edgeFade = saturate(min(edgeDist.x, edgeDist.y) * 10.0f);
+            edgeFade = saturate(min(edgeDist.x, edgeDist.y) * 28.0f);
         }
     }
 
@@ -1241,7 +1247,9 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
     SamplerState ptClamp = SamplerDescriptorHeap[rc.pointClampSamplerIndex];
 
     const float camDist = length(surfWorldPos - rc.cameraPos.xyz);
-    const float minPlaneClearance = max(0.035f, camDist * 0.0025f);
+    const float minPlaneClearance = isReflection
+        ? max(0.055f, camDist * 0.004f)
+        : max(0.035f, camDist * 0.0025f);
     const float4 planeSs = RestirBuildScreenSpacePlane(currInvViewProj, surfWorldPos, originGeoNormal, minPlaneClearance);
 
     // LH Infinite Reverse-Z: worldThick <= maxThick  <==>  (cellZ - p.z) <= (maxThick / nearPlane) * (p.z * cellZ)
@@ -1249,21 +1257,19 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
     const float invNearPlane = rcp(max(clip0.z, 1e-4f));
     const float roughThickScale = isReflection ? lerp(0.75f, 1.35f, saturate(roughness)) : 1.35f;
     const float maxHzbThickK = max(0.55f, camDist * 0.075f) * roughThickScale * invNearPlane;
-    const float minHzbThickK = 0.006f * invNearPlane;
+    const float minHzbThickK = (isReflection ? 0.012f : 0.006f) * invNearPlane;
     const float maxRefThickK = maxHzbThickK * 1.15f;
-    const float minRefThickK = 0.004f * invNearPlane;
+    const float minRefThickK = (isReflection ? 0.008f : 0.004f) * invNearPlane;
 
     const float invPxLen = rcp(max(pxLen, 1.0f));
-    const float tMin = max(3.0f * invPxLen, 0.0015f);
-    // Cone-matched minimum Hi-Z mip: rough reflections sample blurry prevRadiance mip 2-4 anyway,
-    // so tracing to mip 0/1 wastes huge mipUp/mipDn ping-ponging! Mirrors & glossy (rough <= 0.25) keep full mip 0.
-    const int minMip = isReflection ? ((roughness > 0.55f) ? 2 : ((roughness > 0.25f) ? 1 : 0)) : 1;
+    const float tMin = max((isReflection ? 4.0f : 3.0f) * invPxLen, isReflection ? 0.002f : 0.0015f);
+    // Keep mip 0 for mirror & glossy reflections (rough <= 0.32) so architectural shapes stay crisp!
+    const int minMip = isReflection ? ((roughness > 0.58f) ? 2 : ((roughness > 0.32f) ? 1 : 0)) : 1;
     const int maxHzbMip = int(min(max(rc.hzbMipCount, 1u), 6u) - 1u);
-    // Reduce step budget for coarse-cone rough reflections (zero quality loss, frees budget for FP32 hit confirmation!)
     const uint effMaxSteps = isReflection
-        ? min(maxSteps, (roughness > 0.55f) ? 24u : ((roughness > 0.25f) ? 32u : maxSteps))
+        ? ((roughness > 0.58f) ? 24u : ((roughness > 0.32f) ? 32u : maxSteps))
         : maxSteps;
-    float t = tMin + (tMin * 0.65f) * jitter01;
+    float t = tMin + (tMin * 0.5f) * jitter01;
     float tPrevSafe = tMin;
     int mip = minMip;
     bool hasExitedSurface = false;
@@ -1272,17 +1278,12 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
     float hitT = t;
     float hitDepth = 0.0f;
     const float tinyStep = max(invPxLen, 1e-4f);
-    const float fastSkipStep = max(4.0f * tinyStep, 0.02f * tEnd);
+    const float fastSkipStep = max(4.0f * tinyStep, 0.018f * tEnd);
     const float baseCrawl = float(2u << uint(minMip)) * tinyStep;
     float crawlStep = baseCrawl;
     const float2 dirSign = float2(delta.x >= 0.0f ? 1.0f : -1.0f, delta.y >= 0.0f ? 1.0f : -1.0f);
     const float2 nextCorner = float2(delta.x >= 0.0f ? 1.0f : 0.0f, delta.y >= 0.0f ? 1.0f : 0.0f);
 
-    const float4 di0 = rc.hzbMipDimsInv[0];
-    const float2 mip0Dims = di0.xy;
-    const float2 mip0Inv = di0.zw;
-
-    // Zero full-res srcDepth fetches, zero rcp(), zero divergent cbufferLoadLegacy inside the march loop!
     uint reflLoopIters = 0u;
     [loop]
     for (uint iter = 0u; iter < effMaxSteps && t < tEnd; ++iter) {
@@ -1294,13 +1295,18 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
 
         const float cellZ = maxHzb.SampleLevel(ptClamp, p.xy, float(mip));
         if (p.z > cellZ) {
-            hasExitedSurface = true;
+            if (iter > 0u) {
+                hasExitedSurface = true;
+            }
             crawlStep = baseCrawl;
             tPrevSafe = t;
-            const float mipScale = asfloat((127u - uint(mip)) << 23u);
-            const float mipInvScale = asfloat((127u + uint(mip)) << 23u);
-            const float2 cellIdx = floor(p.xy * (mip0Dims * mipScale) + dirSign * 1e-4f);
-            const float2 nextEdge = (cellIdx + nextCorner) * (mip0Inv * mipInvScale);
+            // Pure-ALU wave-uniform exact mip dimensions (bit-exact on odd viewports like 1920x991, zero divergent cbuffer load!)
+            const uint mipShift = uint(mip) + 1u;
+            const float2 mipDimsF = float2(
+                float(max(1u, rc.fullResolution.x >> mipShift)),
+                float(max(1u, rc.fullResolution.y >> mipShift)));
+            const float2 cellIdx = floor(p.xy * mipDimsF + dirSign * 1e-4f);
+            const float2 nextEdge = (cellIdx + nextCorner) * rcp(mipDimsF);
             const float tx = nextEdge.x * invDeltaX + ss0BiasX;
             const float ty = nextEdge.y * invDeltaY + ss0BiasY;
             t = max(min(tx, ty) + 0.15f * tinyStep, t + tinyStep);
@@ -1335,12 +1341,12 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
     }
 
     if (foundHit) {
-        // Confirm EVERY Hi-Z hit against exact FP32 mip-0 srcDepth (eliminates phantom 2x2/4x4/8x8 blobs!).
-        // Roughness-tiered step count keeps cost negligible while preventing popping islands on rough walls/roads.
+        // Confirm EVERY Hi-Z hit against exact FP32 mip-0 srcDepth + planeSs > 0 (eliminates phantom blobs
+        // AND prevents curved meshes like the Vespa from snapping back onto their own body during refinement!).
         float tHi = hitT;
         float tLo = max(tMin, tPrevSafe);
         bool refinedHit = false;
-        const uint refSteps = (!isReflection || roughness <= 0.25f) ? 4u : ((roughness <= 0.55f) ? 3u : 2u);
+        const uint refSteps = (!isReflection || roughness <= 0.30f) ? 4u : ((roughness <= 0.55f) ? 3u : 2u);
         [loop]
         for (uint r = 0u; r < refSteps; ++r) {
             const float tMid = 0.5f * (tLo + tHi);
@@ -1348,7 +1354,8 @@ RestirSsHitInfo RestirMarchScreenSpaceHiZ(
             const float zm = srcDepth.SampleLevel(ptClamp, pm.xy, 0.0f);
             const float pzsz = max(pm.z * zm, 1e-8f);
             const float dz = zm - pm.z;
-            if (zm > 0.0f && dz > minRefThickK * pzsz && dz <= maxRefThickK * pzsz) {
+            if (zm > 0.0f && dz > minRefThickK * pzsz && dz <= maxRefThickK * pzsz &&
+                dot(float4(pm.xy, zm, 1.0f), planeSs) > 0.0f) {
                 tHi = tMid;
                 hitDepth = zm;
                 refinedHit = true;
@@ -1422,11 +1429,14 @@ RestirTraceHit TraceScreenSpaceHiZ(
 
     if (info.hit) {
         const float camDist = length(surfWorldPos - rc.cameraPos.xyz);
-        const float minPlaneClearance = max(0.035f, camDist * 0.0025f);
+        const float minPlaneClearance = isReflection
+            ? max(0.055f, camDist * 0.004f)
+            : max(0.035f, camDist * 0.0025f);
         hitWorld = RestirReconstructWorldPos(info.hitUv, info.hitDepth, currInvViewProj);
         hitDist = length(hitWorld - surfWorldPos);
 
-        if (hitDist > max(0.06f, camDist * 0.003f) && dot(hitWorld - surfWorldPos, originGeoNormal) > minPlaneClearance * 0.65f) {
+        if (hitDist > (isReflection ? max(0.10f, camDist * 0.006f) : max(0.06f, camDist * 0.003f)) &&
+            dot(hitWorld - surfWorldPos, originGeoNormal) > minPlaneClearance * 0.85f) {
             validHit = true;
             hitPx = clamp(int2(info.hitUv * float2(rc.fullResolution)), int2(0, 0), int2(rc.fullResolution) - int2(1, 1));
             Texture2D<uint2> gbufC = ResourceDescriptorHeap[rc.gbufCSrvIndex];
@@ -1436,10 +1446,10 @@ RestirTraceHit TraceScreenSpaceHiZ(
             }
 
             const float maxRadMip = float(max(rc.radMipCount, 1u) - 1u);
-            // Pre-integrate rough/distant reflection hits via coarser radiance mips (kills specular sparkle boiling!)
-            const float coneMip = (roughness < 0.07f)
+            // Keep reflection shapes crisp and recognizable on mirrors & glossy surfaces while pre-filtering rough cones.
+            const float coneMip = (roughness < 0.10f)
                 ? 0.0f
-                : (log2(max(1.0f, hitDist * roughness * 6.0f)) + roughness * 2.25f + 0.30f);
+                : (log2(max(1.0f, hitDist * roughness * 2.2f)) * 0.65f + max(roughness - 0.10f, 0.0f) * 2.0f);
             const float radMip = isReflection
                 ? clamp(coneMip, 0.0f, maxRadMip)
                 : clamp(log2(max(hitDist * 0.5f, 1.0f)), 0.0f, min(2.25f, maxRadMip));
@@ -1447,7 +1457,7 @@ RestirTraceHit TraceScreenSpaceHiZ(
             gotPrevRad = SamplePrevScreenRadiance(rc, hitWorld, radMip, maxClamp, hitRad);
 
             const float2 edgeDist = min(info.hitUv, 1.0f - info.hitUv);
-            edgeFade = saturate(min(edgeDist.x, edgeDist.y) * 8.0f);
+            edgeFade = saturate(min(edgeDist.x, edgeDist.y) * 18.0f);
         }
     }
 

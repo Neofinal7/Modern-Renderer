@@ -166,7 +166,7 @@ void RestirGiInitialTemporalCS(uint3 dtid : SV_DispatchThreadID) {
 
             if (foundPrev) {
                 const uint2 prevFullPx = TraceToFullPx(rc, uint2(bestTpx));
-                const float2 prevSampleUv = (float2(prevFullPx) + 0.5f) * rc.invFullResolution;
+                const float2 prevSampleUv = (float2(prevFullPx) + 0.5f) * rc.invFullResolution - rc.prevJitterUv;
                 const float3 prevWorldPos = RestirReconstructWorldPos(prevSampleUv, bestPrevDepth, rc.prevInvViewProj);
 
                 // Plane-distance test rejects foreground->background ghosts on silhouettes when moving!

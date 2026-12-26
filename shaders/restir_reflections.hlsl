@@ -92,7 +92,7 @@ void RestirReflInitialTemporalCS(uint3 dtid : SV_DispatchThreadID) {
     }
 
     const float camDist = length(worldPos - rc.cameraPos.xyz);
-    const float normalBias = max(0.035f, camDist * 0.002f);
+    const float normalBias = max(0.050f, camDist * 0.003f);
     const float3 rayOrigin = worldPos + geoNormal * normalBias;
 
     const bool isMirror = (sampleRough < kMirrorRoughnessThreshold);
@@ -101,8 +101,8 @@ void RestirReflInitialTemporalCS(uint3 dtid : SV_DispatchThreadID) {
 #if RESTIR_DXR
     const RestirTraceHit hit = TraceDxrWorldRay(rc, rayOrigin, rayDir, rc.maxRayDistance * 1.5f, sampleRough, true);
 #else
-    // Mirrors use a tiny stable jitter so static camera reflections do not shimmer against half-res maxHzb!
-    const float jitter = isMirror ? 0.25f : RestirNextFloat(rng);
+    // Mirrors use zero jitter so static reflections stay rock-solid against half-res maxHzb!
+    const float jitter = isMirror ? 0.0f : RestirNextFloat(rng);
     const RestirTraceHit hit = TraceScreenSpaceHiZ(
         rc, scene.viewProj, scene.invViewProj, worldPos, geoNormal, rayOrigin, rayDir, rc.maxRayDistance * 1.5f, jitter, sampleRough, true, 40u);
 #endif
@@ -193,7 +193,7 @@ void RestirReflInitialTemporalCS(uint3 dtid : SV_DispatchThreadID) {
 
             if (foundPrev) {
                 const uint2 prevFullPx = TraceToFullPx(rc, uint2(bestTpx));
-                const float2 prevSampleUv = (float2(prevFullPx) + 0.5f) * rc.invFullResolution;
+                const float2 prevSampleUv = (float2(prevFullPx) + 0.5f) * rc.invFullResolution - rc.prevJitterUv;
                 const float3 prevWorldPos = RestirReconstructWorldPos(prevSampleUv, bestPrevDepth, rc.prevInvViewProj);
 
                 if (abs(dot(prevWorldPos - worldPos, geoNormal)) <= maxPlaneDist) {
@@ -237,7 +237,7 @@ void RestirReflInitialTemporalCS(uint3 dtid : SV_DispatchThreadID) {
                                 }
                             }
 #else
-                            const bool mirrorOk = !isMirror || (dot(prevDir, rayDir) > 0.994f);
+                            const bool mirrorOk = !isMirror || (dot(prevDir, rayDir) > 0.985f);
                             if (mirrorOk) {
                                 const float prevLum = max(RestirLuminance(prevRad), 1e-4f);
                                 // Softly damp extreme single-sample new fireflies relative to established history
@@ -392,8 +392,8 @@ void RestirReflSpatialCS(uint3 dtid : SV_DispatchThreadID) {
     const float rotAngle = RestirBlueNoise2(tpx, rc.frameIndex, 9u).x * (2.0f * PI);
     float sRot, cRot;
     sincos(rotAngle, sRot, cRot);
-    const float baseRadius = (rc.resShift == 0u) ? 11.0f : ((rc.resShift == 1u) ? 7.5f : 4.5f);
-    const float radiusPx = max(2.0f, baseRadius * saturate(sampleRough * 1.35f));
+    const float baseRadius = (rc.resShift == 0u) ? 9.0f : ((rc.resShift == 1u) ? 5.5f : 3.5f);
+    const float radiusPx = (sampleRough < 0.14f) ? 1.5f : max(1.75f, baseRadius * saturate(sampleRough));
     const int2 maxCoord = int2(rc.traceResolution) - int2(1, 1);
     const float resDepthScale = (rc.resShift == 0u) ? 1.0f : ((rc.resShift == 1u) ? 1.35f : 1.75f);
     const float geoBlend = smoothstep(0.18f, 0.58f, sampleRough);

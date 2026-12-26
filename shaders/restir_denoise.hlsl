@@ -260,16 +260,18 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
         }
         const float hRough = max(hAr, 0.045f);
         #if DENOISE_PASS == 2
-            const bool hSkip = (hRough < 0.10f);
+            const bool hSkip = (hRough < 0.24f);
+        #elif DENOISE_PASS == 1
+            const bool hSkip = (hRough < 0.14f);
         #else
-            const bool hSkip = (hRough < 0.07f);
+            const bool hSkip = (resShift == 0u) && (hRough < 0.07f);
         #endif
         if (hSkip) {
             s_h[hi] = PackLdsRgb3(hColor);
             continue;
         }
         const float hDepthSigma = max(hz * 0.048f * resDepthScale, 1e-4f);
-        const float hNormalPower = lerp(12.0f, 3.0f, saturate(hRough * 1.35f)) * resNormScale;
+        const float hNormalPower = lerp(36.0f, 3.0f, saturate(hRough * 1.35f)) * resNormScale;
 #else
         const float hRough = 1.0f;
         const float hDepthSigma = max(hz * 0.075f * resDepthScale, 1e-4f);
@@ -391,9 +393,11 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
     }
     const float centerRough = max(centerRoughOrA, 0.045f);
     #if DENOISE_PASS == 2
-        const bool skipSpatial = (centerRough < 0.10f);
+        const bool skipSpatial = (centerRough < 0.24f);
+    #elif DENOISE_PASS == 1
+        const bool skipSpatial = (centerRough < 0.14f);
     #else
-        const bool skipSpatial = (centerRough < 0.07f);
+        const bool skipSpatial = (resShift == 0u) && (centerRough < 0.07f);
     #endif
 #else
     const float centerValid = UnpackLdsAlphaOrRough(cPacked);
@@ -412,7 +416,7 @@ void RestirDenoiseCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
     const float3 centerNormal = UnpackNormalSnorm10(s_n[cIdx]);
 #if DENOISE_REFL
     const float depthSigma = max(centerDepth * 0.048f * resDepthScale, 1e-4f);
-    const float normalPower = lerp(12.0f, 3.0f, saturate(centerRough * 1.35f)) * resNormScale;
+    const float normalPower = lerp(36.0f, 3.0f, saturate(centerRough * 1.35f)) * resNormScale;
 #else
     const float depthSigma = max(centerDepth * 0.075f * resDepthScale, 1e-4f);
     const float normalPower = 8.0f * resNormScale;
